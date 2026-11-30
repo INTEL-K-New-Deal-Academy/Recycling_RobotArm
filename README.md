@@ -134,9 +134,9 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 | 담당 | 이름 | 역할 | 겸임 | GitHub |
 |---|---|---|---|---|
-| A | 예은 | 로봇팔 제어 | | @ye2un96-tech |
+| A | 예은 | 로봇팔 제어 (C와 공동) | | @ye2un96-tech |
 | B | 재상 | 컨베이어·기구 | Pi GPIO 릴레이 제어 코드 | @ijaesang807-tech |
-| C | 이름 | 팀장 / 통합 | Git 리뷰어, ROS 통신, 패널 제작 | @yooneerum |
+| C | 이름 | 팀장 / 통합 | Git 리뷰어, ROS 통신, 패널 제작, 로봇팔 제어(A와 공동) | @yooneerum |
 | D | 승준 | AI 비전 모델 | Docker 관리 | @5Color |
 
 | 역할 | 맡는 일 |
@@ -169,7 +169,7 @@ Recycling_RobotArm/
 ├── interfaces/   # 신호 약속: 장비 사이 명령·토픽 이름·형식 (C)
 ├── main/         # 메인 프로그램: AI 결과 → 로봇팔·컨베이어 (C)
 ├── panel/        # 조작·상태 패널 (C)
-├── arm/          # 로봇팔 제어 (A)
+├── arm/          # 로봇팔 제어 (A·C 공동)
 ├── conveyor/     # 컨베이어 기구·Pi GPIO 제어 코드 (B)
 ├── vision/       # AI 비전, 카메라 3대 (D)
 ├── docker/       # Dockerfile, docker-compose (D)
