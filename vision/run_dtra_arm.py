@@ -82,6 +82,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ex = DTRASkillExecutor(arm, bank, teach_cfg, rls=rls, transport=transport, cup_dxy=dxy,
                            slow=args.slow)  # 시험용 --time-scale 은 위에서 arm.cfg 속도·대기에 이미 반영
+    ex.status_path = Path("robot_state/arm_status.json")   # 카메라 패널에 현재 단계·각도 표시
+    ex.status_path.parent.mkdir(parents=True, exist_ok=True)
     steps = ORDER if args.step == "all" else [args.step]
     try:
         for i in range(args.count):
