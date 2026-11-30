@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>팔·벨트 패널</title>
+<style>
+  :root { --bg:#f2f3f5; --card:#fff; --ink:#1b1e24; --mute:#7a808a; --line:#e2e4e8;
+          --ok:#1f9d55; --okbg:#e4f5eb; --bad:#d64545; --badbg:#fbe6e6; --warn:#b97d00; --warnbg:#fff3d4;
+          --pri:#2f6fd6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, "Malgun Gothic", sans-serif; background:var(--bg); color:var(--ink); }
+  .wrap { max-width:980px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0 14px; display:flex; align-items:center; gap:10px; }
+  h1 small { font-size:13px; font-weight:400; color:var(--mute); }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px;
+          box-shadow:0 1px 2px rgba(0,0,0,.05); }
+  .card h2 { font-size:16px; margin:0 0 12px; }
+  button { font:inherit; cursor:pointer; border:none; border-radius:10px; }
+
+  /* 상태 신호등 */
+  .lights { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+  .light { border-radius:12px; padding:12px; background:var(--okbg); }
+  .light .k { font-size:13px; color:var(--mute); }
+  .light .v { font-size:22px; font-weight:700; margin-top:2px; }
+  .light .s { font-size:12px; color:var(--mute); margin-top:2px; }
+  .light.ok .v { color:var(--ok); } .light.warn { background:var(--warnbg); } .light.warn .v { color:var(--warn); }
+  .light.bad { background:var(--badbg); } .light.bad .v { color:var(--bad); }
+  .light.off { background:#eceef1; } .light.off .v { color:var(--mute); }
+
+  /* 벨트 */
+  #belt { width:100%; padding:22px; font-size:22px; font-weight:700; color:#fff; background:#8a909a; }
+  #belt.on { background:var(--ok); }
+  #belt .sub { display:block; font-size:13px; font-weight:400; opacity:.9; margin-top:4px; }
+
+  /* 팔 */
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+  .seg { display:inline-flex; background:#eceef1; border-radius:10px; padding:3px; }
+  .seg button { background:transparent; padding:7px 12px; font-size:14px; color:var(--mute); }
+  .seg button.sel { background:#fff; color:var(--ink); font-weight:700; box-shadow:0 1px 2px rgba(0,0,0,.1); }
+  #torqueAll { padding:9px 16px; font-size:15px; font-weight:700; background:var(--pri); color:#fff; }
+  #torqueAll.on { background:var(--bad); }
+  .ghost { padding:9px 14px; background:#eceef1; font-size:14px; }
+  .joints { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; }
+  .joint { border:1px solid var(--line); border-radius:12px; padding:12px; }
+  .joint.offline { opacity:.45; }
+  .joint .top { display:flex; justify-content:space-between; align-items:center; }
+  .joint .name { font-weight:700; }
+  .dot { font-size:12px; padding:2px 8px; border-radius:999px; background:#eceef1; color:var(--mute); cursor:pointer; }
+  .dot.on { background:var(--okbg); color:var(--ok); }
+  .joint .ang { font-size:30px; font-weight:700; text-align:center; margin:8px 0; font-variant-numeric:tabular-nums; }
+  .joint .btns { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .joint .btns button { padding:14px 0; font-size:22px; font-weight:700; background:#eef3fc; color:var(--pri); }
+  .joint .btns button:disabled { background:#f1f2f4; color:#b9bdc4; cursor:not-allowed; }
+  .joint .meta { font-size:12px; color:var(--mute); text-align:center; margin-top:8px; }
+  .hint { font-size:13px; color:var(--mute); }
+
+  details { background:var(--card); border-radius:14px; padding:12px 16px; }
+  summary { cursor:pointer; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+  th, td { padding:6px 4px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  td.bad { color:var(--bad); font-weight:700; }
+  #log { font:12px/1.5 ui-monospace, Consolas, monospace; background:#16181c; color:#ddd; padding:8px;
+         border-radius:8px; height:160px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
+  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1b1e24; color:#fff;
+           padding:10px 18px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
+  #toast.show { opacity:1; } #toast.err { background:var(--bad); }
+
+  @media (max-width:700px) {
+    .lights { grid-template-columns:repeat(2, 1fr); }
+    .joints { grid-template-columns:repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>팔·벨트 패널 <small id="conn">연결 중…</small></h1>
+
+  <div class="card">
+    <div class="lights">
+      <div class="light off" id="lArm"><div class="k">로봇팔</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lMotorV"><div class="k">모터 전압</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lPiV"><div class="k">Pi 전원</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lPi"><div class="k">Pi 메모리·온도</div><div class="v">-</div><div class="s"></div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>컨베이어 벨트</h2>
+    <button id="belt" onclick="api('belt',{on:!last.belt.on})">-</button>
+  </div>
+
+  <div class="card">
+    <h2>로봇팔</h2>
+    <div class="bar">
+      <button id="torqueAll" onclick="toggleAll()">토크 켜기</button>
+      <span class="seg" id="steps"></span>
+      <span class="seg" id="speeds"></span>
+      <button class="ghost" onclick="api('stop',{})">멈춤</button>
+    </div>
+    <div class="hint" id="armHint"></div>
+    <div class="joints" id="joints"></div>
+  </div>
+
+  <details>
+    <summary>자세히 보기 (벨트 켜짐 / 꺼짐 비교, 기록)</summary>
+    <table>
+      <thead><tr><th></th><th>측정</th><th>모터 최저 V</th><th>모터 응답 없음</th><th>Pi 5V 최저</th><th>Pi 저전압</th></tr></thead>
+      <tbody id="stats"></tbody>
+    </table>
+    <div class="bar" style="margin-top:10px">
+      <span class="hint" id="statsSince"></span>
+      <button class="ghost" onclick="api('reset_stats',{})">비교 기록 초기화</button>
+      <button class="ghost" onclick="api('reconnect',{})">팔 다시 연결</button>
+    </div>
+    <div id="log"></div>
+  </details>
+</div>
+<div id="toast"></div>
+
+<script>
+const NAMES = {1:'베이스', 2:'어깨', 3:'팔꿈치', 4:'손목 굽힘', 5:'손목 회전', 6:'그리퍼'};
+let step = 2, speed = null, built = false, last = null, lastHint = null;
+const $ = id => document.getElementById(id);
+const f = (v, d=1) => v == null ? '-' : Number(v).toFixed(d);
+
+function toast(msg, err) {
+  const t = $('toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(t._h); t._h = setTimeout(() => t.className = '', 2200);
+}
+async function api(name, body) {
+  try {
+    const r = await fetch('/api/' + name, {method:'POST', headers:{'Content-Type':'application/json'},
+                                          body: JSON.stringify(body)});
+    const d = await r.json(); toast(d.msg, !d.ok);
+  } catch (e) { toast('패널에 연결할 수 없습니다', true); }
+  load();
+}
+function toggleAll() {
+  const anyOn = last.arm.joints.some(j => j.torque_enabled);
+  if (anyOn && !confirm('토크를 끄면 팔이 처집니다. 손으로 받쳤나요?')) return;
+  api('torque', {on: !anyOn});
+}
+function toggleOne(id) {
+  const j = last.arm.joints.find(x => x.id === id);
+  if (j.torque_enabled && !confirm(`${NAMES[id]} 토크를 끄면 그 관절이 처질 수 있습니다. 끌까요?`)) return;
+  api('torque', {joint:id, on:!j.torque_enabled});
+}
+function setLight(id, cls, v, s) {
+  const el = $(id); el.className = 'light ' + cls;
+  el.querySelector('.v').textContent = v; el.querySelector('.s').textContent = s || '';
+}
+
+function build(d) {
+  $('steps').innerHTML = d.jog.steps.map(s => `<button data-step="${s}" onclick="step=${s};mark()">${s}°</button>`).join('');
+  const sp = Object.entries(d.jog.speeds); speed = speed ?? sp[0][1];
+  $('speeds').innerHTML = sp.map(([k, v]) => `<button data-speed="${v}" onclick="speed=${v};mark()">${k}</button>`).join('');
+  $('joints').innerHTML = d.arm.joints.map(j => `
+    <div class="joint" id="j${j.id}">
+      <div class="top"><span class="name">${NAMES[j.id] || j.name}</span>
+        <span class="dot" onclick="toggleOne(${j.id})">-</span></div>
+      <div class="ang">-</div>
+      <div class="btns">
+        <button onclick="api('jog',{joint:${j.id},deg:-step,speed})">−</button>
+        <button onclick="api('jog',{joint:${j.id},deg:step,speed})">+</button>
+      </div>
+      <div class="meta">-</div>
+    </div>`).join('');
+  built = true; mark();
+}
+function mark() {
+  document.querySelectorAll('[data-step]').forEach(b => b.classList.toggle('sel', +b.dataset.step === step));
+  document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('sel', +b.dataset.speed === speed));
+}
+
+function render(d) {
+  last = d; if (!built) build(d);
+  const lim = d.limits, p = d.pi, js = d.arm.joints;
+  $('conn').textContent = `${d.belt.fake ? '가상 벨트' : '벨트 GPIO'} · ${d.arm.port === 'fake' ? '가상 팔' : '팔 USB'}`;
+
+  // 신호등
+  const online = js.filter(j => j.online).length;
+  if (!d.arm.connected) setLight('lArm', 'bad', '연결 안 됨', d.arm.error.slice(0, 40));
+  else setLight('lArm', online === 6 ? 'ok' : 'bad', online === 6 ? '정상' : `${6 - online}개 응답 없음`, `모터 ${online}/6`);
+  const vs = js.map(j => j.voltage).filter(v => v != null);
+  if (!vs.length) setLight('lMotorV', 'off', '-');
+  else { const mn = Math.min(...vs); setLight('lMotorV', mn < lim.motor_v ? 'bad' : 'ok', mn.toFixed(1) + ' V', mn < lim.motor_v ? `${lim.motor_v}V 미만` : '정상'); }
+  const now = (p.throttled_text || []).filter(t => t.startsWith('지금'));
+  if (p.ext5v == null && p.throttled == null) setLight('lPiV', 'off', '-', '읽을 수 없음');
+  else setLight('lPiV', (now.length || (p.ext5v != null && p.ext5v < lim.pi_5v)) ? 'bad'
+                       : (p.throttled_text || []).length ? 'warn' : 'ok',
+                f(p.ext5v, 2) + ' V', now.length ? now.join(', ') : (p.throttled_text || []).length ? '부팅 후 저전압 있었음' : '저전압 없음');
+  if (p.mem_total_mb == null) setLight('lPi', 'off', '-', '읽을 수 없음');
+  else { const pct = Math.round(100 * p.mem_avail_mb / p.mem_total_mb);
+         setLight('lPi', pct < 15 || p.cpu_temp >= 80 ? 'bad' : pct < 30 || p.cpu_temp >= 70 ? 'warn' : 'ok',
+                  `여유 ${pct}%`, `${p.mem_avail_mb}MB 남음 · ${f(p.cpu_temp, 0)}°C`); }
+
+  // 벨트
+  const b = $('belt'), sec = Math.round(d.now - d.belt.since);
+  b.className = d.belt.on ? 'on' : '';
+  b.innerHTML = (d.belt.on ? '벨트 도는 중' : '벨트 멈춤') +
+    `<span class="sub">${d.belt.on ? '누르면 멈춥니다' : '누르면 켭니다'} · ${sec}초째</span>`;
+
+  // 팔
+  const anyOn = js.some(j => j.torque_enabled);
+  $('torqueAll').textContent = anyOn ? '토크 끄기' : '토크 켜기';
+  $('torqueAll').className = anyOn ? 'on' : '';
+  const lost = !d.arm.connected || online === 0;
+  const hint = lost
+    ? '팔과 연결이 끊겼습니다. USB·모터 전원을 확인하세요. 3초마다 자동으로 다시 연결합니다. '
+      + '<button class="ghost" onclick="api(\'reconnect\',{})">지금 다시 연결</button>'
+    : anyOn ? '' : '움직이려면 먼저 "토크 켜기"를 누르세요. 처음엔 1~2°, 느리게.';
+  if (hint !== lastHint) { $('armHint').innerHTML = hint; lastHint = hint; }   // 버튼을 매초 새로 만들지 않게
+  $('armHint').style.marginBottom = $('armHint').textContent ? '10px' : '0';
+  for (const j of js) {
+    const c = $('j' + j.id); if (!c) continue;
+    c.classList.toggle('offline', !j.online);
+    c.querySelector('.ang').textContent = j.angle_deg == null ? '-' : f(j.angle_deg) + '°';
+    const dot = c.querySelector('.dot');
+    dot.textContent = !j.online ? '응답 없음' : j.torque_enabled ? '토크 켜짐' : '토크 꺼짐';
+    dot.className = 'dot' + (j.torque_enabled ? ' on' : '');
+    c.querySelectorAll('.btns button').forEach(x => x.disabled = !j.torque_enabled);
+    c.querySelector('.meta').textContent = j.online ? `${f(j.voltage)}V · ${j.temperature ?? '-'}°C · 부하 ${j.load ?? '-'}` : '';
+  }
+
+  // 자세히
+  const row = (label, s) => `<tr><td>${label}</td><td>${s.samples}</td>
+    <td class="${s.motor_min_v != null && s.motor_min_v < lim.motor_v ? 'bad' : ''}">${f(s.motor_min_v)}</td>
+    <td class="${s.motor_missed ? 'bad' : ''}">${s.motor_missed}</td>
+    <td class="${s.pi_min_5v != null && s.pi_min_5v < lim.pi_5v ? 'bad' : ''}">${f(s.pi_min_5v, 3)}</td>
+    <td class="${s.pi_undervolt ? 'bad' : ''}">${s.pi_undervolt}</td></tr>`;
+  $('stats').innerHTML = row('벨트 켜짐', d.stats.belt_on) + row('벨트 꺼짐', d.stats.belt_off);
+  $('statsSince').textContent = `기록 시작 ${new Date(d.stats_since * 1000).toLocaleTimeString()} · 1초마다`;
+  const lg = $('log'), atBottom = lg.scrollTop + lg.clientHeight >= lg.scrollHeight - 4;
+  lg.textContent = d.log.join('\n'); if (atBottom) lg.scrollTop = lg.scrollHeight;
+}
+
+async function load() {
+  try { render(await (await fetch('/api/status')).json()); }
+  catch (e) { $('conn').textContent = '패널에 연결할 수 없습니다 (Pi에서 panel.py가 켜져 있는지 확인)'; }
+}
+load(); setInterval(load, 1000);
+</script>
+</body>
+</html>
