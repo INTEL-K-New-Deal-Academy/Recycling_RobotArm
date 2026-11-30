@@ -98,5 +98,29 @@ class TestProjectiveGeometry(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["format"], "markerless_handeye_v1")
 
 
+class TestGripperVariants(unittest.TestCase):
+    """그리퍼 선택: 전용(cupclaw_v6, 기본값) / SO-101 기본 조(stock, 고무줄 사용 가능)."""
+
+    def test_variants_and_default(self):
+        from vision.handeye_calib import MarkerlessHandEyeCalibrator, WiggleConfig, so101_gripper_cad
+        from vision.so101_kinematics_np import MOVING_JAW_PAD_CENTROID, SO101Kinematics
+
+        cup = so101_gripper_cad("assets", "cupclaw_v6")
+        stock = so101_gripper_cad("assets", "stock")
+        self.assertTrue(cup["cad_stl_path"].endswith("SO101_CupClaw_v6_Moving_Jaw.stl"))
+        self.assertEqual(cup["cad_stl_scale"], 0.001)  # mm STL
+        self.assertIsNone(cup["jaw_point_local"])
+        self.assertTrue(stock["cad_stl_path"].endswith("moving_jaw_so101_v1.stl"))
+        self.assertEqual(stock["cad_stl_scale"], 1.0)  # metre STL
+        self.assertEqual(len(stock["jaw_point_local"]), 3)
+        self.assertTrue(stock["cad_occluders"][0][0].endswith("wrist_roll_follower_so101_v1.stl"))
+        with self.assertRaises(ValueError):
+            so101_gripper_cad("assets", "unknown")
+        kin = SO101Kinematics()
+        self.assertEqual(MarkerlessHandEyeCalibrator(kin, ["c"])._jaw_point, MOVING_JAW_PAD_CENTROID)  # default unchanged
+        cal = MarkerlessHandEyeCalibrator(kin, ["c"], WiggleConfig(jaw_point_local=stock["jaw_point_local"]))
+        self.assertEqual(cal._jaw_point, tuple(stock["jaw_point_local"]))
+
+
 if __name__ == "__main__":
     unittest.main()
