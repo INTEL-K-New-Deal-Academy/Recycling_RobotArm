@@ -1,2 +1,5 @@
 # 파이썬 자동 생성 파일
 __pycache__/
+
+# 현장마다 다른 등록 기억 파일 (vision 컵 등록, 기본 robot_state/memory/cup_bank.npz)
+robot_state/
