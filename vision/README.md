@@ -32,6 +32,7 @@ git submodule update --init --recursive
 - [enroll.py](enroll.py): 1~30장 샘플(동영상/폴더/웹캠/fake)만으로 기존 슬롯을 건드리지 않고 새 물체를 등록하는 CLI
 - [infer.py](infer.py): PyTorch / ONNX Runtime 공용 실시간 추론 CLI
 - [export_onnx.py](export_onnx.py): `ResNet-18 GAP` 특징 추출기를 `opset 17` ONNX로 변환 및 오차 검증
+- [teach_dtra.py](teach_dtra.py) / [run_dtra_arm.py](run_dtra_arm.py) / [dtra_skills.py](dtra_skills.py): 로봇팔 티칭 자세 → DTRA 스킬 1-shot 등록 → 곡선 구동 + 온라인 보정 (아래 "로봇팔 티칭" 절)
 - [config.yaml](config.yaml): 카메라 인덱스, `U_geom` 임계치 등 실측 설정값 모음
 
 ## 3. 실행 방법
@@ -78,6 +79,42 @@ python -m vision.enroll_cups --fake                    # 카메라 없이 흐름
 - 팝콘통은 등록하지 않습니다. 등록한 컵과 다르면 자동으로 `OTHER_TRASH`(집지 않음)가 됩니다.
 - 한 종류만 다시 하려면 `--only clear_pet_with_lid`처럼 이름을 붙입니다.
 - 조명이나 카메라 위치가 크게 바뀌면 다시 등록합니다(5분).
+
+## 로봇팔 티칭 → DTRA 등록 → 구동 (처음부터 끝까지, 학습 없음)
+
+팔 담당이 `arm/teach.py`로 저장한 자세를 DTRA가 **한 번 보고 외워(1-shot 등록)**, 자세 사이를 부드러운 곡선으로 이어 움직입니다.
+움직일 때마다 "어깨가 늘 2° 덜 올라가네" 같은 버릇을 조금씩 기억해 다음 동작에서 미리 보정합니다(온라인 RLS, 최대 ±3°).
+GPU·PyTorch·학습 데이터가 필요 없고, 명령은 두 줄입니다. 저장소 루트에서 실행하세요.
+
+```powershell
+# 0) 팔 없이 연습 (가짜 자세로 전체 흐름 확인, arm/data/poses.json 은 건드리지 않음)
+python -m vision.teach_dtra --port fake
+python -m vision.run_dtra_arm --port fake
+
+# 1) 티칭 + 등록: 빠진 자세만 차례로 안내 → 팔을 손으로 옮기고 Enter → 끝나면 바로 등록
+python -m vision.teach_dtra --port COM4            # 라즈베리파이는 /dev/ttyACM0
+python -m vision.teach_dtra --check                # 자세 저장 상태만 보기
+python -m vision.teach_dtra --port COM4 --reteach hook_pull   # 자세 하나만 다시
+
+# 2) 구동: 처음엔 느리게, 물로 시험 (CLAUDE.md 4.3)
+python -m vision.run_dtra_arm --port COM4 --slow
+python -m vision.run_dtra_arm --port COM4 --step lid          # 한 단계만 (pick, lid, pour, drop, home)
+python -m vision.run_dtra_arm --port COM4 --count 10          # 10회 연속 (성공률 기록용)
+python -m vision.run_dtra_arm --port COM4 --reset-adapt       # 보정 지우고 티칭 그대로 (스냅백)
+```
+
+| 상황 | 하는 일 |
+|---|---|
+| 자세를 `arm/teach.py`로 다시 저장함 | `python -m vision.teach_dtra` 한 번 더 (1초). 이전 보정값은 자동으로 지워짐 |
+| DTRA 동작 중 오류 | 그 단계만 `arm/cup_arm.py` 자세 재생으로 자동 전환 (로그에 "자세 재생") |
+| 부딪힘·손 개입으로 크게 어긋남 | 오차 8° 이상은 보정에 반영하지 않음 (잘못 배우지 않음) |
+| Ctrl+C | 대기 자세 → 토크 끄기 |
+
+- 동작 순서·속도·그리퍼 값은 `arm/config.yaml`을 그대로 씁니다. 순서를 바꾸려면 `vision/config.yaml`의 `dtra_teach.skills`만 고칩니다.
+- 곡선은 모든 티칭 자세를 정확히 지나고, 자세 사이에서 관절이 두 자세의 범위를 넘지 않습니다(오버슈트 없음 → 고리·벨트에 부딪히지 않음).
+- 컵 위치 이송(`--cup-offset DX DY`, 컵이 옮겨진 만큼 집기 자세만 이동)은 실기 관절 영점·부호를 arm 담당과 맞춘 뒤 켭니다 (`dtra_teach.cup_transport.enabled`, 팀 합의 필요).
+- 등록·보정 파일은 `robot_state/memory/dtra_skills.npz`, `dtra_rls.json`에 저장되며 Git에 올리지 않습니다.
+- 시험: `python -m unittest vision/tests/test_dtra_teach.py -v` (가상 팔, 약 25초)
 
 ## 남은 실기 할 일
 - 실제 벨트·컵 샘플 촬영 및 기준선(`u_geom_threshold`) 실측 조정
