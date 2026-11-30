@@ -197,5 +197,97 @@ class EndToEndFakeArmTest(unittest.TestCase):
         self.assertEqual(run_dtra_arm.main(["--port", "fake"]), 1)
 
 
+@unittest.skipUnless(_HAS_DEPS, "pyserial / pyyaml 필요")
+class SeeRoutingTest(unittest.TestCase):
+    """보고 판단해서 행동 고르기: 뚜껑 없으면 뚜껑 단계 생략, 모르는 물건은 집지 않음."""
+
+    ROUTES = {"paper_cup_with_lid": ["pick", "lid", "pour", "drop", "home"],
+              "paper_cup_no_lid": ["pick", "pour", "drop", "home"], "OTHER_TRASH": []}
+
+    def test_voter_needs_repeats_and_confidence(self):
+        from vision.dtra_see import StableVoter
+
+        v = StableVoter(n=3, min_conf=0.5)
+        self.assertIsNone(v.feed("paper_cup_with_lid", 0.9))
+        self.assertIsNone(v.feed("paper_cup_no_lid", 0.9))          # 바뀌면 처음부터
+        self.assertIsNone(v.feed("paper_cup_no_lid", 0.9))
+        self.assertEqual(v.feed("paper_cup_no_lid", 0.9), "paper_cup_no_lid")
+        v.reset()
+        for _ in range(2):
+            v.feed("paper_cup_with_lid", 0.2)                        # 확신 낮음 → 모르는 물건
+        self.assertEqual(v.feed("paper_cup_with_lid", 0.2), "OTHER_TRASH")
+
+    def test_plan_for(self):
+        from vision.dtra_see import plan_for
+
+        self.assertEqual(plan_for("paper_cup_no_lid", self.ROUTES), ["pick", "pour", "drop", "home"])
+        self.assertEqual(plan_for("popcorn_bucket", self.ROUTES), [])   # 등록 안 된 것 → 집지 않음
+
+    def test_see_loop_rejects_then_picks_without_lid_step(self):
+        from types import SimpleNamespace
+
+        from vision import run_dtra_arm
+
+        script = ["OTHER_TRASH"] * 3 + ["EMPTY"] * 3 + ["paper_cup_no_lid"] * 3
+
+        class StubWatcher:
+            paused, decision = True, ""
+
+            def __init__(self):
+                self.i, self.t = 0, 0.0
+
+            def reset_background(self):
+                return True
+
+            def latest(self):
+                lab = script[min(self.i, len(script) - 1)]
+                self.i += 1
+                self.t += 1.0
+                return SimpleNamespace(status=lab, confidence=0.9), self.t
+
+        ran = []
+        ex = SimpleNamespace(run_skill=lambda s: ran.append(("skill", s)))
+        cfg = {"routes": self.ROUTES, "persistence": 3, "min_confidence": 0.5}
+        with mock.patch("vision.dtra_see.time.sleep"):
+            run_dtra_arm.see_loop(ex, StubWatcher(), cfg, 1, lambda seq: ran.append(("seq", seq)), ask=lambda _m: "")
+        self.assertEqual(ran, [("skill", "home"), ("seq", ["pick", "pour", "drop", "home"])])
+
+
+@unittest.skipUnless(_HAS_DEPS, "pyserial / pyyaml 필요")
+class BabbleLearnTest(unittest.TestCase):
+    """옹알이 학습: 예측 오차가 줄고, 배운 보정을 쓰면 처음 보는 자세에서 더 정확해야 한다."""
+
+    def test_sag_rls_learns_pose_dependent_sag(self):
+        from vision.babble_learn import SagRLS, features
+
+        rng = np.random.default_rng(1)
+        true_w = rng.normal(0, 0.5, size=(4, 7))
+        m = SagRLS()
+        errs = []
+        for _ in range(60):
+            q = rng.uniform(-60, 60, size=5)
+            sag = true_w @ features(q)
+            errs.append(np.mean(np.abs(sag - m.predict(q))))
+            m.update(q, sag)
+        self.assertLess(np.mean(errs[-10:]), 0.05 * np.mean(errs[:3]))
+
+    def test_fake_arm_end_to_end_report(self):
+        from vision import babble_learn
+
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                rc = babble_learn.main(["--port", "fake", "--moves", "10", "--tests", "3", "--speed", "3000", "--yes"])
+                self.assertEqual(rc, 0)
+                out = sorted(Path("robot_state/babble").iterdir())[-1]
+                res = json.loads((out / "report.json").read_text(encoding="utf-8"))
+                self.assertTrue((out / "summary.txt").exists())
+            finally:
+                os.chdir(cwd)
+        self.assertLess(res["pred_err_last_deg"], res["pred_err_first_deg"])
+        self.assertLess(res["arrive_comp_mean_deg"], res["arrive_raw_mean_deg"])
+
+
 if __name__ == "__main__":
     unittest.main()

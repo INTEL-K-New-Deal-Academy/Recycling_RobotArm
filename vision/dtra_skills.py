@@ -406,6 +406,70 @@ class DTRASkillExecutor:
     def move(self, keys: Sequence[str], speed: str = "normal", cup_relative: bool = False) -> None:
         targets = [self._target(k, cup_relative) for k in keys]
         ticks = self._speed_ticks(speed)
+        self._set_accel()
+        if self.cfg.get("motion", "servo") == "servo":
+            self._move_servo(targets, ticks, speed)
+        else:
+            self._move_spline(targets, ticks, speed)
+        reached = self.current()
+        name, kf, cmd = targets[-1]
+        err = float(np.max(np.abs(kf - reached)))
+        self.stats.max_track_err_deg = max(self.stats.max_track_err_deg, err)
+        self.stats.segments += 1
+        if self.rls is not None:
+            self.rls.update(name, cmd, reached, kf)
+
+    def _set_accel(self) -> None:
+        """서보 가속도를 낮춰 출발·정지를 부드럽게 (SDK 기본 32 → config servo_accel). 한 번만 쓴다."""
+        acc = int(self.cfg.get("servo_accel", 8))
+        if getattr(self, "_accel_done", None) == acc:
+            return
+        for j in ARM_JOINTS:
+            self.bot.driver.set_acceleration(j, acc)
+        self._accel_done = acc
+
+    def _move_servo(self, targets: list, ticks: int, speed: str) -> None:
+        """서보 내부 속도 계획을 쓰는 방식 (기본). 자세 하나당 목표·속도를 한 번만 보낸다.
+
+        - 관절마다 '같은 시간에 함께 도착'하도록 속도를 나눠 준다 → 팔이 비틀리지 않고 곧게 간다.
+        - 서보가 스스로 가속→등속→감속하므로 끊김·떨림이 없다 (목표를 자주 바꾸면 매번 계획을 새로 해서 떤다).
+        - 중간 자세는 남은 거리가 blend 만큼일 때 다음 자세로 넘겨 멈추지 않고 이어 간다.
+        """
+        vel = ticks * TICKS_TO_DEG * self.time_scale
+        floor = float(self.cfg.get("min_servo_speed", 20))
+        blend_frac = float(self.cfg.get("blend_frac", 0.2))
+        timeout = float(self.arm.cfg.get("pose_timeout_sec", 10.0))
+        poses = [n for n, _, _ in targets]
+        log.info("이동 %s (%s)", poses, speed)
+        cur = self.current()
+        for idx, (_, _, cmd) in enumerate(targets):
+            d = np.abs(cmd - cur)
+            dmax = float(np.max(d))
+            T = max(self.cfg.get("min_leg_sec", 0.4) / self.time_scale, dmax / max(vel, 1e-3))
+            spd = np.clip(np.ceil(d / T / TICKS_TO_DEG), floor, max(ticks, floor))
+            for i, j in enumerate(ARM_JOINTS):
+                self.bot.move(j, float(cmd[i]), speed=int(spd[i]))
+            last = idx == len(targets) - 1
+            tol = 0.7 if last else max(2.0, blend_frac * dmax)
+            t_end = time.monotonic() + T * 2.0 + timeout
+            prev, still = None, None
+            while time.monotonic() < t_end:
+                q = self.current()
+                self._status(q, poses, (idx + 1, len(targets)))
+                if np.max(np.abs(cmd - q)) <= tol:
+                    break
+                if prev is not None and np.max(np.abs(q - prev)) < 0.2:      # 막혀서 멈춤 (물체·한계)
+                    still = still or time.monotonic()
+                    if time.monotonic() - still > 0.5:
+                        break
+                else:
+                    still = None
+                prev = q
+                self.sleep(0.05)
+            cur = cmd.copy() if not last else self.current()
+
+    def _move_spline(self, targets: list, ticks: int, speed: str) -> None:
+        """곡선 경유점 방식 (motion: spline). 곡선을 더 정확히 따르지만 실기에서 떨림이 남을 수 있다."""
         vel = ticks * TICKS_TO_DEG * self.time_scale
         spline = plan_segment(self.current(), [c for _, _, c in targets], vel_deg_s=vel,
                               min_leg_s=self.cfg.get("min_leg_sec", 0.4) / self.time_scale,
@@ -435,13 +499,6 @@ class DTRASkillExecutor:
         _, _, final_cmd = targets[-1]
         self.bot.move_all({j: float(final_cmd[i]) for i, j in enumerate(ARM_JOINTS)}, speed=ticks)
         self.bot.wait_until_settled(timeout=float(self.arm.cfg.get("pose_timeout_sec", 10.0)))
-        reached = self.current()
-        name, kf, cmd = targets[-1]
-        err = float(np.max(np.abs(kf - reached)))
-        self.stats.max_track_err_deg = max(self.stats.max_track_err_deg, err)
-        self.stats.segments += 1
-        if self.rls is not None:
-            self.rls.update(name, cmd, reached, kf)
 
     def _status(self, q: np.ndarray, poses: List[str], progress: tuple = (0, 0)) -> None:
         """카메라 패널(vision/cam_panel.py)이 읽는 현재 상태. 실패해도 동작은 계속한다."""
