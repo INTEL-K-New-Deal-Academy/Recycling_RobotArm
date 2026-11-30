@@ -3,115 +3,124 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>팔·벨트 시험 패널</title>
+<title>팔·벨트 패널</title>
 <style>
-  :root { --bg:#f4f5f7; --card:#fff; --ink:#1d2129; --mute:#6b7280; --line:#e3e5e9;
-          --ok:#1f9d55; --bad:#d64545; --warn:#c98a00; --pri:#2f6fd6; }
+  :root { --bg:#f2f3f5; --card:#fff; --ink:#1b1e24; --mute:#7a808a; --line:#e2e4e8;
+          --ok:#1f9d55; --okbg:#e4f5eb; --bad:#d64545; --badbg:#fbe6e6; --warn:#b97d00; --warnbg:#fff3d4;
+          --pri:#2f6fd6; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui, "Malgun Gothic", sans-serif; background:var(--bg); color:var(--ink); }
-  header { padding:12px 16px; background:#1d2129; color:#fff; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-  header h1 { font-size:18px; margin:0; }
-  header .conn { font-size:13px; opacity:.8; }
-  main { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:12px; padding:12px; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-  h2 { font-size:15px; margin:0 0 10px; }
-  button { font:inherit; font-size:14px; padding:7px 12px; border:1px solid var(--line); border-radius:8px;
-           background:#fff; cursor:pointer; }
-  button:hover { border-color:#b8bcc4; }
-  button.on { background:var(--ok); color:#fff; border-color:var(--ok); }
-  button.off { background:var(--bad); color:#fff; border-color:var(--bad); }
-  button.pri { background:var(--pri); color:#fff; border-color:var(--pri); }
-  button.sel { outline:2px solid var(--pri); }
-  .big { font-size:18px; padding:12px 22px; }
-  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
-  .pill { display:inline-block; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600; }
-  .pill.ok { background:#e3f5ea; color:var(--ok); } .pill.bad { background:#fbe5e5; color:var(--bad); }
-  .pill.warn { background:#fff3d6; color:var(--warn); } .pill.mute { background:#eef0f3; color:var(--mute); }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { padding:5px 4px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  .wrap { max-width:980px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0 14px; display:flex; align-items:center; gap:10px; }
+  h1 small { font-size:13px; font-weight:400; color:var(--mute); }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px;
+          box-shadow:0 1px 2px rgba(0,0,0,.05); }
+  .card h2 { font-size:16px; margin:0 0 12px; }
+  button { font:inherit; cursor:pointer; border:none; border-radius:10px; }
+
+  /* 상태 신호등 */
+  .lights { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+  .light { border-radius:12px; padding:12px; background:var(--okbg); }
+  .light .k { font-size:13px; color:var(--mute); }
+  .light .v { font-size:22px; font-weight:700; margin-top:2px; }
+  .light .s { font-size:12px; color:var(--mute); margin-top:2px; }
+  .light.ok .v { color:var(--ok); } .light.warn { background:var(--warnbg); } .light.warn .v { color:var(--warn); }
+  .light.bad { background:var(--badbg); } .light.bad .v { color:var(--bad); }
+  .light.off { background:#eceef1; } .light.off .v { color:var(--mute); }
+
+  /* 벨트 */
+  #belt { width:100%; padding:22px; font-size:22px; font-weight:700; color:#fff; background:#8a909a; }
+  #belt.on { background:var(--ok); }
+  #belt .sub { display:block; font-size:13px; font-weight:400; opacity:.9; margin-top:4px; }
+
+  /* 팔 */
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+  .seg { display:inline-flex; background:#eceef1; border-radius:10px; padding:3px; }
+  .seg button { background:transparent; padding:7px 12px; font-size:14px; color:var(--mute); }
+  .seg button.sel { background:#fff; color:var(--ink); font-weight:700; box-shadow:0 1px 2px rgba(0,0,0,.1); }
+  #torqueAll { padding:9px 16px; font-size:15px; font-weight:700; background:var(--pri); color:#fff; }
+  #torqueAll.on { background:var(--bad); }
+  .ghost { padding:9px 14px; background:#eceef1; font-size:14px; }
+  .joints { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; }
+  .joint { border:1px solid var(--line); border-radius:12px; padding:12px; }
+  .joint.offline { opacity:.45; }
+  .joint .top { display:flex; justify-content:space-between; align-items:center; }
+  .joint .name { font-weight:700; }
+  .dot { font-size:12px; padding:2px 8px; border-radius:999px; background:#eceef1; color:var(--mute); cursor:pointer; }
+  .dot.on { background:var(--okbg); color:var(--ok); }
+  .joint .ang { font-size:30px; font-weight:700; text-align:center; margin:8px 0; font-variant-numeric:tabular-nums; }
+  .joint .btns { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .joint .btns button { padding:14px 0; font-size:22px; font-weight:700; background:#eef3fc; color:var(--pri); }
+  .joint .btns button:disabled { background:#f1f2f4; color:#b9bdc4; cursor:not-allowed; }
+  .joint .meta { font-size:12px; color:var(--mute); text-align:center; margin-top:8px; }
+  .hint { font-size:13px; color:var(--mute); }
+
+  details { background:var(--card); border-radius:14px; padding:12px 16px; }
+  summary { cursor:pointer; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+  th, td { padding:6px 4px; border-bottom:1px solid var(--line); text-align:right; }
   th:first-child, td:first-child { text-align:left; }
-  td.bad { color:var(--bad); font-weight:700; } td.warn { color:var(--warn); font-weight:700; }
-  .jog td { text-align:center; } .jog td:first-child { text-align:left; }
-  .jog button { padding:5px 9px; min-width:44px; }
-  .mute { color:var(--mute); font-size:12px; }
-  #log { font:12px/1.5 ui-monospace, Consolas, monospace; background:#111; color:#ddd; padding:8px;
-         border-radius:8px; height:180px; overflow:auto; white-space:pre-wrap; }
-  #toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#1d2129; color:#fff;
-           padding:8px 16px; border-radius:8px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
+  td.bad { color:var(--bad); font-weight:700; }
+  #log { font:12px/1.5 ui-monospace, Consolas, monospace; background:#16181c; color:#ddd; padding:8px;
+         border-radius:8px; height:160px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
+  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1b1e24; color:#fff;
+           padding:10px 18px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
   #toast.show { opacity:1; } #toast.err { background:var(--bad); }
+
+  @media (max-width:700px) {
+    .lights { grid-template-columns:repeat(2, 1fr); }
+    .joints { grid-template-columns:repeat(2, 1fr); }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>팔·벨트 동시 구동 시험</h1>
-  <span class="conn" id="conn">연결 중…</span>
-</header>
+<div class="wrap">
+  <h1>팔·벨트 패널 <small id="conn">연결 중…</small></h1>
 
-<main>
-  <section>
+  <div class="card">
+    <div class="lights">
+      <div class="light off" id="lArm"><div class="k">로봇팔</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lMotorV"><div class="k">모터 전압</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lPiV"><div class="k">Pi 전원</div><div class="v">-</div><div class="s"></div></div>
+      <div class="light off" id="lPi"><div class="k">Pi 메모리·온도</div><div class="v">-</div><div class="s"></div></div>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>컨베이어 벨트</h2>
-    <div class="row">
-      <span id="beltState" class="pill mute">-</span>
-      <span class="mute" id="beltSince"></span>
-    </div>
-    <div class="row">
-      <button class="on big" onclick="api('belt',{on:true})">켜기</button>
-      <button class="off big" onclick="api('belt',{on:false})">끄기</button>
-    </div>
-  </section>
+    <button id="belt" onclick="api('belt',{on:!last.belt.on})">-</button>
+  </div>
 
-  <section>
-    <h2>Pi 상태</h2>
+  <div class="card">
+    <h2>로봇팔</h2>
+    <div class="bar">
+      <button id="torqueAll" onclick="toggleAll()">토크 켜기</button>
+      <span class="seg" id="steps"></span>
+      <span class="seg" id="speeds"></span>
+      <button class="ghost" onclick="api('stop',{})">멈춤</button>
+    </div>
+    <div class="hint" id="armHint"></div>
+    <div class="joints" id="joints"></div>
+  </div>
+
+  <details>
+    <summary>자세히 보기 (벨트 켜짐 / 꺼짐 비교, 기록)</summary>
     <table>
-      <tr><th>5V 입력</th><td id="ext5v">-</td></tr>
-      <tr><th>저전압·제한</th><td id="thr">-</td></tr>
-      <tr><th>CPU 온도</th><td id="cpu">-</td></tr>
-      <tr><th>부하 (1분)</th><td id="load">-</td></tr>
-      <tr><th>메모리 여유 / 전체</th><td id="mem">-</td></tr>
-      <tr><th>패널 메모리</th><td id="rss">-</td></tr>
-    </table>
-  </section>
-
-  <section style="grid-column:1/-1">
-    <h2>로봇팔 <span id="armState" class="pill mute">-</span></h2>
-    <div class="row">
-      <button class="pri" onclick="api('torque',{on:true})">전체 토크 켜기</button>
-      <button onclick="if(confirm('팔이 처집니다. 손으로 받쳤나요?'))api('torque',{on:false})">전체 토크 끄기</button>
-      <button onclick="api('stop',{})">그 자리에서 멈춤</button>
-      <button onclick="api('reconnect',{})">팔 다시 연결</button>
-    </div>
-    <div class="row">
-      <span>한 번에</span><span id="steps"></span>
-      <span style="margin-left:12px">속도</span><span id="speeds"></span>
-    </div>
-    <div style="overflow-x:auto">
-    <table class="jog">
-      <thead><tr><th>관절</th><th>응답</th><th>각도°</th><th>전압V</th><th>온도°C</th><th>부하</th>
-        <th>토크</th><th>움직이기</th></tr></thead>
-      <tbody id="joints"></tbody>
-    </table>
-    </div>
-    <div class="mute" id="armErr"></div>
-  </section>
-
-  <section style="grid-column:1/-1">
-    <h2>벨트 켜짐 / 꺼짐 비교 <button style="float:right" onclick="api('reset_stats',{})">기록 초기화</button></h2>
-    <table>
-      <thead><tr><th></th><th>측정 횟수</th><th>모터 최저 전압</th><th>모터 응답 없음</th>
-        <th>Pi 5V 최저</th><th>Pi 저전압 횟수</th></tr></thead>
+      <thead><tr><th></th><th>측정</th><th>모터 최저 V</th><th>모터 응답 없음</th><th>Pi 5V 최저</th><th>Pi 저전압</th></tr></thead>
       <tbody id="stats"></tbody>
     </table>
-    <div class="mute" id="statsSince"></div>
-  </section>
-
-  <section style="grid-column:1/-1">
-    <h2>기록</h2>
+    <div class="bar" style="margin-top:10px">
+      <span class="hint" id="statsSince"></span>
+      <button class="ghost" onclick="api('reset_stats',{})">비교 기록 초기화</button>
+      <button class="ghost" onclick="api('reconnect',{})">팔 다시 연결</button>
+    </div>
     <div id="log"></div>
-  </section>
-</main>
+  </details>
+</div>
 <div id="toast"></div>
 
 <script>
+const NAMES = {1:'베이스', 2:'어깨', 3:'팔꿈치', 4:'손목 굽힘', 5:'손목 회전', 6:'그리퍼'};
 let step = 2, speed = null, built = false, last = null;
 const $ = id => document.getElementById(id);
 const f = (v, d=1) => v == null ? '-' : Number(v).toFixed(d);
@@ -120,7 +129,6 @@ function toast(msg, err) {
   const t = $('toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
   clearTimeout(t._h); t._h = setTimeout(() => t.className = '', 2200);
 }
-
 async function api(name, body) {
   try {
     const r = await fetch('/api/' + name, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -129,81 +137,97 @@ async function api(name, body) {
   } catch (e) { toast('패널에 연결할 수 없습니다', true); }
   load();
 }
+function toggleAll() {
+  const anyOn = last.arm.joints.some(j => j.torque_enabled);
+  if (anyOn && !confirm('토크를 끄면 팔이 처집니다. 손으로 받쳤나요?')) return;
+  api('torque', {on: !anyOn});
+}
+function toggleOne(id) {
+  const j = last.arm.joints.find(x => x.id === id);
+  if (j.torque_enabled && !confirm(`${NAMES[id]} 토크를 끄면 그 관절이 처질 수 있습니다. 끌까요?`)) return;
+  api('torque', {joint:id, on:!j.torque_enabled});
+}
+function setLight(id, cls, v, s) {
+  const el = $(id); el.className = 'light ' + cls;
+  el.querySelector('.v').textContent = v; el.querySelector('.s').textContent = s || '';
+}
 
-function buildControls(d) {
-  $('steps').innerHTML = d.jog.steps.map(s =>
-    `<button data-step="${s}" onclick="step=${s};mark()">${s}°</button>`).join(' ');
-  const sp = Object.entries(d.jog.speeds);
-  speed = speed ?? sp[0][1];
-  $('speeds').innerHTML = sp.map(([k, v]) =>
-    `<button data-speed="${v}" onclick="speed=${v};mark()">${k}</button>`).join(' ');
+function build(d) {
+  $('steps').innerHTML = d.jog.steps.map(s => `<button data-step="${s}" onclick="step=${s};mark()">${s}°</button>`).join('');
+  const sp = Object.entries(d.jog.speeds); speed = speed ?? sp[0][1];
+  $('speeds').innerHTML = sp.map(([k, v]) => `<button data-speed="${v}" onclick="speed=${v};mark()">${k}</button>`).join('');
   $('joints').innerHTML = d.arm.joints.map(j => `
-    <tr id="j${j.id}">
-      <td>${j.id} ${j.name}</td><td class="on"></td><td class="ang"></td><td class="v"></td>
-      <td class="t"></td><td class="ld"></td>
-      <td><button class="tq" onclick="toggleTorque(${j.id})">-</button></td>
-      <td><button onclick="api('jog',{joint:${j.id},deg:-step,speed})">−</button>
-          <button onclick="api('jog',{joint:${j.id},deg:step,speed})">+</button></td>
-    </tr>`).join('');
+    <div class="joint" id="j${j.id}">
+      <div class="top"><span class="name">${NAMES[j.id] || j.name}</span>
+        <span class="dot" onclick="toggleOne(${j.id})">-</span></div>
+      <div class="ang">-</div>
+      <div class="btns">
+        <button onclick="api('jog',{joint:${j.id},deg:-step,speed})">−</button>
+        <button onclick="api('jog',{joint:${j.id},deg:step,speed})">+</button>
+      </div>
+      <div class="meta">-</div>
+    </div>`).join('');
   built = true; mark();
 }
 function mark() {
   document.querySelectorAll('[data-step]').forEach(b => b.classList.toggle('sel', +b.dataset.step === step));
   document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('sel', +b.dataset.speed === speed));
 }
-function toggleTorque(id) {
-  const j = last.arm.joints.find(x => x.id === id);
-  if (j.torque_enabled && !confirm(`${j.name} 토크를 끄면 그 관절이 처질 수 있습니다. 끌까요?`)) return;
-  api('torque', {joint:id, on:!j.torque_enabled});
-}
 
 function render(d) {
-  last = d;
-  if (!built) buildControls(d);
-  $('conn').textContent = `팔 ${d.arm.port} · 벨트 ${d.belt.fake ? '가상' : 'GPIO'} · ${new Date().toLocaleTimeString()}`;
-  const b = $('beltState');
-  b.textContent = d.belt.on ? '도는 중' : '멈춤'; b.className = 'pill ' + (d.belt.on ? 'ok' : 'mute');
-  $('beltSince').textContent = `${Math.round(d.now - d.belt.since)}초째`;
+  last = d; if (!built) build(d);
+  const lim = d.limits, p = d.pi, js = d.arm.joints;
+  $('conn').textContent = `${d.belt.fake ? '가상 벨트' : '벨트 GPIO'} · ${d.arm.port === 'fake' ? '가상 팔' : '팔 ' + d.arm.port}`;
 
-  const p = d.pi, lim = d.limits;
-  $('ext5v').textContent = p.ext5v == null ? '읽을 수 없음' : p.ext5v.toFixed(3) + ' V';
-  $('ext5v').className = p.ext5v != null && p.ext5v < lim.pi_5v ? 'bad' : '';
-  $('thr').textContent = p.throttled == null ? '읽을 수 없음' : (p.throttled_text.length ? p.throttled_text.join(', ') : '없음') + ` (${p.throttled})`;
-  $('thr').className = p.throttled_text && p.throttled_text.some(t => t.startsWith('지금')) ? 'bad'
-                     : (p.throttled_text && p.throttled_text.length ? 'warn' : '');
-  $('cpu').textContent = f(p.cpu_temp) + ' °C';
-  $('load').textContent = f(p.load1, 2);
-  $('mem').textContent = p.mem_total_mb ? `${p.mem_avail_mb} / ${p.mem_total_mb} MB` : '-';
-  $('rss').textContent = f(p.panel_rss_mb) + ' MB';
+  // 신호등
+  const online = js.filter(j => j.online).length;
+  if (!d.arm.connected) setLight('lArm', 'bad', '연결 안 됨', d.arm.error.slice(0, 40));
+  else setLight('lArm', online === 6 ? 'ok' : 'bad', online === 6 ? '정상' : `${6 - online}개 응답 없음`, `모터 ${online}/6`);
+  const vs = js.map(j => j.voltage).filter(v => v != null);
+  if (!vs.length) setLight('lMotorV', 'off', '-');
+  else { const mn = Math.min(...vs); setLight('lMotorV', mn < lim.motor_v ? 'bad' : 'ok', mn.toFixed(1) + ' V', mn < lim.motor_v ? `${lim.motor_v}V 미만` : '정상'); }
+  const now = (p.throttled_text || []).filter(t => t.startsWith('지금'));
+  if (p.ext5v == null && p.throttled == null) setLight('lPiV', 'off', '-', '읽을 수 없음');
+  else setLight('lPiV', (now.length || (p.ext5v != null && p.ext5v < lim.pi_5v)) ? 'bad'
+                       : (p.throttled_text || []).length ? 'warn' : 'ok',
+                f(p.ext5v, 2) + ' V', now.length ? now.join(', ') : (p.throttled_text || []).length ? '부팅 후 저전압 있었음' : '저전압 없음');
+  if (p.mem_total_mb == null) setLight('lPi', 'off', '-', '읽을 수 없음');
+  else { const pct = Math.round(100 * p.mem_avail_mb / p.mem_total_mb);
+         setLight('lPi', pct < 15 || p.cpu_temp >= 80 ? 'bad' : pct < 30 || p.cpu_temp >= 70 ? 'warn' : 'ok',
+                  `여유 ${pct}%`, `${p.mem_avail_mb}MB 남음 · ${f(p.cpu_temp, 0)}°C`); }
 
-  const a = $('armState');
-  const online = d.arm.joints.filter(j => j.online).length;
-  a.textContent = !d.arm.connected ? '연결 안 됨' : `모터 ${online}/6 응답`;
-  a.className = 'pill ' + (!d.arm.connected ? 'bad' : online === 6 ? 'ok' : 'warn');
-  $('armErr').textContent = d.arm.error || '';
-  for (const j of d.arm.joints) {
-    const r = $('j' + j.id); if (!r) continue;
-    r.querySelector('.on').textContent = j.online ? '●' : '✕';
-    r.querySelector('.on').className = 'on ' + (j.online ? '' : 'bad');
-    r.querySelector('.ang').textContent = f(j.angle_deg);
-    const v = r.querySelector('.v'); v.textContent = f(j.voltage);
-    v.className = 'v ' + (j.voltage != null && j.voltage < lim.motor_v ? 'bad' : '');
-    const t = r.querySelector('.t'); t.textContent = j.temperature ?? '-';
-    t.className = 't ' + (j.temperature >= 55 ? 'bad' : j.temperature >= 45 ? 'warn' : '');
-    r.querySelector('.ld').textContent = j.load ?? '-';
-    const tq = r.querySelector('.tq');
-    tq.textContent = j.torque_enabled ? '켜짐' : j.online ? '꺼짐' : '-';
-    tq.className = 'tq ' + (j.torque_enabled ? 'on' : '');
+  // 벨트
+  const b = $('belt'), sec = Math.round(d.now - d.belt.since);
+  b.className = d.belt.on ? 'on' : '';
+  b.innerHTML = (d.belt.on ? '벨트 도는 중' : '벨트 멈춤') +
+    `<span class="sub">${d.belt.on ? '누르면 멈춥니다' : '누르면 켭니다'} · ${sec}초째</span>`;
+
+  // 팔
+  const anyOn = js.some(j => j.torque_enabled);
+  $('torqueAll').textContent = anyOn ? '토크 끄기' : '토크 켜기';
+  $('torqueAll').className = anyOn ? 'on' : '';
+  $('armHint').textContent = !d.arm.connected ? '팔이 연결되지 않았습니다. 아래 "자세히 보기"에서 다시 연결하세요.'
+    : anyOn ? '' : '움직이려면 먼저 "토크 켜기"를 누르세요. 처음엔 1~2°, 느리게.';
+  $('armHint').style.marginBottom = $('armHint').textContent ? '10px' : '0';
+  for (const j of js) {
+    const c = $('j' + j.id); if (!c) continue;
+    c.classList.toggle('offline', !j.online);
+    c.querySelector('.ang').textContent = j.angle_deg == null ? '-' : f(j.angle_deg) + '°';
+    const dot = c.querySelector('.dot');
+    dot.textContent = !j.online ? '응답 없음' : j.torque_enabled ? '토크 켜짐' : '토크 꺼짐';
+    dot.className = 'dot' + (j.torque_enabled ? ' on' : '');
+    c.querySelectorAll('.btns button').forEach(x => x.disabled = !j.torque_enabled);
+    c.querySelector('.meta').textContent = j.online ? `${f(j.voltage)}V · ${j.temperature ?? '-'}°C · 부하 ${j.load ?? '-'}` : '';
   }
 
+  // 자세히
   const row = (label, s) => `<tr><td>${label}</td><td>${s.samples}</td>
-    <td class="${s.motor_min_v != null && s.motor_min_v < lim.motor_v ? 'bad' : ''}">${f(s.motor_min_v)} V</td>
+    <td class="${s.motor_min_v != null && s.motor_min_v < lim.motor_v ? 'bad' : ''}">${f(s.motor_min_v)}</td>
     <td class="${s.motor_missed ? 'bad' : ''}">${s.motor_missed}</td>
-    <td class="${s.pi_min_5v != null && s.pi_min_5v < lim.pi_5v ? 'bad' : ''}">${f(s.pi_min_5v, 3)} V</td>
+    <td class="${s.pi_min_5v != null && s.pi_min_5v < lim.pi_5v ? 'bad' : ''}">${f(s.pi_min_5v, 3)}</td>
     <td class="${s.pi_undervolt ? 'bad' : ''}">${s.pi_undervolt}</td></tr>`;
   $('stats').innerHTML = row('벨트 켜짐', d.stats.belt_on) + row('벨트 꺼짐', d.stats.belt_off);
-  $('statsSince').textContent = `기록 시작 ${new Date(d.stats_since * 1000).toLocaleTimeString()} · 1초마다 측정`;
-
+  $('statsSince').textContent = `기록 시작 ${new Date(d.stats_since * 1000).toLocaleTimeString()} · 1초마다`;
   const lg = $('log'), atBottom = lg.scrollTop + lg.clientHeight >= lg.scrollHeight - 4;
   lg.textContent = d.log.join('\n'); if (atBottom) lg.scrollTop = lg.scrollHeight;
 }
