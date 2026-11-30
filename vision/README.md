@@ -60,6 +60,25 @@ python -m vision.infer --video raw_data/영상.mp4 --save-out demo_out.mp4 --max
 python -m unittest discover -s vision/tests -v
 ```
 
+## 컵 등록하기 (학습 없음, 약 5분)
+
+`arm/teach.py`처럼 안내를 따라 Enter만 누르면 됩니다. GPU·PyTorch가 필요 없습니다.
+
+```powershell
+# 카메라 번호 확인: 옆(주) 카메라 = --side, 위 카메라 = --top (없으면 --top 생략)
+python -m vision.enroll_cups --side 0 --top 2          # 등록
+python -m vision.enroll_cups --side 0 --top 2 --test   # 확인 (Ctrl+C로 종료)
+python -m vision.enroll_cups --fake                    # 카메라 없이 흐름만 연습
+```
+
+1. 벨트를 비우고 팔은 대기 자세 → Enter (빈 벨트 화면을 기억)
+2. 4종류(종이컵 뚜껑 O/X, 투명컵 뚜껑 O/X)마다 픽업 자리에 놓고 Enter → 2~3 cm 옮기고 Enter
+3. 기억 파일이 `robot_state/memory/cup_bank.npz`에 저장됨 (현장마다 다르므로 Git에 올리지 않음)
+
+- 팝콘통은 등록하지 않습니다. 등록한 컵과 다르면 자동으로 `OTHER_TRASH`(집지 않음)가 됩니다.
+- 한 종류만 다시 하려면 `--only clear_pet_with_lid`처럼 이름을 붙입니다.
+- 조명이나 카메라 위치가 크게 바뀌면 다시 등록합니다(5분).
+
 ## 남은 실기 할 일
 - 실제 벨트·컵 샘플 촬영 및 기준선(`u_geom_threshold`) 실측 조정
 - 이 프로젝트 환경에서 정확도·처리 시간 측정 (`test` 이슈로 `docs/experiments/` 기록)
