@@ -1,37 +1,36 @@
 {
   "robot": "follower",
-  "source": "LeRobot so_follower/follower.json (2026-11-06)",
+  "source": "LeRobot so_follower/follower.json (2026-11-30)",
   "joints": {
     "1": {
-      "min": 733,
-      "max": 3263,
-      "homing_offset": -1955
+      "min": 723,
+      "max": 3456,
+      "homing_offset": -1937
     },
     "2": {
-      "min": 827,
-      "max": 3248,
-      "homing_offset": -1174
+      "min": 830,
+      "max": 3287,
+      "homing_offset": -1183
     },
     "3": {
-      "min": 781,
-      "max": 3047,
-      "homing_offset": -1967
+      "min": 827,
+      "max": 3105,
+      "homing_offset": -2039
     },
     "4": {
-      "min": 777,
-      "max": 3131,
-      "homing_offset": -1582
+      "min": 793,
+      "max": 3171,
+      "homing_offset": -1594
     },
     "5": {
       "min": 0,
       "max": 4095,
-      "homing_offset": -1290
+      "homing_offset": 1800
     },
     "6": {
-      "min": 3040,
-      "max": 3572,
-      "homing_offset": -1939
+      "min": 1518,
+      "max": 3110,
+      "homing_offset": -416
     }
-  },
-  "note": "gripper min 2010->3040 (2026-11-27): jaws touch at ~3040. max 3572 = servo EEPROM limit; by hand it opens past 4095 seam (~4580)."
+  }
 }
