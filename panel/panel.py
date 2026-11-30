@@ -41,7 +41,9 @@ from soarm.driver_sdk import JOINT_IDS, JOINT_NAMES  # noqa: E402
 
 # ── 실측해서 바꿀 값 (CLAUDE.md 4.2) ─────────────────────────────────────
 HTTP_PORT = 8000
-ARM_PORT = "/dev/ttyACM0"        # 2026-11-30 Pi(recycle-pi)에서 확인 (CH340, by-id ...5B3D041078)
+# USB 를 다시 꽂으면 ttyACM0 → ttyACM1 처럼 번호가 바뀐다 (2026-11-30 실측). by-id 경로는 그대로라 이걸 쓴다
+ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00"   # 2026-11-30 Pi(recycle-pi) 확인
+RECONNECT_AFTER = 3              # 모터 6개가 모두 응답 없는 상태가 이만큼 이어지면 다시 연결 (STATUS_EVERY_SEC 단위)
 BELT_PIN = 17                    # conveyor/README.md 배선 기준 (GPIO17 = 11번 핀)
 JOG_STEPS_DEG = (1, 2, 5, 10)    # 화면에서 고르는 한 번 이동 각도
 JOG_SPEEDS = {"느리게": 60, "보통": 200}   # 서보 속도 (틱/초). 60 = arm/config.yaml speed.test
@@ -147,6 +149,7 @@ class Panel:
         self.stats_since = time.time()
         self.log: deque = deque(maxlen=200)
         self._stop = threading.Event()
+        self._dead_polls = 0
         self.connect_arm()
 
     def note(self, msg: str) -> None:
@@ -155,7 +158,8 @@ class Panel:
         print(line, flush=True)
 
     # 팔 연결
-    def connect_arm(self) -> None:
+    def connect_arm(self, quiet: bool = False) -> None:
+        """quiet=True: 연결이 안 된 채 다시 시도할 때 같은 실패 메시지를 매번 기록하지 않는다"""
         with self.arm_lock:
             if self.bot is not None:
                 try:
@@ -168,8 +172,9 @@ class Panel:
                 self.arm_error = ""
                 self.note(f"팔 연결: {self.bot}")
             except Exception as e:  # noqa: BLE001 — 화면에 보여 주고 패널은 계속 돈다
+                if not (quiet and self.arm_error == str(e)):
+                    self.note(f"팔 연결 실패: {e}")
                 self.arm_error = str(e)
-                self.note(f"팔 연결 실패: {e}")
 
     # 상태 읽기 (백그라운드)
     def poll_loop(self) -> None:
@@ -187,6 +192,14 @@ class Panel:
                 except Exception as e:  # noqa: BLE001 — 시리얼이 끊겨도 패널은 계속
                     self.arm_error = f"상태 읽기 실패: {e}"
         self.joints = joints
+        # USB 가 빠졌다 다시 꽂히면 열려 있던 포트는 죽는다 → 모두 응답 없음이 이어지면 다시 연다
+        dead = self.bot is None or not joints or not any(j.get("online") for j in joints.values())
+        self._dead_polls = self._dead_polls + 1 if dead else 0
+        if self._dead_polls >= RECONNECT_AFTER:
+            self._dead_polls = 0
+            if self.bot is not None:
+                self.note("모터 응답 없음이 이어져 팔을 다시 연결합니다")
+            self.connect_arm(quiet=self.bot is None)
         self.pi = pi_status()
         s = self.stats["belt_on" if self.belt.on else "belt_off"]
         s["samples"] += 1

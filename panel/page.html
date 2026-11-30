@@ -121,7 +121,7 @@
 
 <script>
 const NAMES = {1:'베이스', 2:'어깨', 3:'팔꿈치', 4:'손목 굽힘', 5:'손목 회전', 6:'그리퍼'};
-let step = 2, speed = null, built = false, last = null;
+let step = 2, speed = null, built = false, last = null, lastHint = null;
 const $ = id => document.getElementById(id);
 const f = (v, d=1) => v == null ? '-' : Number(v).toFixed(d);
 
@@ -177,7 +177,7 @@ function mark() {
 function render(d) {
   last = d; if (!built) build(d);
   const lim = d.limits, p = d.pi, js = d.arm.joints;
-  $('conn').textContent = `${d.belt.fake ? '가상 벨트' : '벨트 GPIO'} · ${d.arm.port === 'fake' ? '가상 팔' : '팔 ' + d.arm.port}`;
+  $('conn').textContent = `${d.belt.fake ? '가상 벨트' : '벨트 GPIO'} · ${d.arm.port === 'fake' ? '가상 팔' : '팔 USB'}`;
 
   // 신호등
   const online = js.filter(j => j.online).length;
@@ -206,8 +206,12 @@ function render(d) {
   const anyOn = js.some(j => j.torque_enabled);
   $('torqueAll').textContent = anyOn ? '토크 끄기' : '토크 켜기';
   $('torqueAll').className = anyOn ? 'on' : '';
-  $('armHint').textContent = !d.arm.connected ? '팔이 연결되지 않았습니다. 아래 "자세히 보기"에서 다시 연결하세요.'
+  const lost = !d.arm.connected || online === 0;
+  const hint = lost
+    ? '팔과 연결이 끊겼습니다. USB·모터 전원을 확인하세요. 3초마다 자동으로 다시 연결합니다. '
+      + '<button class="ghost" onclick="api(\'reconnect\',{})">지금 다시 연결</button>'
     : anyOn ? '' : '움직이려면 먼저 "토크 켜기"를 누르세요. 처음엔 1~2°, 느리게.';
+  if (hint !== lastHint) { $('armHint').innerHTML = hint; lastHint = hint; }   // 버튼을 매초 새로 만들지 않게
   $('armHint').style.marginBottom = $('armHint').textContent ? '10px' : '0';
   for (const j of js) {
     const c = $('j' + j.id); if (!c) continue;

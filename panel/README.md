@@ -19,10 +19,11 @@ python3 panel/panel.py
 # 노트북에서 실물 없이 화면만 확인
 python panel/panel.py --arm fake --belt fake
 ```
-- `--arm` 팔 포트 (기본 `/dev/ttyACM0`), `--belt gpio|fake`, `--belt-pin` (기본 17), `--port` 웹 포트 (기본 8000)
+- `--arm` 팔 포트 (기본 `/dev/serial/by-id/...5B3D041078-if00`: USB를 다시 꽂아 `ttyACM0`→`ttyACM1`로 바뀌어도 그대로), `--belt gpio|fake`, `--belt-pin` (기본 17), `--port` 웹 포트 (기본 8000)
 - 실측해서 바꿀 값(이동 각도, 속도, 경고 기준 전압)은 `panel.py` 위쪽 상수에 모여 있습니다.
 
 ### 주의
+- USB가 빠졌다 다시 꽂히면 3초 안에 자동으로 다시 연결합니다.
 - 켤 때는 연결·상태 읽기만 합니다. 팔을 움직이려면 먼저 토크를 켭니다 (토크가 꺼진 관절은 움직이지 않음).
 - Ctrl+C로 끄면 벨트 끄기 → `home` 자세가 있으면 천천히 이동 → 토크 끄기 순서로 멈춥니다. `home` 자세가 없으면 바로 토크를 끄므로, 끄기 전에 팔을 손으로 받칩니다.
 - `conveyor/app.py`와 같이 켜지 않습니다 (둘 다 GPIO17 사용). 벨트 제어는 `conveyor/`에 함수가 생기면 그걸 쓰도록 바꿉니다.
