@@ -1,6 +1,6 @@
 # arm — 로봇팔 제어
 
-담당: **A (예은, @ye2un96-tech)**
+담당: **A (예은, @ye2un96-tech)**, **C (이름, @yooneerum)** 공동 (2026-11-30부터)
 
 SO-ARM101(Feetech STS3215) 조립과 동작을 맡습니다.
 
