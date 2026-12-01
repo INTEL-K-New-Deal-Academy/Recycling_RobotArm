@@ -30,7 +30,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 ### 범위 지키기
 - 발표 시연에 필요한 기능이 먼저다. 범위 밖 기능(README 3절)은 시연 흐름이 끝까지 돌아간 뒤에만 손댄다.
 - 단, 범위 밖 기능을 나중에 붙일 수 있게 **막지는 않는다.** (예: 분리 동작을 부품별 함수로 나눠 두면, 나중에 팝콘 통 처리를 추가하기 쉽다.)
-- 벨트 정지·출발은 `conveyor/app.py` 한 프로그램만 GPIO를 제어하고, 다른 프로그램은 팀장·통합 담당(C)이 `interfaces/`에 정한 약속으로 명령을 보낸다 (현재 `conveyor/app.py`의 HTTP 방식 기준, #40).
+- 벨트 정지·출발은 Pi의 **팀 패널(`panel/panel.py`) 한 프로그램만** GPIO17을 제어하고, 다른 프로그램은 팀장·통합 담당(C)이 `interfaces/`에 정한 HTTP 약속으로 명령을 보낸다 (2026-12-01 결정, #40·#43). `conveyor/app.py`는 쓰지 않는다 (#50).
 
 ---
 
@@ -40,7 +40,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 |---|---|---|---|---|---|
 | A | 예은 | `@ye2un96-tech` | 로봇팔 제어 — 조립, 서보 각도 조정, 집기·옮기기 동작, 그리퍼 힘 조절 (C와 공동) | | `arm/` (C와 공동) |
 | B | 재상 | `@ijaesang807-tech` | 컨베이어·기구 — 컨베이어 제작·조립, 컨베이어 제어 코드 | Pi GPIO 릴레이 제어 코드 | `conveyor/` |
-| C | 이름 | `@yooneerum` | 팀장 / 통합 — 일정 관리, 신호 약속 정하기, 메인 프로그램(AI 결과 → 컨베이어·로봇팔 전달), 전체 흐름 합치기, 발표 | Git 리뷰어, ROS 통신, 패널 제작, 로봇팔 제어(A와 공동) | `interfaces/`, `main/`, `panel/`, `docs/`, `.github/`, `arm/` (A와 공동) |
+| C | 이름 | `@yooneerum` | 팀장 / 통합 — 일정 관리, 신호 약속 정하기, 메인 프로그램(AI 결과 → 컨베이어·로봇팔 전달), 전체 흐름 합치기, 발표 | Git 리뷰어, 통신(HTTP), 패널 제작, 로봇팔 제어(A와 공동) | `interfaces/`, `main/`, `panel/`, `docs/`, `.github/`, `arm/` (A와 공동) |
 | D | 승준 | `@5Color` | AI 비전 모델 — DTRA 모델 학습·적용, 컵 인식·집을 위치 판별 | Docker 관리 | `vision/`, `docker/` |
 
 - 폴더 구조는 README 8절, 폴더별 할 일은 각 폴더의 `README.md`에 있다.
@@ -186,7 +186,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 
 전체 내용은 [README.md](README.md) 5절. Claude가 코드를 쓸 때 지킬 것만 여기 적는다.
 
-- **ROS 2 Humble, `ROS_DOMAIN_ID=4`.** 모든 장비·컨테이너에서 같은 값을 쓴다.
+- **통신은 HTTP** (2026-12-01 결정, ROS 2는 쓰지 않는다). 노트북 → Pi 팀 패널(`:8000`)로 명령하고, 코드에서는 `interfaces/pi_http.py`의 `PiClient`만 쓴다. 주소·명령은 [interfaces/README.md](interfaces/README.md).
 - **로봇팔 제어는 `soarm` SDK(pyserial)** 를 쓴다. `robot-delivery/arm/arm_control/soarm/`에서 가져오고, 새로 짜지 않는다. 모터는 Feetech STS3215.
 - **AI 비전은 DTRA v3.1** ([5Color/dtra](https://github.com/5Color/dtra), `v3.1.0` 태그, D 담당, Pi 5에서는 ONNX로 실행). 외부 저장소이므로 이 저장소에 코드를 복사하지 않고 태그로 버전을 고정해 쓴다 (설치 방식은 D가 정함, TBD). 모델 구조·학습 코드는 D와 상의 없이 바꾸지 않는다.
 - **버전 고정**: numpy 1.26.4, protobuf 3.20.3. ONNX 관련 설치·업그레이드 때 이 둘을 바꾸지 않는다. PyTorch는 Pi 2.3.1 / 학습 서버 2.8, ONNX Runtime 1.19.2, ONNX 1.16.2(opset 17).
