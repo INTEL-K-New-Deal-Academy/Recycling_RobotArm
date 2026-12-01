@@ -19,13 +19,11 @@
 
 ## 파일
 - `relay.py`: 3초 ON / 2초 OFF 반복 동작 테스트
-- `app.py`: 테스트용 웹 제어 페이지 (포트 5000) — 켜기 / 끄기 / 느리게(펄스, 2초 주기)
-
+- 벨트는 팀 패널(`panel/panel.py`, Pi :8000)에서 켜고 끕니다.
+  
 ## 실행
 ```bash
-sudo apt install -y python3-flask   # 처음 한 번
 python3 conveyor/relay.py           # 동작 테스트 (Ctrl+C로 정지)
-python3 conveyor/app.py             # 브라우저에서 http://<Pi IP>:5000
 ```
 
 ## 주의
