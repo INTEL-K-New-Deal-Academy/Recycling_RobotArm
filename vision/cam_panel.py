@@ -7,6 +7,9 @@
 - ① 카메라: MJPEG 실시간 스트림. 인식한 물체에 상자·이름을 겹쳐 그린다.
 - ② 인식: `vision.enroll_cups` 로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
      팔이 움직이는 동안은 화면 전체가 바뀌어 배경 비교가 의미 없으므로 판별을 쉰다.
+- 메인 프로그램용: GET http://<노트북>:8765/cup → {"status": "paper_cup_with_lid", "has_lid": true,
+     "confidence": 0.93, "stable": true, ...}  (stable = 같은 판별이 연속 3번, 약 1초)
+     카메라 두 대면 패널을 두 개 띄운다: 캠1 --port 8765, 암캠 --port 8766 --bank robot_state/memory/grip_bank.npz
 - ③ 행동: `vision.run_dtra_arm` 이 남기는 robot_state/arm_status.json 을 읽어 현재 단계·자세·관절 명령을 보여 준다.
      (팔 포트는 열지 않는다 — 구동 프로그램과 포트를 다투지 않음)
 """
@@ -42,6 +45,9 @@ class Panel:
         self.recog: dict = {"state": "준비 중"}
         self.want_bg = True
         self.running = True
+        from vision.dtra_see import StableVoter
+        self.voter = StableVoter(n=3, min_conf=0.5)
+        self.cup: dict = {"status": "UNKNOWN", "stable": False, "time": time.time()}
         self.fake = fake
         self.clf = None
         self.bank = bank
@@ -94,6 +100,7 @@ class Panel:
                 elif d.get("paused"):
                     self.recog = {"state": "팔이 움직이는 중 — 판별 쉼", "decision": d.get("decision")}
                 elif r:
+                    self._update_cup(r["status"], r["cup_type"], r["has_lid"], r["confidence"], r["is_cup"])
                     self.recog = {"state": "판별 중", "label": STATUS_KO.get(r["status"], r["status"]),
                                   "cup_type": r["cup_type"],
                                   "lid": None if r["has_lid"] is None else ("뚜껑 있음" if r["has_lid"] else "뚜껑 없음"),
@@ -134,6 +141,7 @@ class Panel:
                 last_rec = time.time()
                 try:
                     res = self.clf.predict(rgb)
+                    self._update_cup(res.status, res.cup_type, res.has_lid, float(res.confidence), bool(res.is_cup))
                     self.recog = {
                         "state": "판별 중",
                         "label": STATUS_KO.get(res.status, res.status),
@@ -166,6 +174,21 @@ class Panel:
         if ok:
             with self.lock:
                 self.jpeg = buf.tobytes()
+
+    def _update_cup(self, status: str, cup_type: str, has_lid, conf: float, is_cup: bool) -> None:
+        """메인 프로그램용 결과. 같은 판별이 연속 3번(약 1초) 나와야 stable=True."""
+        stable = self.voter.feed(status, conf)
+        self.cup = {"time": time.time(), "status": status, "cup_type": cup_type, "has_lid": has_lid,
+                    "is_cup": is_cup, "confidence": round(conf, 3), "stable": stable is not None,
+                    "stable_status": stable}
+
+    def cup_state(self) -> dict:
+        """GET /cup — 오래된 결과(1.5초 넘음)나 팔 이동·빈 화면 기억 중이면 UNKNOWN."""
+        c = dict(self.cup)
+        if time.time() - c.get("time", 0) > 1.5:
+            c.update(status="UNKNOWN", stable=False, stable_status=None)
+        c["age_sec"] = round(time.time() - self.cup.get("time", 0), 2)
+        return c
 
     def state(self) -> dict:
         return {"fps": round(self.fps, 1), "recog": self.recog, "arm": self.arm_state(),
@@ -217,6 +240,13 @@ def make_handler(panel: Panel):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/cup":
+                body = json.dumps(panel.cup_state(), ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/state":
