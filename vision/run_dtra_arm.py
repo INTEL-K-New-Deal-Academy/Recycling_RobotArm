@@ -145,7 +145,12 @@ def start_watcher(args, see_cfg):
     clf = Stage0CupClassifier()
     clf.load_bank(bank)
     cam_idx = see_cfg["camera"] if args.see == -1 else args.see
-    w = CameraWatcher(OpenCVCameraSource(index=int(cam_idx)), clf)
+    from vision.roi import load_roi
+
+    roi = load_roi(int(cam_idx))
+    if roi is not None:
+        log.info("판별 구역 사용: %s", roi)
+    w = CameraWatcher(OpenCVCameraSource(index=int(cam_idx)), clf, roi=roi)
     w.start()
     return w
 

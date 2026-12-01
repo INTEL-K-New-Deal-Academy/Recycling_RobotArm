@@ -68,8 +68,9 @@ class CameraWatcher(threading.Thread):
     - `reset_background()` : 팔이 대기 자세이고 픽업 자리가 비었을 때 빈 화면을 다시 기억.
     """
 
-    def __init__(self, cam, clf, period: float = 0.2):
+    def __init__(self, cam, clf, period: float = 0.2, roi=None):
         super().__init__(daemon=True)
+        self.roi = roi                     # 판별 구역 (vision/roi.py). None = 화면 전체
         self.cam, self.clf, self.period = cam, clf, float(period)
         self.paused = True
         self.running = True
@@ -100,7 +101,11 @@ class CameraWatcher(threading.Thread):
             if not ok or bgr is None:
                 time.sleep(0.05)
                 continue
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            from vision.roi import crop
+
+            rgb_c, (ox, oy) = crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), self.roi)
+            rgb = np.ascontiguousarray(rgb_c)
+            self._box = (ox, oy, rgb.shape[1], rgb.shape[0])
             if self._bg_req.is_set():
                 bg.append(rgb.astype(np.float32))
                 if len(bg) >= 8:
@@ -127,12 +132,16 @@ class CameraWatcher(threading.Thread):
         r, _ = self.latest()
         img = bgr.copy()
         h, w = img.shape[:2]
+        ox, oy, cw, ch = getattr(self, "_box", (0, 0, w, h))
+        if self.roi is not None:
+            cv2.rectangle(img, (ox, oy), (ox + cw - 1, oy + ch - 1), (0, 215, 255), 2)
         if r is not None and not self.paused and r.status != EMPTY and any(r.bbox):
             u0, v0, u1, v1 = r.bbox
-            sx, sy = w / 128.0, h / 128.0
+            sx, sy = cw / 128.0, ch / 128.0
+            p0, p1 = (ox + int(u0 * sx), oy + int(v0 * sy)), (ox + int(u1 * sx), oy + int(v1 * sy))
             color = (60, 200, 60) if r.is_cup else (40, 40, 230)
-            cv2.rectangle(img, (int(u0 * sx), int(v0 * sy)), (int(u1 * sx), int(v1 * sy)), color, 2)
-            cv2.putText(img, f"{r.status} {r.confidence:.2f}", (int(u0 * sx), max(18, int(v0 * sy) - 6)),
+            cv2.rectangle(img, p0, p1, color, 2)
+            cv2.putText(img, f"{r.status} {r.confidence:.2f}", (p0[0], max(18, p0[1] - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
         try:

@@ -51,6 +51,9 @@ class Panel:
         self.fake = fake
         self.clf = None
         self.bank = bank
+        self.cam_index = cam_index
+        self.roi = None
+        self.roi_note = ""
         if follow:                      # 구동 프로그램(run_dtra_arm --see)이 연 카메라 화면·판별을 받아 보여 줌
             self.cam = None
             return
@@ -60,6 +63,9 @@ class Panel:
         else:
             from vision.camera import OpenCVCameraSource
             self.cam = OpenCVCameraSource(index=cam_index, width=width, height=height)
+        if not fake:
+            from vision.roi import load_roi
+            self.roi = load_roi(cam_index)
         self.clf = None
         self.bank = bank
         if bank.exists():
@@ -124,7 +130,9 @@ class Panel:
             if not ok or bgr is None:
                 time.sleep(0.05)
                 continue
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            from vision.roi import crop
+            rgb, (ox, oy) = crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), self.roi)   # 판별 구역만
+            rgb = np.ascontiguousarray(rgb)
             arm = self.arm_state()
             if self.clf is None:
                 self.recog = {"state": "컵 미등록", "hint": "python -m vision.enroll_cups --side <카메라번호> 로 먼저 등록"}
@@ -154,19 +162,25 @@ class Panel:
                 except Exception as e:  # noqa: BLE001 — 패널은 멈추지 않는다
                     res = None
                     self.recog = {"state": "판별 오류", "hint": str(e)}
-            self._draw(bgr, res, arm)
+            self._draw(bgr, res, arm, (ox, oy, rgb.shape[1], rgb.shape[0]))
             n += 1
             if time.time() - t_fps >= 1.0:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
 
-    def _draw(self, bgr: np.ndarray, res, arm: dict) -> None:
+    def _draw(self, bgr: np.ndarray, res, arm: dict, box=None) -> None:
         h, w = bgr.shape[:2]
+        ox, oy, cw, ch = box if box is not None else (0, 0, w, h)
+        if self.roi is not None:                              # 판별 구역 (노란 테두리)
+            cv2.rectangle(bgr, (ox, oy), (ox + cw - 1, oy + ch - 1), (0, 215, 255), 2)
+            cv2.putText(bgr, "ROI", (ox + 4, oy + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
         if res is not None and res.status != "EMPTY" and any(res.bbox):
             u0, v0, u1, v1 = res.bbox
-            sx, sy = w / 128.0, h / 128.0
+            sx, sy = cw / 128.0, ch / 128.0
+            p0 = (ox + int(u0 * sx), oy + int(v0 * sy))
+            p1 = (ox + int(u1 * sx), oy + int(v1 * sy))
             color = (60, 200, 60) if res.is_cup else (40, 40, 230)
-            cv2.rectangle(bgr, (int(u0 * sx), int(v0 * sy)), (int(u1 * sx), int(v1 * sy)), color, 2)
-            cv2.putText(bgr, f"{res.status} {res.confidence:.2f}", (int(u0 * sx), max(18, int(v0 * sy) - 6)),
+            cv2.rectangle(bgr, p0, p1, color, 2)
+            cv2.putText(bgr, f"{res.status} {res.confidence:.2f}", (p0[0], max(18, p0[1] - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
         tag = f"{arm.get('skill', '-')} {'MOVING' if arm.get('moving') else 'idle'}  {self.fps:.0f} fps"
         cv2.putText(bgr, tag, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
@@ -190,8 +204,20 @@ class Panel:
         c["age_sec"] = round(time.time() - self.cup.get("time", 0), 2)
         return c
 
+    def set_roi(self, roi) -> dict:
+        """패널에서 구역 지정/해제. 구역이 바뀌면 빈 화면을 다시 기억하고, 컵 재등록을 안내한다."""
+        from vision.roi import save_roi
+
+        self.roi = save_roi(self.cam_index, roi)
+        self.want_bg = True
+        self.voter.reset()
+        self.roi_note = ("판별 구역을 바꿨습니다 → 컵을 다시 등록하세요 "
+                         f"(python -m vision.enroll_cups --side {self.cam_index} ...)")
+        return {"roi": self.roi}
+
     def state(self) -> dict:
         return {"fps": round(self.fps, 1), "recog": self.recog, "arm": self.arm_state(),
+                "roi": self.roi, "roi_note": self.roi_note,
                 "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else "실제 카메라"), "bank": str(self.bank) if self.clf else None}
 
 
@@ -208,16 +234,19 @@ img{width:100%;border-radius:8px;display:block;background:#000}
 .dim{color:var(--dim);font-size:13px}button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:8px 12px;cursor:pointer;margin-top:10px}
 .side{display:flex;flex-direction:column;gap:16px}.pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px}
 </style></head><body><main>
-<section class="card"><h2>① 카메라가 보는 것</h2><img src="/stream" alt="로봇팔 카메라 실시간 화면"><div class="dim" id="cam"></div></section>
+<section class="card"><h2>① 카메라가 보는 것</h2><img id="cam_img" src="/stream" alt="로봇팔 카메라 실시간 화면" style="cursor:crosshair"><div class="dim" id="cam"></div></section>
 <div class="side">
 <section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
-<button onclick="fetch('/bg',{method:'POST'})">빈 화면 다시 기억 (컵 치우고 누르기)</button></section>
+<button onclick="fetch('/bg',{method:'POST'})">빈 화면 다시 기억 (컵 치우고 누르기)</button>
+<div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
+<div class="dim" id="roiInfo"></div></section>
 <section class="card"><h2>③ 로봇팔이 하는 일</h2><div class="big" id="skill">-</div><div id="arm"></div></section>
 </div></main><script>
 const J=['베이스','어깨','팔꿈치','손목','손목 회전'];
 function row(k,v){return `<div class="row"><span class="dim">${k}</span><span>${v}</span></div>`}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,a=s.arm;
-document.getElementById('cam').textContent=`${s.camera} · ${s.fps} fps`;
+document.getElementById('cam').textContent=`${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
+if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
 document.getElementById('label').textContent=r.label||r.state;
 let h='';if(r.label){h+=row('상태',r.state)+row('종류',r.cup_type)+(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('판별 시간',r.latency_ms+' ms')}
 if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${r.hint}</div>`;document.getElementById('recog').innerHTML=h;
@@ -225,6 +254,14 @@ document.getElementById('skill').innerHTML=(a.skill_ko||'대기')+` <span class=
 let g='';if(a.progress&&a.progress[1])g+=row('진행',`경유점 ${a.progress[0]}/${a.progress[1]}`);if(a.poses)g+=row('향하는 자세',a.poses.join(' → '));if(a.q_cmd)a.q_cmd.forEach((q,i)=>g+=row(J[i],q+'°'));
 if(a.rls_writes!=null)g+=row('온라인 보정 기록',a.rls_writes+'회');if(a.fallbacks&&a.fallbacks.length)g+=row('자세 재생으로 대신한 단계',a.fallbacks.join(', '));
 document.getElementById('arm').innerHTML=g;}catch(e){}}
+let roiPts=null;
+function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 픽업 자리의 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
+async function setRoi(r){const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
+document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨 (화면 전체)'):'구역이 너무 작습니다. 다시 지정하세요';roiPts=null;}
+document.getElementById('cam_img').addEventListener('click',e=>{if(roiPts===null)return;const b=e.target.getBoundingClientRect();
+roiPts.push([(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height]);
+if(roiPts.length===1){document.getElementById('roiInfo').textContent='이제 오른쪽 아래를 클릭하세요';}
+else{const[a,c]=roiPts;setRoi([a[0],a[1],c[0],c[1]]);}});
 setInterval(tick,300);tick();
 </script></body></html>"""
 
@@ -272,6 +309,18 @@ def make_handler(panel: Panel):
                 self.send_error(404)
 
         def do_POST(self):
+            if self.path == "/roi":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    out = json.dumps(panel.set_roi(body.get("roi")), ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(out)
+                except (ValueError, TypeError) as e:
+                    self.send_error(400, str(e))
+                return
             if self.path == "/bg":
                 panel.want_bg = True
                 self.send_response(204)

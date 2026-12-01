@@ -289,5 +289,30 @@ class BabbleLearnTest(unittest.TestCase):
         self.assertLess(res["arrive_comp_mean_deg"], res["arrive_raw_mean_deg"])
 
 
+class RoiTest(unittest.TestCase):
+    """판별 구역: 저장·불러오기, 잘라 내기, 너무 작은 구역 거절."""
+
+    def test_roi_roundtrip_and_crop(self):
+        from vision import roi as R
+
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                self.assertIsNone(R.load_roi(1))
+                saved = R.save_roi(1, [0.75, 0.6, 0.25, 0.1])          # 순서 뒤집혀도 정리됨
+                self.assertEqual(saved, (0.25, 0.1, 0.75, 0.6))
+                self.assertEqual(R.load_roi(1), saved)
+                frame = np.zeros((100, 200, 3), np.uint8)
+                c, (ox, oy) = R.crop(frame, saved)
+                self.assertEqual((c.shape[1], c.shape[0], ox, oy), (100, 50, 50, 10))
+                with self.assertRaises(ValueError):
+                    R.save_roi(1, [0.1, 0.1, 0.12, 0.5])
+                R.save_roi(1, None)
+                self.assertIsNone(R.load_roi(1))
+            finally:
+                os.chdir(cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

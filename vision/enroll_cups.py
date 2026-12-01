@@ -159,9 +159,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--test", action="store_true", help="등록한 기억으로 실시간 확인")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--no-roi", action="store_true", help="패널에서 지정한 판별 구역을 쓰지 않고 화면 전체로")
     args = ap.parse_args(argv)
 
     side = _open(args.side, args.fake, args.width, args.height)
+    if side is not None and not args.fake and not args.no_roi:
+        from vision.roi import RoiCamera, load_roi, roi_path
+
+        roi = load_roi(args.side)
+        if roi is not None:
+            side = RoiCamera(side, roi)
+            print(f"판별 구역 사용: {roi_path(args.side)} (패널에서 바꾸면 다시 등록하세요)")
     top = _open(args.top, args.fake, args.width, args.height) if (args.top is not None or args.fake) else None
     try:
         return test(args, side, top) if args.test else enroll(args, side, top)
