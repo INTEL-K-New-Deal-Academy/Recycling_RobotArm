@@ -136,6 +136,20 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
   - **Action이 실패했을 때만 손으로:** `dev`에서 `chore/<이슈번호>-sync-main` 브랜치를 만들고 `git merge origin/main` → PR → `dev`. 내용 변경은 없어야 한다 (`git diff origin/dev HEAD`가 비어 있는지 확인). 이 PR은 반드시 **Create a merge commit**으로 합친다.
 - 발표용으로 고정할 버전에는 태그를 단다: `demo-v1`, `demo-final`
 
+### 3.6 프로젝트 보드 (GitHub Projects)
+- 진행 상황과 할 일 목록은 조직 프로젝트 **[영화관 분리수거 로봇팔](https://github.com/orgs/INTEL-K-New-Deal-Academy/projects/1)** 에서 본다 (2026-12-02 결정, #63). Jira는 쓰지 않는다.
+- 이 저장소의 이슈·PR은 모두 보드에 올린다. 상태(Status)는 네 칸이다.
+
+| 상태 | 언제 | 옮기는 방법 |
+|---|---|---|
+| 할 일 | 이슈를 만들었을 때 | 자동 (보드 Workflows의 Auto-add) |
+| 진행 중 | 작업 브랜치를 만들었을 때 | 손으로 (또는 Claude) |
+| 리뷰 중 | PR을 열었을 때 | 손으로 (또는 Claude) |
+| 완료 | 이슈가 닫히거나 PR이 merge되었을 때 | 자동 |
+
+- 마일스톤별 진행률, 담당자별 할 일은 보드의 보기(View)에서 본다. 발표 뒤 돌아볼 때는 닫힌 항목의 `Closed` 날짜와 Insights 차트를 쓴다.
+- 보드의 필드·보기·자동화 설정은 C가 관리한다.
+
 ### Claude가 지킬 Git 규칙
 - `main`·`dev`에 직접 commit/push하지 않는다. 항상 작업 브랜치에서 일한다.
 - 작업을 시작할 때 **연결된 이슈 번호**를 확인한다. 없으면 이슈부터 만들자고 제안한다 (제목·라벨·마일스톤 초안 제시).
@@ -143,6 +157,12 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 - PR을 만들 때 리뷰어는 C(`@yooneerum`)로 지정한다. 사용자가 C이면 D(`@5Color`)로 지정한다.
 - 사용자가 요청하지 않으면 push하지 않는다. PR을 직접 merge하지 않는다.
 - 다른 사람 폴더의 파일이 diff에 섞여 있으면 commit 전에 사용자에게 알린다.
+- 작업 브랜치를 만들면 보드에서 그 이슈를 **진행 중**으로, PR을 만들면 이슈와 PR을 **리뷰 중**으로 옮긴다. 보드에 없으면 먼저 올린다. `gh` 토큰에 `project` 권한이 없으면 사용자에게 `gh auth refresh -h github.com -s project`를 부탁한다.
+  ```bash
+  # 항목 ID 찾기 → 상태 바꾸기 (상태 옵션 ID: 할 일 fb873ac2, 진행 중 14f2e616, 리뷰 중 f3473b7c, 완료 a4f4dfd6)
+  gh project item-list 1 --owner INTEL-K-New-Deal-Academy --limit 300 --format json --jq '.items[] | select(.content.number==<번호>) | .id'
+  gh project item-edit --project-id PVT_kwDOFYQsi84BuLLD --field-id PVTSSF_lADOFYQsi84BuLLDzhsQ660 --id <항목ID> --single-select-option-id <옵션ID>
+  ```
 
 ---
 
