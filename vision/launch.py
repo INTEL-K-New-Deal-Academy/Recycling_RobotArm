@@ -27,6 +27,12 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
         str(rt.get("host", "127.0.0.1")),
         "--port",
         str(sec["port"]),
+        "--width",
+        str(sec.get("width", rt.get("width", 640))),
+        "--height",
+        str(sec.get("height", rt.get("height", 480))),
+        "--fps",
+        str(sec.get("fps", rt.get("fps", 15))),
         "--bank",
         str(sec["bank"]),
     ]

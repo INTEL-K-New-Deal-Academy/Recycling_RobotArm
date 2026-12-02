@@ -179,7 +179,13 @@ class TestVisionClientAndLauncher(unittest.TestCase):
                 self.assertFalse(r_stop["recording"])
                 self.assertEqual(r_stop["frames"], 4)
                 saved = Path(r_stop["path"])
+                annot = Path(r_stop["annot_path"])
+                jsonl = Path(r_stop["jsonl_path"])
                 self.assertTrue(saved.exists() and saved.stat().st_size > 0)
+                self.assertTrue(annot.exists() and annot.stat().st_size > 0)
+                lines = [json.loads(x) for x in jsonl.read_text(encoding="utf-8").splitlines() if x.strip()]
+                self.assertEqual(len(lines), 4)
+                self.assertEqual(set(lines[0]["cup"].keys()), set(CUP_KEYS))
         finally:
             if p.cam is not None:
                 p.cam.release()

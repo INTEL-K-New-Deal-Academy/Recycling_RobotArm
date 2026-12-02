@@ -137,7 +137,7 @@ class AutoBgGuard:
 
 
 class Panel:
-    def __init__(self, cam_index: int, fake: bool, width: int, height: int, bank: Path, follow: bool = False):
+    def __init__(self, cam_index: int, fake: bool, width: int, height: int, bank: Path, follow: bool = False, cam_fps: int = 15):
         self.follow = follow
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -145,7 +145,11 @@ class Panel:
         self._rec_lock = threading.Lock()
         self._rec_active = False
         self._rec_writer: Optional[cv2.VideoWriter] = None
+        self._rec_annot_writer: Optional[cv2.VideoWriter] = None
+        self._rec_jsonl_fh = None
         self._rec_path: Optional[Path] = None
+        self._rec_annot_path: Optional[Path] = None
+        self._rec_jsonl_path: Optional[Path] = None
         self._rec_last_saved: Optional[str] = None
         self._rec_frames = 0
         self._rec_fps = RECORD_FPS
@@ -153,6 +157,7 @@ class Panel:
         self._rec_size: Optional[tuple[int, int]] = None
         self.width = width
         self.height = height
+        self.cam_fps = int(cam_fps)
         self.jpeg: Optional[bytes] = None
         self.fps = 0.0
         self.recog: dict = {"state": "준비 중"}
@@ -181,7 +186,7 @@ class Panel:
         else:
             from vision.camera import OpenCVCameraSource
             try:
-                self.cam = OpenCVCameraSource(index=cam_index, width=width, height=height)
+                self.cam = OpenCVCameraSource(index=cam_index, width=width, height=height, fps=self.cam_fps)
             except RuntimeError as e:
                 self.cam = None
                 self.cam_error = f"{e} — 아래 버튼에서 다른 카메라 번호를 선택하세요"
@@ -301,7 +306,7 @@ class Panel:
             if not ok or bgr is None:
                 time.sleep(0.05)
                 continue
-            self._maybe_record_frame(bgr)
+            raw_bgr = bgr.copy() if self._rec_active else None
             from vision.roi import crop
             with self._state_lock:
                 cur_roi = self.roi
@@ -358,6 +363,8 @@ class Panel:
                                 "decision": "자동 배경 복구",
                             }
                         self._draw(bgr, None, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
+                        if raw_bgr is not None:
+                            self._maybe_record_frame(raw_bgr, annot_bgr=bgr, cup=self.cup_state(), roi=cur_roi)
                         continue
                     h_f, w_f = bgr.shape[:2]
                     self._update_cup(
@@ -387,6 +394,8 @@ class Panel:
                     with self._state_lock:
                         self.recog = {"state": "판별 오류", "hint": str(e)}
             self._draw(bgr, res, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
+            if raw_bgr is not None:
+                self._maybe_record_frame(raw_bgr, annot_bgr=bgr, cup=self.cup_state(), roi=cur_roi)
             n += 1
             if time.time() - t_fps >= 1.0:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
@@ -498,7 +507,7 @@ class Panel:
         fps: float = RECORD_FPS,
         out_dir: Path = RECORD_DIR,
     ) -> dict:
-        """원본 카메라 프레임을 지정 FPS(기본 10fps)로 `raw_data/recordings/*.mp4` 에 선택 녹화한다."""
+        """10fps 로 원본(`.mp4`) + 오버레이(`_annot.mp4`) + 프레임별 11키 로그(`.jsonl`) 3종을 동시 녹화한다."""
         with self._rec_lock:
             target_on = (not self._rec_active) if on is None else bool(on)
             if target_on:
@@ -506,42 +515,77 @@ class Panel:
                     return {
                         "recording": True,
                         "path": str(self._rec_path) if self._rec_path else None,
+                        "annot_path": str(self._rec_annot_path) if self._rec_annot_path else None,
+                        "jsonl_path": str(self._rec_jsonl_path) if self._rec_jsonl_path else None,
                         "frames": self._rec_frames,
                         "fps": self._rec_fps,
                     }
                 out_dir = Path(out_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
-                self._rec_path = out_dir / f"cam{self.cam_index}_{stamp}.mp4"
+                stem = f"cam{self.cam_index}_{stamp}"
+                self._rec_path = out_dir / f"{stem}.mp4"
+                self._rec_annot_path = out_dir / f"{stem}_annot.mp4"
+                self._rec_jsonl_path = out_dir / f"{stem}.jsonl"
                 self._rec_fps = max(1.0, float(fps))
                 self._rec_frames = 0
                 self._rec_last_ts = 0.0
                 self._rec_size = None
                 self._rec_writer = None
+                self._rec_annot_writer = None
+                self._rec_jsonl_fh = None
                 self._rec_active = True
                 return {
                     "recording": True,
                     "path": str(self._rec_path),
+                    "annot_path": str(self._rec_annot_path),
+                    "jsonl_path": str(self._rec_jsonl_path),
                     "frames": 0,
                     "fps": self._rec_fps,
                 }
             # 녹화 중지
             was_path = str(self._rec_path) if self._rec_path else None
+            was_annot = str(self._rec_annot_path) if self._rec_annot_path else None
+            was_jsonl = str(self._rec_jsonl_path) if self._rec_jsonl_path else None
             frames = self._rec_frames
             self._rec_active = False
-            if self._rec_writer is not None:
+            for w_obj in (self._rec_writer, self._rec_annot_writer):
+                if w_obj is not None:
+                    try:
+                        w_obj.release()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._rec_writer = None
+            self._rec_annot_writer = None
+            if self._rec_jsonl_fh is not None:
                 try:
-                    self._rec_writer.release()
+                    self._rec_jsonl_fh.close()
                 except Exception:  # noqa: BLE001
                     pass
-                self._rec_writer = None
+                self._rec_jsonl_fh = None
             if was_path and frames > 0:
                 self._rec_last_saved = was_path
             self._rec_path = None
+            self._rec_annot_path = None
+            self._rec_jsonl_path = None
             self._rec_size = None
-            return {"recording": False, "path": self._rec_last_saved, "frames": frames, "fps": self._rec_fps}
+            return {
+                "recording": False,
+                "path": self._rec_last_saved,
+                "annot_path": was_annot if frames > 0 else None,
+                "jsonl_path": was_jsonl if frames > 0 else None,
+                "frames": frames,
+                "fps": self._rec_fps,
+            }
 
-    def _maybe_record_frame(self, bgr: np.ndarray, now: Optional[float] = None) -> None:
+    def _maybe_record_frame(
+        self,
+        bgr: np.ndarray,
+        now: Optional[float] = None,
+        annot_bgr: Optional[np.ndarray] = None,
+        cup: Optional[dict] = None,
+        roi=None,
+    ) -> None:
         t = time.time() if now is None else float(now)
         with self._rec_lock:
             if not self._rec_active or self._rec_path is None:
@@ -558,16 +602,39 @@ class Panel:
                     self._rec_path = None
                     return
                 self._rec_writer = writer
+                if self._rec_annot_path is not None:
+                    aw = cv2.VideoWriter(str(self._rec_annot_path), fourcc, self._rec_fps, (w, h))
+                    self._rec_annot_writer = aw if aw.isOpened() else None
+                if self._rec_jsonl_path is not None:
+                    self._rec_jsonl_fh = self._rec_jsonl_path.open("w", encoding="utf-8")
                 self._rec_size = (w, h)
             elif self._rec_size != (w, h):
-                # 해상도가 바뀌면 파일 깨짐 방지를 위해 기존 파일 안전 종료
-                self._rec_writer.release()
+                for w_obj in (self._rec_writer, self._rec_annot_writer):
+                    if w_obj is not None:
+                        w_obj.release()
+                if self._rec_jsonl_fh is not None:
+                    self._rec_jsonl_fh.close()
                 self._rec_writer = None
+                self._rec_annot_writer = None
+                self._rec_jsonl_fh = None
                 self._rec_active = False
                 self._rec_last_saved = str(self._rec_path)
                 self._rec_path = None
+                self._rec_annot_path = None
+                self._rec_jsonl_path = None
                 return
             self._rec_writer.write(bgr)
+            if self._rec_annot_writer is not None:
+                self._rec_annot_writer.write(bgr if annot_bgr is None else annot_bgr)
+            if self._rec_jsonl_fh is not None:
+                rec_line = {
+                    "frame": self._rec_frames,
+                    "time": round(t, 3),
+                    "roi": roi,
+                    "cup": cup if cup is not None else self.cup_state(),
+                }
+                self._rec_jsonl_fh.write(json.dumps(rec_line, ensure_ascii=False) + "\n")
+                self._rec_jsonl_fh.flush()
             self._rec_frames += 1
             self._rec_last_ts = t
 
@@ -586,7 +653,7 @@ class Panel:
             if idx == self.cam_index and self.cam is not None:
                 return {"ok": True, "camera": idx}
             try:
-                new_cam = OpenCVCameraSource(index=idx, width=self.width, height=self.height)
+                new_cam = OpenCVCameraSource(index=idx, width=self.width, height=self.height, fps=self.cam_fps)
             except RuntimeError as e:
                 with self._state_lock:
                     self.cam_error = f"카메라 {idx}번을 열 수 없습니다 (미연결 또는 다른 프로그램 사용 중)"
@@ -816,13 +883,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--fps", type=int, default=15, help="카메라 캡처 FPS (기본 15 — 단일 USB 허브 2대 동시 구동용)")
     ap.add_argument("--bank", default=str(CUP_BANK), help=f"컵 기억 파일 (기본 {CUP_BANK})")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 네트워크의 다른 기기에서도 보기")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args(argv)
 
-    panel = Panel(args.camera, args.fake_cam, args.width, args.height, Path(args.bank), follow=args.follow)
+    panel = Panel(args.camera, args.fake_cam, args.width, args.height, Path(args.bank), follow=args.follow, cam_fps=args.fps)
     worker = threading.Thread(target=panel.loop, daemon=True)
     worker.start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))
