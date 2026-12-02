@@ -91,3 +91,22 @@ dtra_teach:
       paper_cup_with_lid: [pick, lid, pour, drop, home]
       paper_cup_no_lid: [pick, pour, drop, home]
       OTHER_TRASH: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 실기 비전 표준 런타임 설정 (vision/launch.py · vision/run/*.bat · vision/vision_client.py 공용)
+# 카메라 번호·포트·뱅크 경로는 여기 한 곳에서만 바꾼다 (CLAUDE.md 4.2).
+# ─────────────────────────────────────────────────────────────────────────────
+vision_runtime:
+  host: "127.0.0.1"
+  shots: 4                  # 등록 시 컵 회전 촬영 횟수 (정면·90°·180°·270°)
+  cam1:
+    camera: 2               # CAM 1 (웹캠 1) OpenCV 인덱스 — 장비 재연결 시 확인
+    port: 8765
+    bank: "robot_state/memory/cup_bank.npz"
+  arm_cam:
+    camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
+    port: 8766
+    bank: "robot_state/memory/arm_bank.npz"
+    ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
+    max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
+

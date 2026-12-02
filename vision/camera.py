@@ -42,11 +42,14 @@ class OpenCVCameraSource(CameraSource):
             self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         else:
             self.cap = cv2.VideoCapture(index)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
             raise RuntimeError(f"카메라를 열 수 없습니다: index={index}")
+        # MJPG 압축 우선 적용 — USB 2.0 대역폭을 ~1/10로 줄여 웹캠 2대 동시 구동 허용 (미지원 장치는 자동 폴백)
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_FPS, 30)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._set_exposure(exposure)
 
     def _set_exposure(self, value: str | float | None) -> None:

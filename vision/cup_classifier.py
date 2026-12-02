@@ -79,6 +79,7 @@ class CupClassifierConfig:
     bg_noise_k: float = 2.8  # 빈 화면 픽셀별 표준편차 대비 전경 판정 배수 (벨트 진동 흡수 + 투명컵 보존 균형)
     area_envelope_scale: float = 1.45  # 등록된 컵 최대 면적 대비 허용 배율 (팝콘통 등 대형 이물질 차단)
     width_envelope_scale: float = 1.32  # 등록된 컵 최대 가로폭 대비 허용 배율
+    empty_area_ratio: float = 0.18  # 등록된 컵 최소 면적 대비 이 비율 미만 초소형 잡음(LCD·그림자·진동)은 EMPTY 처리
     u_geom_threshold: float = 0.30  # 대표 벡터 코사인 거리(1 - sim) OOD 상한 임계값
     u_geom_min_threshold: float = 0.15  # 한 각도 연사 시 과민 OOD 방지용 하한 임계값
     self_sim_ood_scale: float = 2.0  # (1 - self_sim) * scale + margin 으로 클래스별 OOD 임계 산출
@@ -1179,7 +1180,11 @@ class Stage0CupClassifier:
         )
         self.last_debug = {k: v for k, v in desc.items() if k != "vec"}
 
-        if desc["empty"] or desc["vec"] is None:
+        is_tiny_noise = (
+            self.min_enrolled_area_side > 0.0
+            and desc["area_side"] < self.cfg.empty_area_ratio * self.min_enrolled_area_side
+        )
+        if desc["empty"] or desc["vec"] is None or is_tiny_noise:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return CupClassification(
                 status="EMPTY",
@@ -1190,8 +1195,8 @@ class Stage0CupClassifier:
                 confidence=1.0,
                 u_geom=1.0,
                 margin=1.0,
-                center_xy=desc["center_xy"],
-                bbox=desc["bbox128"],
+                center_xy=(64.0, 64.0) if is_tiny_noise else desc["center_xy"],
+                bbox=(0, 0, 0, 0) if is_tiny_noise else desc["bbox128"],
                 latency_ms=latency_ms,
                 backend=self.backend,
                 used_fallback=False,

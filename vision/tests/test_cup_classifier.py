@@ -404,6 +404,12 @@ class TestStage0CupClassifier(unittest.TestCase):
         p_h = clf.predict(holder)
         self.assertEqual(p_h.status, "OTHER_TRASH", msg=f"holder not rejected: {p_h}")
 
+        # 4) 빈 벨트에 초소형 국부 잡음(LCD 숫자 깜빡임·그림자 꼬리 등, 컵 면적 10% 미만) -> OTHER_TRASH가 아니라 EMPTY
+        tiny_flicker = bg.copy()
+        tiny_flicker[10:20, 10:20] = (40, 180, 255)  # 10x10 @ 128 -> ~25 px @ 64 (< 10% of cup area)
+        p_tiny = clf.predict(tiny_flicker)
+        self.assertEqual(p_tiny.status, "EMPTY", msg=f"tiny noise should be EMPTY, got {p_tiny}")
+
     def test_replace_and_merge_slot_preserves_envelopes_and_non_square_roi(self) -> None:
         """--only 교체(replace=True) 시 오염된 크기 포락선이 정리되고, 납작/비정방 입력에서도 안전해야 한다."""
         clf = Stage0CupClassifier(stage0_onnx_path=None)

@@ -30,6 +30,8 @@ import numpy as np
 
 STATUS = Path("robot_state/arm_status.json")
 CUP_BANK = Path("robot_state/memory/cup_bank.npz")
+RECORD_DIR = Path("raw_data/recordings")
+RECORD_FPS = 10.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
@@ -52,11 +54,105 @@ def _unknown_cup() -> dict:
     }
 
 
+class AutoBgGuard:
+    """카메라 흔들림·조명 급변 시 빈 화면을 자동 재기억하는 안전 감시기.
+
+    - 등록 컵(`is_cup=True`)이나 화면 중앙 물체(팝콘통·컵홀더)는 절대 배경으로 흡수하지 않는다.
+    - `is_cup=False` 상태에서 ROI 바깥 테두리(좌·우·상단 가장자리) 절반 이상이 기존 배경과
+      동시에 달라지고, 화면이 정지 상태로 `hold_sec` 이상 유지될 때만 전역 시프트로 판정한다.
+    """
+
+    def __init__(
+        self,
+        border_frac_thresh: float = 0.45,
+        pixel_diff_thresh: float = 18.0,
+        motion_thresh: float = 6.0,
+        hold_sec: float = 2.5,
+    ) -> None:
+        self.border_frac_thresh = float(border_frac_thresh)
+        self.pixel_diff_thresh = float(pixel_diff_thresh)
+        self.motion_thresh = float(motion_thresh)
+        self.hold_sec = float(hold_sec)
+        self._prev128: Optional[np.ndarray] = None
+        self._since: Optional[float] = None
+
+    def reset(self) -> None:
+        self._prev128 = None
+        self._since = None
+
+    @staticmethod
+    def _border_mask(h: int, w: int) -> np.ndarray:
+        """좌·우·상단 가장자리(각 10%) 픽셀 마스크 — 벨트 중앙 물체는 제외하고 전역 이동만 본다."""
+        m = np.zeros((h, w), dtype=bool)
+        bh = max(2, int(round(h * 0.10)))
+        bw = max(2, int(round(w * 0.10)))
+        m[:bh, :] = True
+        m[:, :bw] = True
+        m[:, w - bw :] = True
+        return m
+
+    def observe(
+        self,
+        rgb128: np.ndarray,
+        bg128: Optional[np.ndarray],
+        is_cup: bool,
+        status: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """전역 카메라 이동·조명 급변이 확정되면 True(자동 BG 재기억 필요)를 반환한다."""
+        t = time.time() if now is None else float(now)
+        cur = rgb128.astype(np.float32, copy=False)
+        prev = self._prev128
+        self._prev128 = cur.copy()
+
+        if bg128 is None or is_cup or status in ("EMPTY", "UNKNOWN"):
+            self._since = None
+            return False
+
+        if prev is None:
+            self._since = None
+            return False
+
+        motion = float(np.abs(cur - prev).mean())
+        if motion >= self.motion_thresh:
+            self._since = None
+            return False
+
+        bmask = self._border_mask(cur.shape[0], cur.shape[1])
+        bg_f = bg128.astype(np.float32, copy=False)
+        border_diff = np.abs(cur - bg_f).mean(axis=-1)[bmask]
+        changed_frac = float((border_diff > self.pixel_diff_thresh).mean())
+
+        if changed_frac < self.border_frac_thresh:
+            self._since = None
+            return False
+
+        if self._since is None:
+            self._since = t
+            return False
+        if (t - self._since) >= self.hold_sec:
+            self.reset()
+            return True
+        return False
+
+
 class Panel:
     def __init__(self, cam_index: int, fake: bool, width: int, height: int, bank: Path, follow: bool = False):
         self.follow = follow
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._cam_lock = threading.Lock()
+        self._rec_lock = threading.Lock()
+        self._rec_active = False
+        self._rec_writer: Optional[cv2.VideoWriter] = None
+        self._rec_path: Optional[Path] = None
+        self._rec_last_saved: Optional[str] = None
+        self._rec_frames = 0
+        self._rec_fps = RECORD_FPS
+        self._rec_last_ts = 0.0
+        self._rec_size: Optional[tuple[int, int]] = None
+        self.width = width
+        self.height = height
         self.jpeg: Optional[bytes] = None
         self.fps = 0.0
         self.recog: dict = {"state": "준비 중"}
@@ -65,6 +161,7 @@ class Panel:
         self.running = True
         from vision.dtra_see import StableVoter
         self.voter = StableVoter(n=3, min_conf=0.5)
+        self.auto_bg = AutoBgGuard()
         self.cup: dict = _unknown_cup()
         self._cup_ts: float = time.time()
         self.fake = fake
@@ -72,6 +169,7 @@ class Panel:
         self.bank = bank
         self.bank_error = ""
         self.cam_index = cam_index
+        self.cam_error = ""
         self.roi = None
         self.roi_note = ""
         if follow:                      # 구동 프로그램(run_dtra_arm --see)이 연 카메라 화면·판별을 받아 보여 줌
@@ -82,7 +180,11 @@ class Panel:
             self.cam = FakeCameraSource(width=width, height=height)
         else:
             from vision.camera import OpenCVCameraSource
-            self.cam = OpenCVCameraSource(index=cam_index, width=width, height=height)
+            try:
+                self.cam = OpenCVCameraSource(index=cam_index, width=width, height=height)
+            except RuntimeError as e:
+                self.cam = None
+                self.cam_error = f"{e} — 아래 버튼에서 다른 카메라 번호를 선택하세요"
         if not fake:
             from vision.roi import load_roi
             self.roi = load_roi(cam_index)
@@ -191,11 +293,15 @@ class Panel:
         bg_frames: List[np.ndarray] = []
         bg_seen_gen = -1
         res = None
+        prev_was_empty = False
         while self.running:
-            ok, bgr = self.cam.read()
+            with self._cam_lock:
+                cam = self.cam
+                ok, bgr = cam.read() if cam is not None else (False, None)
             if not ok or bgr is None:
                 time.sleep(0.05)
                 continue
+            self._maybe_record_frame(bgr)
             from vision.roi import crop
             with self._state_lock:
                 cur_roi = self.roi
@@ -205,6 +311,8 @@ class Panel:
                 bg_frames = []
                 bg_seen_gen = cur_bg_gen
                 res = None
+                prev_was_empty = False
+                self.auto_bg.reset()
             rgb, (ox, oy) = crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), cur_roi)   # 판별 구역만
             rgb = np.ascontiguousarray(rgb)
             arm = self.arm_state()
@@ -221,18 +329,36 @@ class Panel:
                 if len(bg_frames) >= 12:
                     self.clf.reset_background(bg_frames)
                     bg_frames, res = [], None
+                    prev_was_empty = True
+                    self.auto_bg.reset()
                     with self._state_lock:
                         if self.bg_gen == cur_bg_gen:
                             self.want_bg = False
             elif arm["moving"]:
                 res = None
+                prev_was_empty = False
+                self.auto_bg.reset()
                 with self._state_lock:
                     self._invalidate_cup_locked()
                     self.recog = {"state": "팔이 움직이는 중 — 판별 쉼"}
             elif time.time() - last_rec > 0.3:
                 last_rec = time.time()
                 try:
-                    res = self.clf.predict(rgb)
+                    # 직전이 EMPTY였을 때만 배경 미세 EMA 갱신(점진적 조명 변화 추적, 물체는 내부 마스크로 보호)
+                    res = self.clf.predict(rgb, update_background=prev_was_empty)
+                    prev_was_empty = res.status == "EMPTY"
+                    rgb128 = self.clf._prep_rgb128(rgb)
+                    if self.auto_bg.observe(rgb128, self.clf.bg_side, bool(res.is_cup), res.status):
+                        res = None
+                        prev_was_empty = False
+                        self.request_bg_reset()
+                        with self._state_lock:
+                            self.recog = {
+                                "state": "카메라 이동·조명 급변 감지 — 빈 화면 자동 재기억 중…",
+                                "decision": "자동 배경 복구",
+                            }
+                        self._draw(bgr, None, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
+                        continue
                     h_f, w_f = bgr.shape[:2]
                     self._update_cup(
                         res.status,
@@ -366,24 +492,155 @@ class Panel:
             )
         return {"roi": saved}
 
+    def set_recording(
+        self,
+        on: Optional[bool] = None,
+        fps: float = RECORD_FPS,
+        out_dir: Path = RECORD_DIR,
+    ) -> dict:
+        """원본 카메라 프레임을 지정 FPS(기본 10fps)로 `raw_data/recordings/*.mp4` 에 선택 녹화한다."""
+        with self._rec_lock:
+            target_on = (not self._rec_active) if on is None else bool(on)
+            if target_on:
+                if self._rec_active:
+                    return {
+                        "recording": True,
+                        "path": str(self._rec_path) if self._rec_path else None,
+                        "frames": self._rec_frames,
+                        "fps": self._rec_fps,
+                    }
+                out_dir = Path(out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                self._rec_path = out_dir / f"cam{self.cam_index}_{stamp}.mp4"
+                self._rec_fps = max(1.0, float(fps))
+                self._rec_frames = 0
+                self._rec_last_ts = 0.0
+                self._rec_size = None
+                self._rec_writer = None
+                self._rec_active = True
+                return {
+                    "recording": True,
+                    "path": str(self._rec_path),
+                    "frames": 0,
+                    "fps": self._rec_fps,
+                }
+            # 녹화 중지
+            was_path = str(self._rec_path) if self._rec_path else None
+            frames = self._rec_frames
+            self._rec_active = False
+            if self._rec_writer is not None:
+                try:
+                    self._rec_writer.release()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._rec_writer = None
+            if was_path and frames > 0:
+                self._rec_last_saved = was_path
+            self._rec_path = None
+            self._rec_size = None
+            return {"recording": False, "path": self._rec_last_saved, "frames": frames, "fps": self._rec_fps}
+
+    def _maybe_record_frame(self, bgr: np.ndarray, now: Optional[float] = None) -> None:
+        t = time.time() if now is None else float(now)
+        with self._rec_lock:
+            if not self._rec_active or self._rec_path is None:
+                return
+            interval = 1.0 / max(1.0, self._rec_fps)
+            if self._rec_frames > 0 and (t - self._rec_last_ts) < interval:
+                return
+            h, w = bgr.shape[:2]
+            if self._rec_writer is None:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(str(self._rec_path), fourcc, self._rec_fps, (w, h))
+                if not writer.isOpened():
+                    self._rec_active = False
+                    self._rec_path = None
+                    return
+                self._rec_writer = writer
+                self._rec_size = (w, h)
+            elif self._rec_size != (w, h):
+                # 해상도가 바뀌면 파일 깨짐 방지를 위해 기존 파일 안전 종료
+                self._rec_writer.release()
+                self._rec_writer = None
+                self._rec_active = False
+                self._rec_last_saved = str(self._rec_path)
+                self._rec_path = None
+                return
+            self._rec_writer.write(bgr)
+            self._rec_frames += 1
+            self._rec_last_ts = t
+
+    def switch_camera(self, new_index: int) -> dict:
+        """실행 중 카메라 인덱스를 안전하게 전환한다. 실패 시 기존 카메라를 유지한다."""
+        if self.follow or self.fake:
+            raise ValueError("가짜 카메라 또는 follow 모드에서는 카메라를 바꿀 수 없습니다")
+        idx = int(new_index)
+        if not 0 <= idx <= 15:
+            raise ValueError("카메라 번호는 0~15 사이여야 합니다")
+        self.set_recording(False)
+        from vision.camera import OpenCVCameraSource
+        from vision.roi import load_roi
+
+        with self._cam_lock:
+            if idx == self.cam_index and self.cam is not None:
+                return {"ok": True, "camera": idx}
+            try:
+                new_cam = OpenCVCameraSource(index=idx, width=self.width, height=self.height)
+            except RuntimeError as e:
+                with self._state_lock:
+                    self.cam_error = f"카메라 {idx}번을 열 수 없습니다 (미연결 또는 다른 프로그램 사용 중)"
+                raise ValueError(str(e)) from e
+            old_cam = self.cam
+            self.cam = new_cam
+            if old_cam is not None:
+                try:
+                    old_cam.release()
+                except Exception:  # noqa: BLE001
+                    pass
+            new_roi = load_roi(idx)
+            with self._state_lock:
+                self.cam_index = idx
+                self.cam_error = ""
+                self.roi = new_roi
+                self.roi_note = ""
+                self.bg_gen += 1
+                self.want_bg = True
+                self._invalidate_cup_locked()
+        return {"ok": True, "camera": idx, "roi": new_roi}
+
     def state(self) -> dict:
         with self._state_lock:
             recog = dict(self.recog)
             roi = self.roi
             roi_note = self.roi_note
+            cam_index = self.cam_index
+            cam_error = self.cam_error
+        with self._rec_lock:
+            recording = self._rec_active
+            rec_path = str(self._rec_path) if self._rec_active and self._rec_path else self._rec_last_saved
+            rec_frames = self._rec_frames
+            rec_fps = self._rec_fps
         return {
             "fps": round(self.fps, 1),
             "recog": recog,
+            "cup": self.cup_state(),
             "arm": self.arm_state(),
             "roi": roi,
             "roi_note": roi_note,
-            "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else "실제 카메라"),
+            "cam_index": cam_index,
+            "cam_error": cam_error,
+            "recording": recording,
+            "rec_path": rec_path,
+            "rec_frames": rec_frames,
+            "rec_fps": rec_fps,
+            "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else f"실제 카메라 #{cam_index}"),
             "bank": str(self.bank) if self.clf else None,
         }
 
 
 PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>로봇팔 카메라 패널</title><style>
+<title>비전 실시간 패널</title><style>
 :root{--bg:#111418;--card:#1b2027;--fg:#e8ecf1;--dim:#8b95a3;--ok:#3ccf6e;--warn:#f0b429;--bad:#ef5350}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,'Malgun Gothic',sans-serif}
 main{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px;padding:16px}
@@ -393,28 +650,62 @@ h2{font-size:15px;margin:0 0 10px;color:var(--dim);font-weight:600}
 img{width:100%;border-radius:8px;display:block;background:#000}
 .big{font-size:26px;font-weight:700;margin:4px 0}.row{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #262c35}
 .dim{color:var(--dim);font-size:13px}button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:8px 12px;cursor:pointer;margin-top:10px}
+button.active{background:var(--ok);color:#09110c;font-weight:700}
+.cam-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
+.cam-bar button{margin-top:0;padding:5px 10px;font-size:13px}
+.cam-bar input{width:54px;background:#111418;color:var(--fg);border:1px solid #354050;border-radius:6px;padding:5px 6px;font-size:13px}
+.err{color:var(--bad);font-size:13px;margin-top:6px}
+pre.json{background:#111418;border:1px solid #262c35;border-radius:8px;padding:8px 10px;font-size:12px;color:#b8c7dc;overflow-x:auto;margin:8px 0 0;line-height:1.4}
+a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 .side{display:flex;flex-direction:column;gap:16px}.pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px}
 </style></head><body><main>
-<section class="card"><h2>① 카메라가 보는 것</h2><img id="cam_img" src="/stream" alt="로봇팔 카메라 실시간 화면" style="cursor:crosshair"><div class="dim" id="cam"></div></section>
+<section class="card"><h2>① 카메라가 보는 것</h2><img id="cam_img" src="/stream" alt="비전 카메라 실시간 화면" style="cursor:crosshair"><div class="dim" id="cam" style="margin-top:6px"></div>
+<div class="cam-bar"><span class="dim">카메라 번호:</span>
+<button class="cbtn" data-idx="0" onclick="switchCam(0)">0</button>
+<button class="cbtn" data-idx="1" onclick="switchCam(1)">1</button>
+<button class="cbtn" data-idx="2" onclick="switchCam(2)">2</button>
+<button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
+<button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
+<input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
+<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (10fps)</button></div>
+<div class="dim" id="recInfo" style="margin-top:4px"></div>
+<div class="err" id="camErr"></div></section>
 <div class="side">
 <section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
 <button onclick="fetch('/bg',{method:'POST'})">빈 화면 다시 기억 (컵 치우고 누르기)</button>
 <div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
 <div class="dim" id="roiInfo"></div></section>
-<section class="card"><h2>③ 로봇팔이 하는 일</h2><div class="big" id="skill">-</div><div id="arm"></div></section>
+<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
+<div id="cupBadge" style="margin-bottom:6px"></div><div id="cupRows"></div><pre class="json" id="cupJson">{}</pre></section>
 </div></main><script>
-const J=['베이스','어깨','팔꿈치','손목','손목 회전'];
 function row(k,v){return `<div class="row"><span class="dim">${k}</span><span>${v}</span></div>`}
-async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,a=s.arm;
+let lastCamIdx=null;
+let isRec=false;
+async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:!isRec})});}catch(e){}}
+async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
+try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
+const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 실패');}catch(e){el.textContent='카메라 전환 요청 실패';}}
+async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{};
 document.getElementById('cam').textContent=`${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
+if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;
+document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
+if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
+isRec=!!s.recording;
+const rb=document.getElementById('recBtn');
+rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · 10fps)`:'● 녹화 시작 (10fps)';
+rb.style.background=isRec?'var(--bad)':'#2b3440';
+document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`마지막 저장: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
 document.getElementById('label').textContent=r.label||r.state;
 let h='';if(r.label){h+=row('상태',r.state)+row('종류',r.cup_type)+(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('판별 시간',r.latency_ms+' ms')}
 if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${r.hint}</div>`;document.getElementById('recog').innerHTML=h;
-document.getElementById('skill').innerHTML=(a.skill_ko||'대기')+` <span class="pill" style="background:${a.moving?'var(--ok)':'#2b3440'}">${a.state}</span>`;
-let g='';if(a.progress&&a.progress[1])g+=row('진행',`경유점 ${a.progress[0]}/${a.progress[1]}`);if(a.poses)g+=row('향하는 자세',a.poses.join(' → '));if(a.q_cmd)a.q_cmd.forEach((q,i)=>g+=row(J[i],q+'°'));
-if(a.rls_writes!=null)g+=row('온라인 보정 기록',a.rls_writes+'회');if(a.fallbacks&&a.fallbacks.length)g+=row('자세 재생으로 대신한 단계',a.fallbacks.join(', '));
-document.getElementById('arm').innerHTML=g;}catch(e){}}
+const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
+const stFg=c.stable?'#09110c':'var(--fg)';
+const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기 (3연속 미확정)';
+document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg};font-weight:700">${stTxt}</span>`;
+const cn=c.center_norm?`[${c.center_norm[0]}, ${c.center_norm[1]}]`:'null';
+document.getElementById('cupRows').innerHTML=row('is_cup',String(c.is_cup))+row('has_lid',String(c.has_lid))+row('stable',String(c.stable))+row('center_norm',cn);
+document.getElementById('cupJson').textContent=JSON.stringify(c,null,2);}catch(e){}}
 let roiPts=null;
 function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 픽업 자리의 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
 async function setRoi(r){const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
@@ -482,6 +773,31 @@ def make_handler(panel: Panel):
                 except (ValueError, TypeError) as e:
                     self.send_error(400, str(e))
                 return
+            if self.path == "/camera":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    out = json.dumps(panel.switch_camera(body.get("camera")), ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(out)
+                except (ValueError, TypeError) as e:
+                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(out)
+                return
+            if self.path == "/record":
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                out = json.dumps(panel.set_recording(body.get("on")), ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(out)
+                return
             if self.path == "/bg":
                 panel.request_bg_reset()
                 self.send_response(204)
@@ -522,6 +838,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         panel.running = False
         srv.server_close()
         worker.join(timeout=2.0)
+        panel.set_recording(False)
         if panel.cam is not None:
             panel.cam.release()
     return 0
