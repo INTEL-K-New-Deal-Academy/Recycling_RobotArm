@@ -1,5 +1,6 @@
 <!--
-제목 형식: [#이슈번호] [영역] 할 일   예) [#12] [arm] 빨대 집기 자세 티칭
+제목 형식: 이슈 제목과 똑같이, 번호 없이   예) [arm] 빨대 집기 자세 티칭
+이슈 연결은 아래 "Closes #이슈번호"로 합니다.
 오른쪽에서 마일스톤·라벨을 이슈와 같게 지정하세요. (CLAUDE.md 3.5)
 feature → dev 는 Squash and merge, dev → main 은 Create a merge commit
 -->
