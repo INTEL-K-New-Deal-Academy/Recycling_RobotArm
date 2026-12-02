@@ -1,6 +1,6 @@
 name: 하드웨어 / 구매
 description: 부품 구매, 조립, 배선, 거치대 제작 (CLAUDE.md 3.2, 4.7)
-title: "[hw] 할 일"
+title: "[보낸->받는] [hw] 할 일"
 labels: ["hw"]
 body:
   - type: markdown
