@@ -58,7 +58,60 @@ def plan_for(label: str, routes: Dict[str, List[str]]) -> List[str]:
 def _atomic_write(path: Path, data: bytes) -> None:
     tmp = Path(str(path) + ".tmp")
     tmp.write_bytes(data)
-    tmp.replace(path)
+    for attempt in range(3):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.008)
+
+
+def map_detection_geometry(
+    status: str,
+    bbox128=None,
+    center128=None,
+    frame_wh=(640, 480),
+    roi_box=None,
+) -> Dict[str, object]:
+    """128x128 ROI 내부 bbox/center를 전체 프레임 평탄 기하 필드(안 B)로 변환한다."""
+    if status in (EMPTY, "UNKNOWN") or not bbox128 or not any(bbox128):
+        return {
+            "bbox": None,
+            "center_px": None,
+            "center_norm": None,
+            "width": 0,
+            "height": 0,
+        }
+    fw = max(1, int(frame_wh[0]))
+    fh = max(1, int(frame_wh[1]))
+    ox, oy, cw, ch = roi_box if roi_box is not None else (0, 0, fw, fh)
+    sx, sy = cw / 128.0, ch / 128.0
+    u0, v0, u1, v1 = bbox128
+    x0 = int(round(ox + float(u0) * sx))
+    y0 = int(round(oy + float(v0) * sy))
+    x1 = int(round(ox + float(u1) * sx))
+    y1 = int(round(oy + float(v1) * sy))
+    bw = max(0, x1 - x0)
+    bh = max(0, y1 - y0)
+    if center128 is not None:
+        cx_px = ox + float(center128[0]) * sx
+        cy_px = oy + float(center128[1]) * sy
+    else:
+        cx_px = 0.5 * (x0 + x1)
+        cy_px = 0.5 * (y0 + y1)
+    return {
+        "bbox": [x0, y0, x1, y1],
+        "center_px": [round(cx_px, 1), round(cy_px, 1)],
+        "center_norm": [round(cx_px / fw, 4), round(cy_px / fh, 4)],
+        "width": bw,
+        "height": bh,
+    }
 
 
 class CameraWatcher(threading.Thread):
@@ -107,9 +160,9 @@ class CameraWatcher(threading.Thread):
             rgb = np.ascontiguousarray(rgb_c)
             self._box = (ox, oy, rgb.shape[1], rgb.shape[0])
             if self._bg_req.is_set():
-                bg.append(rgb.astype(np.float32))
-                if len(bg) >= 8:
-                    self.clf.reset_background(np.mean(bg, 0).astype(np.uint8))
+                bg.append(rgb.copy())
+                if len(bg) >= 12:
+                    self.clf.reset_background(bg)
                     bg = []
                     self._bg_req.clear()
                     with self._lock:
@@ -129,7 +182,7 @@ class CameraWatcher(threading.Thread):
     def _publish(self, bgr: np.ndarray) -> None:
         import cv2
 
-        r, _ = self.latest()
+        r, r_time = self.latest()
         img = bgr.copy()
         h, w = img.shape[:2]
         ox, oy, cw, ch = getattr(self, "_box", (0, 0, w, h))
@@ -147,11 +200,34 @@ class CameraWatcher(threading.Thread):
         try:
             if ok:
                 _atomic_write(CAM_JPEG, buf.tobytes())
-            state = {"time": time.time(), "paused": self.paused, "decision": self.decision,
-                     "result": None if (r is None or self.paused) else {
-                         "status": r.status, "cup_type": r.cup_type, "has_lid": r.has_lid,
-                         "confidence": round(float(r.confidence), 2), "is_cup": bool(r.is_cup),
-                         "latency_ms": round(float(r.latency_ms), 1)}}
+            if r is None or self.paused:
+                res_dict = None
+            else:
+                geom = map_detection_geometry(
+                    r.status,
+                    getattr(r, "bbox", None),
+                    getattr(r, "center_xy", None),
+                    frame_wh=(w, h),
+                    roi_box=(ox, oy, cw, ch),
+                )
+                res_dict = {
+                    "status": r.status,
+                    "cup_type": r.cup_type,
+                    "has_lid": r.has_lid,
+                    "confidence": round(float(r.confidence), 3),
+                    "is_cup": bool(r.is_cup),
+                    "u_geom": round(float(getattr(r, "u_geom", 0.0)), 4),
+                    "margin": round(float(getattr(r, "margin", 0.0)), 4),
+                    "latency_ms": round(float(r.latency_ms), 1),
+                    **geom,
+                }
+            state = {
+                "time": time.time(),
+                "result_time": round(float(r_time), 4),
+                "paused": self.paused,
+                "decision": self.decision,
+                "result": res_dict,
+            }
             _atomic_write(SEE_STATE, json.dumps(state, ensure_ascii=False).encode("utf-8"))
         except OSError:
             pass

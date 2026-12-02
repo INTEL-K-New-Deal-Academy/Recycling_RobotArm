@@ -125,6 +125,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             rls.save(DEFAULT_RLS, bank.digest)
         if watcher is not None:
             watcher.stop()
+            watcher.join(timeout=2.0)
             watcher.cam.release()
         ex.safe_stop()
         arm.close()

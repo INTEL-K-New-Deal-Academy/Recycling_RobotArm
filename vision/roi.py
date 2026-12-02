@@ -41,7 +41,7 @@ def load_roi(cam_index: int) -> Optional[Roi]:
         return None
     try:
         return normalize(json.loads(p.read_text(encoding="utf-8"))["roi"])
-    except (ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -53,7 +53,9 @@ def save_roi(cam_index: int, roi) -> Optional[Roi]:
         p.unlink(missing_ok=True)
         return None
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"roi": list(r)}), encoding="utf-8")
+    tmp = Path(str(p) + ".tmp")
+    tmp.write_text(json.dumps({"roi": list(r)}), encoding="utf-8")
+    tmp.replace(p)
     return r
 
 

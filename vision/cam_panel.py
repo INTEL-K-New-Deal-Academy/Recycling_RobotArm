@@ -36,21 +36,41 @@ SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓
 STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "기타 쓰레기 (집지 않음)"}
 
 
+def _unknown_cup() -> dict:
+    """GET /cup 평탄 11키 기본/만료(UNKNOWN) 스냅샷 (age_sec 제외 10키)."""
+    return {
+        "status": "UNKNOWN",
+        "is_cup": False,
+        "has_lid": None,
+        "stable": False,
+        "confidence": 0.0,
+        "bbox": None,
+        "center_px": None,
+        "center_norm": None,
+        "width": 0,
+        "height": 0,
+    }
+
+
 class Panel:
     def __init__(self, cam_index: int, fake: bool, width: int, height: int, bank: Path, follow: bool = False):
         self.follow = follow
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self.jpeg: Optional[bytes] = None
         self.fps = 0.0
         self.recog: dict = {"state": "준비 중"}
         self.want_bg = True
+        self.bg_gen = 0
         self.running = True
         from vision.dtra_see import StableVoter
         self.voter = StableVoter(n=3, min_conf=0.5)
-        self.cup: dict = {"status": "UNKNOWN", "stable": False, "time": time.time()}
+        self.cup: dict = _unknown_cup()
+        self._cup_ts: float = time.time()
         self.fake = fake
         self.clf = None
         self.bank = bank
+        self.bank_error = ""
         self.cam_index = cam_index
         self.roi = None
         self.roi_note = ""
@@ -66,12 +86,27 @@ class Panel:
         if not fake:
             from vision.roi import load_roi
             self.roi = load_roi(cam_index)
-        self.clf = None
-        self.bank = bank
         if bank.exists():
             from vision.cup_classifier import Stage0CupClassifier
-            self.clf = Stage0CupClassifier()
-            self.clf.load_bank(bank)
+            clf = Stage0CupClassifier()
+            try:
+                clf.load_bank(bank)
+                self.clf = clf
+            except ValueError as e:
+                self.bank_error = str(e)
+                self.recog = {"state": "구형 기억 파일 — 재등록 필요", "hint": self.bank_error}
+
+    def _invalidate_cup_locked(self) -> None:
+        self.voter.reset()
+        self.cup = _unknown_cup()
+        self._cup_ts = time.time()
+
+    def request_bg_reset(self) -> None:
+        """빈 화면 재기억 요청: 진행 중 버스트 폐기 + 투표·/cup 상태 즉시 무효화."""
+        with self._state_lock:
+            self.bg_gen += 1
+            self.want_bg = True
+            self._invalidate_cup_locked()
 
     # ── 팔 상태 (run_dtra_arm 이 쓰는 파일) ──────────────────────────────
     @staticmethod
@@ -90,7 +125,7 @@ class Panel:
     def follow_loop(self) -> None:
         from vision.dtra_see import CAM_JPEG, SEE_STATE
 
-        n, t_fps, last_mtime = 0, time.time(), 0.0
+        n, t_fps, last_mtime, last_res_time = 0, time.time(), 0.0, 0.0
         while self.running:
             try:
                 m = CAM_JPEG.stat().st_mtime
@@ -102,19 +137,49 @@ class Panel:
                 d = json.loads(SEE_STATE.read_text(encoding="utf-8"))
                 r = d.get("result")
                 if time.time() - d.get("time", 0) > 3:
-                    self.recog = {"state": "구동 프로그램 카메라 꺼짐", "hint": "python -m vision.run_dtra_arm --port COM8 --see"}
+                    with self._state_lock:
+                        self._invalidate_cup_locked()
+                        self.recog = {"state": "구동 프로그램 카메라 꺼짐", "hint": "python -m vision.run_dtra_arm --port COM8 --see"}
                 elif d.get("paused"):
-                    self.recog = {"state": "팔이 움직이는 중 — 판별 쉼", "decision": d.get("decision")}
+                    with self._state_lock:
+                        self._invalidate_cup_locked()
+                        self.recog = {"state": "팔이 움직이는 중 — 판별 쉼", "decision": d.get("decision")}
                 elif r:
-                    self._update_cup(r["status"], r["cup_type"], r["has_lid"], r["confidence"], r["is_cup"])
-                    self.recog = {"state": "판별 중", "label": STATUS_KO.get(r["status"], r["status"]),
-                                  "cup_type": r["cup_type"],
-                                  "lid": None if r["has_lid"] is None else ("뚜껑 있음" if r["has_lid"] else "뚜껑 없음"),
-                                  "confidence": r["confidence"], "latency_ms": r["latency_ms"], "decision": d.get("decision")}
+                    res_time = float(d.get("result_time") or d.get("time") or 0.0)
+                    if res_time > last_res_time:
+                        last_res_time = res_time
+                        self._update_cup(
+                            r["status"],
+                            r["has_lid"],
+                            float(r["confidence"]),
+                            bool(r["is_cup"]),
+                            geom={
+                                "bbox": r.get("bbox"),
+                                "center_px": r.get("center_px"),
+                                "center_norm": r.get("center_norm"),
+                                "width": int(r.get("width", 0) or 0),
+                                "height": int(r.get("height", 0) or 0),
+                            },
+                        )
+                    with self._state_lock:
+                        self.recog = {
+                            "state": "판별 중",
+                            "label": STATUS_KO.get(r["status"], r["status"]),
+                            "cup_type": r.get("cup_type"),
+                            "lid": None if r["has_lid"] is None else ("뚜껑 있음" if r["has_lid"] else "뚜껑 없음"),
+                            "confidence": r["confidence"],
+                            "u_geom": r.get("u_geom"),
+                            "margin": r.get("margin"),
+                            "latency_ms": r["latency_ms"],
+                            "decision": d.get("decision"),
+                        }
                 else:
-                    self.recog = {"state": d.get("decision") or "준비 중", "decision": d.get("decision")}
+                    with self._state_lock:
+                        self._invalidate_cup_locked()
+                        self.recog = {"state": d.get("decision") or "준비 중", "decision": d.get("decision")}
             except (OSError, ValueError):
-                self.recog = {"state": "구동 프로그램 기다리는 중", "hint": "python -m vision.run_dtra_arm --port COM8 --see"}
+                with self._state_lock:
+                    self.recog = {"state": "구동 프로그램 기다리는 중", "hint": "python -m vision.run_dtra_arm --port COM8 --see"}
             if time.time() - t_fps >= 1.0:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
             time.sleep(0.05)
@@ -124,6 +189,7 @@ class Panel:
             return self.follow_loop()
         last_rec, n, t_fps = 0.0, 0, time.time()
         bg_frames: List[np.ndarray] = []
+        bg_seen_gen = -1
         res = None
         while self.running:
             ok, bgr = self.cam.read()
@@ -131,46 +197,78 @@ class Panel:
                 time.sleep(0.05)
                 continue
             from vision.roi import crop
-            rgb, (ox, oy) = crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), self.roi)   # 판별 구역만
+            with self._state_lock:
+                cur_roi = self.roi
+                cur_want_bg = self.want_bg
+                cur_bg_gen = self.bg_gen
+            if cur_bg_gen != bg_seen_gen:
+                bg_frames = []
+                bg_seen_gen = cur_bg_gen
+                res = None
+            rgb, (ox, oy) = crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), cur_roi)   # 판별 구역만
             rgb = np.ascontiguousarray(rgb)
             arm = self.arm_state()
             if self.clf is None:
-                self.recog = {"state": "컵 미등록", "hint": "python -m vision.enroll_cups --side <카메라번호> 로 먼저 등록"}
-            elif self.want_bg:
-                bg_frames.append(rgb.astype(np.float32))
-                self.recog = {"state": "빈 화면 기억 중… (컵을 치워 주세요)"}
-                if len(bg_frames) >= 8:
-                    self.clf.reset_background(np.mean(bg_frames, 0).astype(np.uint8))
-                    bg_frames, self.want_bg, res = [], False, None
+                with self._state_lock:
+                    if self.bank_error:
+                        self.recog = {"state": "구형 기억 파일 — 재등록 필요", "hint": self.bank_error}
+                    else:
+                        self.recog = {"state": "컵 미등록", "hint": "python -m vision.enroll_cups --side <카메라번호> 로 먼저 등록"}
+            elif cur_want_bg:
+                bg_frames.append(rgb.copy())
+                with self._state_lock:
+                    self.recog = {"state": f"빈 화면·잡음 기억 중… ({len(bg_frames)}/12, 컵을 치워 주세요)"}
+                if len(bg_frames) >= 12:
+                    self.clf.reset_background(bg_frames)
+                    bg_frames, res = [], None
+                    with self._state_lock:
+                        if self.bg_gen == cur_bg_gen:
+                            self.want_bg = False
             elif arm["moving"]:
                 res = None
-                self.recog = {"state": "팔이 움직이는 중 — 판별 쉼"}
+                with self._state_lock:
+                    self._invalidate_cup_locked()
+                    self.recog = {"state": "팔이 움직이는 중 — 판별 쉼"}
             elif time.time() - last_rec > 0.3:
                 last_rec = time.time()
                 try:
                     res = self.clf.predict(rgb)
-                    self._update_cup(res.status, res.cup_type, res.has_lid, float(res.confidence), bool(res.is_cup))
-                    self.recog = {
-                        "state": "판별 중",
-                        "label": STATUS_KO.get(res.status, res.status),
-                        "cup_type": res.cup_type,
-                        "lid": None if res.has_lid is None else ("뚜껑 있음" if res.has_lid else "뚜껑 없음"),
-                        "confidence": round(float(res.confidence), 2),
-                        "latency_ms": round(float(res.latency_ms), 1),
-                        "is_cup": bool(res.is_cup),
-                    }
+                    h_f, w_f = bgr.shape[:2]
+                    self._update_cup(
+                        res.status,
+                        res.has_lid,
+                        float(res.confidence),
+                        bool(res.is_cup),
+                        bbox128=res.bbox,
+                        center128=res.center_xy,
+                        frame_wh=(w_f, h_f),
+                        roi_box=(ox, oy, rgb.shape[1], rgb.shape[0]),
+                    )
+                    with self._state_lock:
+                        self.recog = {
+                            "state": "판별 중",
+                            "label": STATUS_KO.get(res.status, res.status),
+                            "cup_type": res.cup_type,
+                            "lid": None if res.has_lid is None else ("뚜껑 있음" if res.has_lid else "뚜껑 없음"),
+                            "confidence": round(float(res.confidence), 2),
+                            "u_geom": round(float(res.u_geom), 3),
+                            "margin": round(float(res.margin), 3),
+                            "latency_ms": round(float(res.latency_ms), 1),
+                            "is_cup": bool(res.is_cup),
+                        }
                 except Exception as e:  # noqa: BLE001 — 패널은 멈추지 않는다
                     res = None
-                    self.recog = {"state": "판별 오류", "hint": str(e)}
-            self._draw(bgr, res, arm, (ox, oy, rgb.shape[1], rgb.shape[0]))
+                    with self._state_lock:
+                        self.recog = {"state": "판별 오류", "hint": str(e)}
+            self._draw(bgr, res, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
             n += 1
             if time.time() - t_fps >= 1.0:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
 
-    def _draw(self, bgr: np.ndarray, res, arm: dict, box=None) -> None:
+    def _draw(self, bgr: np.ndarray, res, arm: dict, box=None, roi=None) -> None:
         h, w = bgr.shape[:2]
         ox, oy, cw, ch = box if box is not None else (0, 0, w, h)
-        if self.roi is not None:                              # 판별 구역 (노란 테두리)
+        if roi is not None:                              # 판별 구역 (노란 테두리)
             cv2.rectangle(bgr, (ox, oy), (ox + cw - 1, oy + ch - 1), (0, 215, 255), 2)
             cv2.putText(bgr, "ROI", (ox + 4, oy + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
         if res is not None and res.status != "EMPTY" and any(res.bbox):
@@ -189,36 +287,99 @@ class Panel:
             with self.lock:
                 self.jpeg = buf.tobytes()
 
-    def _update_cup(self, status: str, cup_type: str, has_lid, conf: float, is_cup: bool) -> None:
-        """메인 프로그램용 결과. 같은 판별이 연속 3번(약 1초) 나와야 stable=True."""
-        stable = self.voter.feed(status, conf)
-        self.cup = {"time": time.time(), "status": status, "cup_type": cup_type, "has_lid": has_lid,
-                    "is_cup": is_cup, "confidence": round(conf, 3), "stable": stable is not None,
-                    "stable_status": stable}
+    def _update_cup(
+        self,
+        status: str,
+        has_lid,
+        conf: float,
+        is_cup: bool,
+        bbox128=None,
+        center128=None,
+        frame_wh=(640, 480),
+        roi_box=None,
+        geom: Optional[dict] = None,
+    ) -> None:
+        """메인 프로그램용 평탄 11키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
+        from vision.dtra_see import map_detection_geometry
+
+        conf_f = float(conf)
+        eff_status = (
+            "OTHER_TRASH"
+            if (status not in ("EMPTY", "OTHER_TRASH", "UNKNOWN") and conf_f < self.voter.min_conf)
+            else status
+        )
+        eff_is_cup = bool(is_cup) and eff_status not in ("EMPTY", "OTHER_TRASH", "UNKNOWN")
+        eff_has_lid = has_lid if eff_is_cup else None
+
+        if geom is None:
+            geom = map_detection_geometry(
+                status=eff_status,
+                bbox128=bbox128,
+                center128=center128,
+                frame_wh=frame_wh,
+                roi_box=roi_box,
+            )
+        elif eff_status in ("EMPTY", "UNKNOWN"):
+            geom = {"bbox": None, "center_px": None, "center_norm": None, "width": 0, "height": 0}
+
+        with self._state_lock:
+            stable_label = self.voter.feed(eff_status, conf_f)
+            self.cup = {
+                "status": eff_status,
+                "is_cup": eff_is_cup,
+                "has_lid": eff_has_lid,
+                "stable": stable_label is not None,
+                "confidence": round(conf_f, 3),
+                "bbox": geom.get("bbox"),
+                "center_px": geom.get("center_px"),
+                "center_norm": geom.get("center_norm"),
+                "width": int(geom.get("width", 0) or 0),
+                "height": int(geom.get("height", 0) or 0),
+            }
+            self._cup_ts = time.time()
 
     def cup_state(self) -> dict:
-        """GET /cup — 오래된 결과(1.5초 넘음)나 팔 이동·빈 화면 기억 중이면 UNKNOWN."""
-        c = dict(self.cup)
-        if time.time() - c.get("time", 0) > 1.5:
-            c.update(status="UNKNOWN", stable=False, stable_status=None)
-        c["age_sec"] = round(time.time() - self.cup.get("time", 0), 2)
+        """GET /cup (평탄 11키) — 오래된 결과(>1.5초)나 팔 이동·빈 화면 기억 중이면 UNKNOWN."""
+        now = time.time()
+        with self._state_lock:
+            c = dict(self.cup)
+            ts = self._cup_ts
+        age = max(0.0, now - ts)
+        if age > 1.5:
+            c = _unknown_cup()
+        c["age_sec"] = round(age, 2)
         return c
 
     def set_roi(self, roi) -> dict:
         """패널에서 구역 지정/해제. 구역이 바뀌면 빈 화면을 다시 기억하고, 컵 재등록을 안내한다."""
         from vision.roi import save_roi
 
-        self.roi = save_roi(self.cam_index, roi)
-        self.want_bg = True
-        self.voter.reset()
-        self.roi_note = ("판별 구역을 바꿨습니다 → 컵을 다시 등록하세요 "
-                         f"(python -m vision.enroll_cups --side {self.cam_index} ...)")
-        return {"roi": self.roi}
+        saved = save_roi(self.cam_index, roi)
+        with self._state_lock:
+            self.roi = saved
+            self.bg_gen += 1
+            self.want_bg = True
+            self._invalidate_cup_locked()
+            self.roi_note = (
+                "판별 구역을 바꿨습니다 → 컵을 다시 등록하세요 "
+                f"(python -m vision.enroll_cups --side {self.cam_index} ...)"
+            )
+        return {"roi": saved}
 
     def state(self) -> dict:
-        return {"fps": round(self.fps, 1), "recog": self.recog, "arm": self.arm_state(),
-                "roi": self.roi, "roi_note": self.roi_note,
-                "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else "실제 카메라"), "bank": str(self.bank) if self.clf else None}
+        with self._state_lock:
+            recog = dict(self.recog)
+            roi = self.roi
+            roi_note = self.roi_note
+        return {
+            "fps": round(self.fps, 1),
+            "recog": recog,
+            "arm": self.arm_state(),
+            "roi": roi,
+            "roi_note": roi_note,
+            "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else "실제 카메라"),
+            "bank": str(self.bank) if self.clf else None,
+        }
 
 
 PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -322,7 +483,7 @@ def make_handler(panel: Panel):
                     self.send_error(400, str(e))
                 return
             if self.path == "/bg":
-                panel.want_bg = True
+                panel.request_bg_reset()
                 self.send_response(204)
                 self.end_headers()
             else:
@@ -346,7 +507,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     panel = Panel(args.camera, args.fake_cam, args.width, args.height, Path(args.bank), follow=args.follow)
-    threading.Thread(target=panel.loop, daemon=True).start()
+    worker = threading.Thread(target=panel.loop, daemon=True)
+    worker.start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '') else args.host}:{args.port}/"
     print(f"패널: {url}   (끝내려면 Ctrl+C)")
@@ -359,6 +521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         panel.running = False
         srv.server_close()
+        worker.join(timeout=2.0)
         if panel.cam is not None:
             panel.cam.release()
     return 0
