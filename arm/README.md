@@ -88,4 +88,4 @@ python -m pytest tests -q                  # 시험
 
 `soarm/`(SDK)과 `model/`(kinematics.json, so101.urdf)은 이전 실습 저장소 `th2102da/so101-lab` 의 커밋 `c3c3cec` 에서 수정 없이 복사했습니다 (CLAUDE.md 4.6). 고칠 일이 생기면 이 저장소에서 고친 내용을 커밋 메시지에 적습니다.
 
-캘리브레이션 파일 `data/calibration.json` 은 이 팔에서 직접 만든 뒤 넣습니다. 없으면 SDK 기본 범위를 씁니다 (TODO: 실기 확인 필요).
+캘리브레이션 파일 `data/calibration.json` 은 이 팔에서 직접 만든 값입니다 (2026-11-30 재측정, #27).
