@@ -127,9 +127,8 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 ### Docker
 
-- ROS 2를 쓰지 않기로 하면서(2026-12-01) `robot-delivery`의 ROS 이미지(`ros:humble-ros-base`)는 이어 쓰지 않습니다.
-- Docker를 계속 쓸지는 #54에서 정하는 중입니다. 지금은 노트북은 Python 가상환경, Pi는 기본 `python3`로 실행합니다.
-- 쓰게 되면 지킬 것: `network_mode: host`, `--privileged` 대신 필요한 장치(로봇팔 USB 시리얼, 카메라)만 연결, `stop_signal: SIGINT`(`docker stop`도 Ctrl+C처럼 대기 자세 → 토크 끄기 순서로 멈춤).
+- **Docker는 쓰지 않습니다** (2026-12-02 결정, #54). ROS 2를 쓰지 않기로 하면서(2026-12-01) `robot-delivery`의 ROS 이미지(`ros:humble-ros-base`)를 이어 쓸 이유가 없어졌습니다.
+- 노트북은 Python 3.12 가상환경, Pi는 기본 `python3`로 실행합니다. 버전은 위 표의 버전 고정 값을 따릅니다.
 
 ## 6. 팀과 역할
 
