@@ -114,8 +114,10 @@ class VisionClient:
             raise ValueError(f"role 은 'cam1' 또는 'arm_cam' 이어야 합니다: {role!r}")
         sec = rt.get(role) or {}
         ref = sec.get("ref_center_norm") or [0.5, 0.5]
+        raw_host = os.environ.get("VISION_HOST") or str(rt.get("host", DEFAULT_HOST))
+        connect_host = "127.0.0.1" if raw_host in ("0.0.0.0", "") else raw_host
         return cls(
-            host=str(rt.get("host", DEFAULT_HOST)),
+            host=connect_host,
             port=int(sec.get("port", 8765 if role == "cam1" else 8766)),
             ref_center_norm=(float(ref[0]), float(ref[1])),
             max_offset_norm=float(sec.get("max_offset_norm", 0.15)),
