@@ -213,8 +213,9 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 - **로봇팔 제어는 `soarm` SDK(pyserial)** 를 쓴다. `robot-delivery/arm/arm_control/soarm/`에서 가져오고, 새로 짜지 않는다. 모터는 Feetech STS3215.
 - **AI 비전은 DTRA v3.1** ([5Color/dtra](https://github.com/5Color/dtra), `v3.1.0` 태그, D 담당, Pi 5에서는 ONNX로 실행). 외부 저장소이므로 이 저장소에 코드를 복사하지 않고 태그로 버전을 고정해 쓴다 (설치 방식은 D가 정함, TBD). 모델 구조·학습 코드는 D와 상의 없이 바꾸지 않는다.
 - **버전 고정**: numpy 1.26.4, protobuf 3.20.3. ONNX 관련 설치·업그레이드 때 이 둘을 바꾸지 않는다. PyTorch는 Pi 2.3.1 / 학습 서버 2.8, ONNX Runtime 1.19.2, ONNX 1.16.2(opset 17).
-- **Docker**(D 관리): `ros:humble-ros-base` 바탕, `network_mode: host`, `--privileged` 대신 필요한 장치만 연결, `stop_signal: SIGINT`. 이미지에 버전 번호를 붙이고, 문제가 생기면 이전 번호로 되돌린다 (이미지는 지우지 않음). 이 프로젝트용 이미지 이름·서비스 구성은 (TBD).
-- 확인되지 않은 값: 컨테이너 Python 버전(3.10 추정), 카메라 번호(장치를 다시 꽂으면 바뀔 수 있음), 학습 서버 계정. (컨베이어 Pi·GPIO17·릴레이 모듈은 `conveyor/README.md`에 확인 기록이 있다.) 이 값에 기대는 코드에는 `# TODO: 실기 확인 필요`를 남긴다.
+- **실행 환경** (2026-12-01 확인): 노트북(Windows)은 Python 3.12 가상환경, Pi 5는 기본 `python3`. ROS 이미지(`ros:humble-ros-base`)는 쓰지 않는다.
+- **Docker**(D 관리): 계속 쓸지 #54에서 결정 중 (TBD). 쓰게 되면 `network_mode: host`, `--privileged` 대신 필요한 장치만 연결, `stop_signal: SIGINT`. 이미지에 버전 번호를 붙이고, 문제가 생기면 이전 번호로 되돌린다 (이미지는 지우지 않음).
+- 확인되지 않은 값: 카메라 번호(장치를 다시 꽂으면 바뀔 수 있음), 학습 서버 계정. (컨베이어 Pi·GPIO17·릴레이 모듈은 `conveyor/README.md`에 확인 기록이 있다.) 이 값에 기대는 코드에는 `# TODO: 실기 확인 필요`를 남긴다.
 - 실행 명령은 (TBD).
 
 ---

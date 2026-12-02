@@ -78,7 +78,7 @@
 |---|---|
 | 언어 | Python 3, Bash, YAML, XML/CFG, HTML |
 | 통신 | HTTP — 노트북 → Pi 팀 패널(`panel/panel.py`, :8000). ROS 2는 쓰지 않음 (2026-12-01 결정) |
-| 로봇팔 컨테이너 | `ros:humble-ros-base` (Ubuntu 22.04) 바탕, Python 3.10 (추정) |
+| 실행 환경 | 노트북(Windows): Python 3.12 가상환경 / Pi 5: 기본 `python3` (2026-12-01 확인) |
 | 로봇팔 라이브러리 | pyserial, OpenCV, numpy |
 | AI | PyTorch 2.3.1 (Pi) / 2.8 (학습 서버), ONNX Runtime 1.19.2, ONNX 1.16.2 (opset 17) |
 | 버전 고정 | numpy 1.26.4, protobuf 3.20.3 |
@@ -127,10 +127,9 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 ### Docker
 
-- 로봇팔 이미지는 `robot-delivery`의 `team/arm` 이미지(`ros:humble-ros-base` 바탕, arm64·amd64)를 이어서 씁니다.
-- `network_mode: host`, `ROS_DOMAIN_ID=4`, `--privileged` 대신 필요한 장치(로봇팔 USB 시리얼, 카메라)만 연결합니다.
-- `stop_signal: SIGINT`로 `docker stop`도 Ctrl+C처럼 처리해 대기 자세 → 토크 끄기 순서로 안전하게 멈춥니다.
-- 이 프로젝트용 이미지 이름·서비스 구성은 (TBD)입니다.
+- ROS 2를 쓰지 않기로 하면서(2026-12-01) `robot-delivery`의 ROS 이미지(`ros:humble-ros-base`)는 이어 쓰지 않습니다.
+- Docker를 계속 쓸지는 #54에서 정하는 중입니다. 지금은 노트북은 Python 가상환경, Pi는 기본 `python3`로 실행합니다.
+- 쓰게 되면 지킬 것: `network_mode: host`, `--privileged` 대신 필요한 장치(로봇팔 USB 시리얼, 카메라)만 연결, `stop_signal: SIGINT`(`docker stop`도 Ctrl+C처럼 대기 자세 → 토크 끄기 순서로 멈춤).
 
 ## 6. 팀과 역할
 
