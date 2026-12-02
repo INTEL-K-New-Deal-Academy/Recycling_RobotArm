@@ -75,7 +75,7 @@
 | 항목 | 내용 |
 |---|---|
 | 언어 | Python 3, Bash, YAML, XML/CFG, HTML |
-| 미들웨어 | ROS 2 Humble, `ROS_DOMAIN_ID=4` |
+| 통신 | HTTP — 노트북 → Pi 팀 패널(`panel/panel.py`, :8000). ROS 2는 쓰지 않음 (2026-12-01 결정) |
 | 로봇팔 컨테이너 | `ros:humble-ros-base` (Ubuntu 22.04) 바탕, Python 3.10 (추정) |
 | 로봇팔 라이브러리 | pyserial, OpenCV, numpy |
 | AI | PyTorch 2.3.1 (Pi) / 2.8 (학습 서버), ONNX Runtime 1.19.2, ONNX 1.16.2 (opset 17) |
@@ -121,7 +121,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 | 학습 서버 (GPU) | 모델 학습 (계정 확정 후 기록) |
 | 개발 PC (Windows 노트북) | 데이터셋 만들기, 코드 작성, SSH 접속 |
 
-노트북과 Pi 사이의 명령 형식은 [interfaces/](interfaces/README.md)에 정합니다. 벨트는 `conveyor/app.py`의 HTTP 방식을 씁니다.
+노트북과 Pi 사이의 명령 형식은 [interfaces/](interfaces/README.md)에 정합니다. 벨트와 로봇팔은 Pi의 팀 패널(`panel/panel.py`) 하나가 제어하고, 노트북은 HTTP로 명령합니다.
 
 ### Docker
 
@@ -136,7 +136,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 |---|---|---|---|---|
 | A | 예은 | 로봇팔 제어 (C와 공동) | | @ye2un96-tech |
 | B | 재상 | 컨베이어·기구 | Pi GPIO 릴레이 제어 코드 | @ijaesang807-tech |
-| C | 이름 | 팀장 / 통합 | Git 리뷰어, ROS 통신, 패널 제작, 로봇팔 제어(A와 공동) | @yooneerum |
+| C | 이름 | 팀장 / 통합 | Git 리뷰어, 통신(HTTP), 패널 제작, 로봇팔 제어(A와 공동) | @yooneerum |
 | D | 승준 | AI 비전 모델 | Docker 관리 | @5Color |
 
 | 역할 | 맡는 일 |
