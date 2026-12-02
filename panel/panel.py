@@ -14,8 +14,8 @@
 끝낼 때 (Ctrl+C · SIGTERM): 벨트 끄기 → 'home' 자세가 저장돼 있으면 천천히 이동 → 토크 끄기.
   home 자세가 없으면 바로 토크를 끄므로 팔이 처진다 — 끄기 전에 손으로 받치거나 접힌 자세로 둔다.
 
-conveyor/app.py 와 같이 켜지 않는다 (둘 다 GPIO17 을 쓴다).
-벨트 제어는 conveyor/ 에 함수가 생기면 그걸 쓰도록 바꾼다.  # TODO: conveyor/ 벨트 함수로 교체
+벨트(GPIO17)와 로봇팔 포트는 이 패널 하나만 연다 (2026-12-01 결정, #40). 노트북 메인 프로그램은
+interfaces/pi_http.py 로 이 패널의 /api/* 를 HTTP 로 부른다. 팔 포트를 여는 다른 프로그램과 같이 켜지 않는다.
 """
 from __future__ import annotations
 
