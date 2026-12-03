@@ -45,10 +45,14 @@ classes:
 # arm/data/poses.json 에서 읽는다. 동작 순서는 arm/cup_arm.py 와 같게 맞췄다.
 # ─────────────────────────────────────────────────────────────────────────────
 dtra_teach:
-  rate_hz: 20               # 곡선을 따라 목표를 보내는 주기 (Hz)
+  motion: servo             # servo = 자세마다 서보 자체 속도계획 (부드러움, 기본) / spline = 곡선 경유점
+  servo_accel: 8            # 서보 가속도 (SDK 기본 32). 작을수록 출발·정지가 부드럽지만 굼뜸  # TODO: 실기 확인 필요
+  min_servo_speed: 20       # 관절 최소 속도 (틱/초). 너무 느리면 서보가 덜덜 기어감
+  blend_frac: 0.2           # 중간 자세는 남은 거리가 이 비율일 때 다음 자세로 넘김 (멈추지 않고 이어 감)
+  via_sec: 0.3              # 곡선 위 경유점 간격 (초). 짧을수록 곡선을 정확히 따르지만 서보 쓰기가 늘어남
+  lookahead_vias: 2         # 몇 경유점 앞을 목표로 줄지 (서보가 중간에 멈추지 않게)
   time_slack: 1.5           # 구간 시간 여유 (가장 많이 도는 관절 각도 / 속도 × 이 값)
   min_leg_sec: 0.4          # 자세 사이 최소 시간
-  servo_speed_margin: 2.0   # 서보 속도 = 곡선 속도 × 이 값 (따라오되 튀지 않게)
   rls:
     forget: 0.9             # 망각 계수 λ (작을수록 최근 결과를 더 믿음)
     gate_deg: 8.0           # 도착 오차가 이보다 크면 부딪힘·손 개입으로 보고 배우지 않음
@@ -78,3 +82,40 @@ dtra_teach:
       - {grip: release}
     home:
       - {move: [home], speed: normal}
+  # 보고 판단해서 행동 고르기 (run_dtra_arm --see <카메라번호>)
+  see:
+    camera: 2               # 노트북 + icspring 팔 카메라 = 2  # TODO: 실기 확인 필요 (장비마다 다름)
+    persistence: 3          # 같은 판별이 연속 몇 번 나와야 움직일지 (0.2초 간격)
+    min_confidence: 0.5     # 이보다 확신이 낮으면 모르는 물건으로 보고 집지 않음  # TODO: 실기 확인 필요
+    routes:                 # 판별 이름 → 실행할 단계. 여기에 없는 물건은 집지 않는다
+      paper_cup_with_lid: [pick, lid, pour, drop, home]
+      paper_cup_no_lid: [pick, pour, drop, home]
+      OTHER_TRASH: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 실기 비전 표준 런타임 설정 (vision/launch.py · vision/run/*.bat · vision/vision_client.py 공용)
+# 카메라 번호·포트·뱅크 경로는 여기 한 곳에서만 바꾼다 (CLAUDE.md 4.2).
+# ─────────────────────────────────────────────────────────────────────────────
+vision_runtime:
+  host: "0.0.0.0"           # 0.0.0.0 = 본인(127.0.0.1) + 같은 와이파이 팀원 노트북(http://<이 PC IP>:8765/cup) 모두 접속 가능
+  shots: 4                  # 등록 시 컵 회전 촬영 횟수 (정면·90°·180°·270°)
+  width: 640                # 단일 USB 허브 2대 동시 구동 시 부족하면 320x240 으로 축소 가능
+  height: 480
+  fps: 15                   # 15fps + MJPG = USB 2.0 대역폭 대폭 절감 (인식 3Hz·녹화 10fps에 충분)
+  cam1:
+    camera: 2               # CAM 1 (웹캠 1) OpenCV 인덱스 — 장비 재연결 시 확인
+    port: 8765
+    width: 640
+    height: 480
+    fps: 15
+    bank: "robot_state/memory/cup_bank.npz"
+  arm_cam:
+    camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
+    port: 8766
+    width: 320              # 단일 USB 허브 2대 동시 구동용 저대역폭 + icspring 네이티브 30fps
+    height: 240
+    fps: 30
+    bank: "robot_state/memory/arm_bank.npz"
+    ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
+    max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
+

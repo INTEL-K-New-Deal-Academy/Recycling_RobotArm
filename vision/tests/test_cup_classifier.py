@@ -185,6 +185,271 @@ class TestStage0CupClassifier(unittest.TestCase):
             self.assertEqual(pred2.status, "clear_pet_with_lid")
             self.assertTrue(pred2.is_transparent)
 
+    def test_empty_belt_flicker_and_vibrating_belt_preserves_clear_pet(self) -> None:
+        rng = np.random.default_rng(2026)
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        bg = _make_textured_bg(1.0)
+        # 가동 중인 컨베이어(미세 진동·노출 흔들림·센서 노이즈) 12장으로 배경 보정
+        burst = []
+        for i in range(12):
+            gain = 1.0 + float(rng.uniform(-0.04, 0.04))
+            shifted = np.roll(bg, shift=(i % 3) - 1, axis=1)
+            noisy = np.clip(shifted.astype(np.float32) * gain + rng.normal(0.0, 2.5, size=bg.shape), 0, 255).astype(np.uint8)
+            burst.append(noisy)
+        clf.reset_background(burst)
+        clf.enroll_class(
+            "clear_pet_no_lid",
+            [_render_synth_object(bg, "clear_pet", False, dx=d, alpha=a) for a in (0.20, 0.30) for d in (-2, 2)],
+            cup_type="clear_pet",
+            is_cup=True,
+            is_transparent=True,
+            has_lid=False,
+        )
+
+        # 빈 벨트에서 +12% 밝기 증가, -10% 어두워짐, WB 색온도 틀어짐, 센서 잡음 모두 EMPTY 유지
+        wb_shift = np.clip(bg.astype(np.float32) * np.array([1.08, 1.0, 0.92], dtype=np.float32), 0, 255).astype(np.uint8)
+        bright = np.clip(bg.astype(np.float32) * 1.12, 0, 255).astype(np.uint8)
+        dark = np.clip(bg.astype(np.float32) * 0.90, 0, 255).astype(np.uint8)
+        noisy_empty = np.clip(bg.astype(np.float32) + rng.normal(0.0, 3.0, size=bg.shape), 0, 255).astype(np.uint8)
+        for name, frame in [("bright+12%", bright), ("dark-10%", dark), ("wb_tint", wb_shift), ("noise", noisy_empty)]:
+            pred = clf.predict(frame)
+            self.assertEqual(pred.status, "EMPTY", msg=f"{name} falsely triggered {pred.status} (conf={pred.confidence})")
+
+        # 같은 진동 배경 위 투명컵은 EMPTY로 증발하지 않고 clear_pet로 검출
+        pet_frame = _render_synth_object(bg, "clear_pet", has_lid=False, dx=1, alpha=0.24)
+        pred_pet = clf.predict(pet_frame)
+        self.assertEqual(pred_pet.cup_type, "clear_pet")
+        self.assertTrue(pred_pet.is_cup)
+        self.assertTrue(pred_pet.is_transparent)
+
+    def test_ood_rejects_cup_holder_box_and_unseen_clear_cup(self) -> None:
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        bg = _make_textured_bg(1.0)
+        clf.reset_background(bg)
+
+        # 현장 시험과 동일하게 종이컵 2종만 등록
+        clf.enroll_class(
+            "paper_cup_with_lid",
+            [_render_synth_object(bg, k, True, dx=d) for k in ("white_paper", "kraft") for d in (-3, 0, 3)],
+            cup_type="paper_cup",
+            is_cup=True,
+            is_transparent=False,
+            has_lid=True,
+        )
+        clf.enroll_class(
+            "paper_cup_no_lid",
+            [_render_synth_object(bg, k, False, dx=d) for k in ("white_paper", "kraft") for d in (-3, 0, 3)],
+            cup_type="paper_cup",
+            is_cup=True,
+            is_transparent=False,
+            has_lid=False,
+        )
+
+        # 1) 종이컵 2종 정상 분류
+        p_lid = clf.predict(_render_synth_object(bg, "white_paper", has_lid=True, dx=1))
+        p_nolid = clf.predict(_render_synth_object(bg, "kraft", has_lid=False, dx=-1))
+        self.assertEqual(p_lid.status, "paper_cup_with_lid")
+        self.assertEqual(p_nolid.status, "paper_cup_no_lid")
+
+        # 2) 컵 홀더만 (낮고 납작한 띠 형태, 가운데 뚫린 느낌) -> OTHER_TRASH
+        holder = bg.copy().astype(np.float32)
+        holder[96:118, 40:88] = np.array([150, 112, 74], dtype=np.float32)
+        holder[100:114, 52:76] = np.array([120, 88, 56], dtype=np.float32)
+        p_holder = clf.predict(np.clip(holder, 0, 255).astype(np.uint8))
+        self.assertEqual(p_holder.status, "OTHER_TRASH", msg=f"holder not rejected: {p_holder}")
+        self.assertFalse(p_holder.is_cup)
+
+        # 3) 종이 상자 (넓은 직사각형 + 테이프 무늬) -> OTHER_TRASH
+        box = bg.copy().astype(np.float32)
+        box[62:120, 22:106] = np.array([175, 138, 96], dtype=np.float32)
+        box[84:94, 22:106] = np.array([225, 210, 175], dtype=np.float32)
+        p_box = clf.predict(np.clip(box, 0, 255).astype(np.uint8))
+        self.assertEqual(p_box.status, "OTHER_TRASH", msg=f"box not rejected: {p_box}")
+        self.assertFalse(p_box.is_cup)
+
+        # 4) 미등록 투명컵 + 돔 뚜껑 -> OTHER_TRASH (종이컵으로 오인하지 않아야 함)
+        clear_unseen = _render_synth_object(bg, "clear_pet", has_lid=True, dx=0, alpha=0.22)
+        p_clear = clf.predict(clear_unseen)
+        self.assertEqual(p_clear.status, "OTHER_TRASH", msg=f"unseen clear cup not rejected: {p_clear}")
+        self.assertFalse(p_clear.is_cup)
+
+    def test_negative_slot_enrollment_and_margin_guard(self) -> None:
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        bg = _make_textured_bg(1.0)
+        clf.reset_background(bg)
+
+        clf.enroll_class(
+            "paper_cup_no_lid",
+            [_render_synth_object(bg, k, False, dx=d) for k in ("white_paper", "kraft") for d in (-2, 2)],
+            cup_type="paper_cup",
+            is_cup=True,
+            is_transparent=False,
+            has_lid=False,
+        )
+        # 컵과 비슷한 크기지만 컵이 아닌 띠/블록을 is_cup=False 네거티브 슬롯으로 등록
+        neg_frames = []
+        for dx in (-2, 0, 2):
+            obj = bg.copy().astype(np.float32)
+            obj[72:120, 42 + dx : 84 + dx] = np.array([150, 112, 74], dtype=np.float32)
+            obj[78:92, 46 + dx : 80 + dx] = np.array([45, 45, 50], dtype=np.float32)
+            obj[100:114, 46 + dx : 80 + dx] = np.array([220, 215, 200], dtype=np.float32)
+            neg_frames.append(np.clip(obj, 0, 255).astype(np.uint8))
+        info = clf.enroll_class(
+            "not_cup_holder",
+            neg_frames,
+            cup_type="OTHER_TRASH",
+            is_cup=False,
+            is_transparent=False,
+            has_lid=None,
+        )
+        self.assertFalse(info["is_cup"])
+
+        p_neg = clf.predict(neg_frames[1])
+        self.assertEqual(p_neg.status, "OTHER_TRASH")
+        self.assertFalse(p_neg.is_cup)
+        self.assertIsNone(p_neg.has_lid)
+
+        p_cup = clf.predict(_render_synth_object(bg, "white_paper", has_lid=False, dx=0))
+        self.assertEqual(p_cup.status, "paper_cup_no_lid")
+        self.assertTrue(p_cup.is_cup)
+
+    def test_update_background_no_duplicate_stage0_and_legacy_bank_error(self) -> None:
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        bg = _make_textured_bg(1.0)
+        clf.reset_background(bg)
+        clf.enroll_class("paper_cup_with_lid", [_render_synth_object(bg, "white_paper", True)])
+
+        calls = 0
+        orig = clf._run_stage0_pair
+
+        def _counting_run(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        clf._run_stage0_pair = _counting_run  # type: ignore[method-assign]
+        clf.predict(_render_synth_object(bg, "white_paper", True), update_background=True)
+        self.assertEqual(calls, 1, msg="_update_bg_ema must not trigger a second Stage 0 pass")
+
+        # 구형 24차원 뱅크 로드 시 명확한 ValueError 발생
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / "legacy_24d.npz"
+            np.savez(
+                legacy,
+                meta_json=np.array('{"class_names": ["paper_cup_with_lid"], "class_meta": {}}'),
+                keys=np.zeros((1, 24), dtype=np.float32),
+                anchors=np.zeros((1, 24), dtype=np.float32),
+                self_sims=np.array([0.99], dtype=np.float32),
+                val_lengths=np.array([1], dtype=np.int32),
+                val_concat=np.zeros((1, 24), dtype=np.float32),
+            )
+            with self.assertRaises(ValueError):
+                clf.load_bank(legacy)
+
+    def test_cluttered_lab_bg_red_coke_cup_and_black_straw_shift(self) -> None:
+        """복잡한 실험실 배경(검은 스탠드·모니터·초록 벨트) 위 빨간 코카콜라 컵 + 흰 뚜껑 + 검은 빨대 이동 내성 검증."""
+        bg = np.full((128, 128, 3), (185, 188, 192), dtype=np.uint8)  # 밝은 벽/모니터
+        bg[0:36, 10:42] = (32, 34, 38)  # 좌측 어두운 모니터 (빨대 바로 옆 고대비 배경)
+        bg[0:76, 92:102] = (24, 24, 28)  # 우측 검은 스탠드 기둥
+        bg[78:128, :] = (132, 134, 138)  # 회색 책상
+        bg[88:128, 32:96] = (46, 86, 72)  # 5.25cm 초록 컨베이어 벨트
+        bg[52:60, 14:40] = (230, 110, 40)  # 주황 부품 상자
+
+        def _render_coke(dx: int, has_lid: bool) -> np.ndarray:
+            img = bg.copy()
+            u0, u1 = 44 + dx, 82 + dx
+            # 빨간 코카콜라 종이컵 몸통 + 흰 로고 줄무늬
+            img[64:118, u0:u1] = (212, 24, 32)
+            img[76:104, u0 + 10 : u0 + 16] = (242, 242, 245)
+            img[84:96, u0 + 20 : u0 + 28] = (242, 242, 245)
+            if has_lid:
+                # 흰 평면 뚜껑 + 위로 길게 솟은 검은 빨대 (폭 4px @ 128 -> 2px @ 64)
+                img[56:66, u0 - 2 : u1 + 2] = (236, 236, 240)
+                mid = (u0 + u1) // 2
+                img[18:56, mid - 2 : mid + 2] = (18, 18, 22)
+            return img
+
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.reset_background(bg)
+        clf.enroll_class(
+            "paper_cup_with_lid",
+            [_render_coke(d, True) for d in (-4, 0, 4)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        clf.enroll_class(
+            "paper_cup_no_lid",
+            [_render_coke(d, False) for d in (-4, 0, 4)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=False,
+        )
+
+        # 1) 검은 빨대가 그림자 제거·MORPH_OPEN에서 잘리지 않고 상단까지 복원되어야 함
+        p_center = clf.predict(_render_coke(0, True))
+        self.assertEqual(p_center.status, "paper_cup_with_lid")
+        self.assertLess(p_center.bbox[1], 36, msg=f"black straw was clipped: bbox={p_center.bbox}")
+
+        # 2) 복잡한 배경 위에서 좌우 +-12px 이동해도 뚜껑 있음/없음 모두 정상 판별 (배경 오염 차단)
+        for dx in (-12, 12):
+            pl = clf.predict(_render_coke(dx, True))
+            self.assertEqual(pl.status, "paper_cup_with_lid", msg=f"dx={dx} lid failed: {pl}")
+            pn = clf.predict(_render_coke(dx, False))
+            self.assertEqual(pn.status, "paper_cup_no_lid", msg=f"dx={dx} no_lid failed: {pn}")
+
+        # 3) 같은 복잡한 배경 위 갈색 컵 홀더는 OTHER_TRASH
+        holder = bg.copy()
+        holder[94:118, 42:86] = (148, 108, 72)
+        p_h = clf.predict(holder)
+        self.assertEqual(p_h.status, "OTHER_TRASH", msg=f"holder not rejected: {p_h}")
+
+        # 4) 빈 벨트에 극소형 점 잡음(3x3 미세 변동, 컵 면적 5% 미만) -> EMPTY
+        tiny_flicker = bg.copy()
+        tiny_flicker[10:13, 10:13] = (150, 160, 170)
+        p_tiny = clf.predict(tiny_flicker)
+        self.assertEqual(p_tiny.status, "EMPTY", msg=f"tiny noise should be EMPTY, got {p_tiny}")
+
+        # 5) 소형 쓰레기(고무줄·플라스틱 스푼·작은 비닐 등 컵 면적 5~25%) -> EMPTY가 아니라 OTHER_TRASH
+        small_spoon = bg.copy()
+        small_spoon[104:110, 44:78] = (238, 238, 242)  # 벨트 위 하얀 스푼 크기
+        p_small = clf.predict(small_spoon)
+        self.assertEqual(p_small.status, "OTHER_TRASH", msg=f"small trash should be OTHER_TRASH, got {p_small}")
+        self.assertFalse(p_small.is_cup)
+
+    def test_replace_and_merge_slot_preserves_envelopes_and_non_square_roi(self) -> None:
+        """--only 교체(replace=True) 시 오염된 크기 포락선이 정리되고, 납작/비정방 입력에서도 안전해야 한다."""
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        bg = _make_textured_bg(1.0)
+        clf.reset_background(bg)
+
+        # 처음에 오염된 대형 물체(팝콘통 크기)로 잘못 등록
+        clf.enroll_class("paper_cup_with_lid", [_render_synth_object(bg, "popcorn")], cup_type="paper_cup", is_cup=True, has_lid=True)
+        bad_max_area = clf.max_enrolled_area_side
+        self.assertGreater(bad_max_area, 1500.0)
+
+        # replace=True로 정상 컵 재등록 -> 오염 포락선 완전 교체
+        clf.enroll_class(
+            "paper_cup_with_lid",
+            [_render_synth_object(bg, "cgv_red", True, dx=d) for d in (-2, 2)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+            replace=True,
+        )
+        self.assertLess(clf.max_enrolled_area_side, bad_max_area * 0.75)
+        self.assertEqual(clf.predict(_render_synth_object(bg, "popcorn")).status, "OTHER_TRASH")
+
+        # 비정방형 넓은 ROI (160x400) + 납작한 물체(h < 0.45*w)에서도 예외 없이 정상 동작
+        wide_bg = np.full((160, 400, 3), (70, 75, 80), dtype=np.uint8)
+        wide_obj = wide_bg.copy()
+        wide_obj[110:140, 100:300] = (190, 140, 90)
+        clf_w = Stage0CupClassifier(stage0_onnx_path=None)
+        clf_w.reset_background(wide_bg)
+        desc = clf_w.extract_descriptor(wide_obj)
+        self.assertFalse(desc["empty"])
+        self.assertEqual(desc["vec"].shape, (308,))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,26 @@ python -m vision.run_dtra_arm --port COM4 --reset-adapt       # 보정 지우고
 - 등록·보정 파일은 `robot_state/memory/dtra_skills.npz`, `dtra_rls.json`에 저장되며 Git에 올리지 않습니다.
 - 시험: `python -m unittest vision/tests/test_dtra_teach.py -v` (가상 팔, 약 25초)
 
+### 보고 판단해서 움직이기 · 실시간 패널 · 옹알이 학습 증명
+
+```powershell
+# 보고 판단: 영화관 컵+뚜껑 → 전체 단계 / 뚜껑 없음 → 뚜껑 단계 생략 / 모르는 물건 → 집지 않음
+python -m vision.enroll_cups --side 2 --only paper_cup_with_lid    # 먼저 영화관 컵 2종 등록
+python -m vision.enroll_cups --side 2 --only paper_cup_no_lid
+python -m vision.run_dtra_arm --port COM8 --see                    # --count 0 이면 계속
+
+# 실시간 패널 (브라우저 http://127.0.0.1:8765): ① 카메라 화면 ② 인식·판단 ③ 팔이 하는 일
+python -m vision.cam_panel --follow          # run_dtra_arm --see 와 같이 쓸 때 (카메라는 구동 프로그램이 엶)
+python -m vision.cam_panel --camera 2        # 패널 혼자 쓸 때
+# 판별 구역: 패널의 "판별 구역 지정" → 화면에서 픽업 자리 왼쪽 위·오른쪽 아래 클릭 (구역 밖 사람·물건은 무시)
+#   구역은 robot_state/roi_cam<번호>.json 에 저장, enroll_cups·run_dtra_arm --see 가 같은 구역을 씀. 바꾸면 컵 재등록
+# 메인 프로그램용 인식 결과: GET http://127.0.0.1:8765/cup  ("stable": true 일 때만 명령)
+
+# 옹알이: 작게 무작위로 움직이며 스스로 처짐을 배우고, 배운 것을 쓰면 더 정확해지는지 그래프로 증명 (약 5~8분)
+python -m vision.babble_learn --port fake    # 팔 없이 연습
+python -m vision.babble_learn --port COM8    # 실물. 결과: robot_state/babble/<시각>/report.png, summary.txt
+```
+
 ## 남은 실기 할 일
 - 실제 벨트·컵 샘플 촬영 및 기준선(`u_geom_threshold`) 실측 조정
 - 이 프로젝트 환경에서 정확도·처리 시간 측정 (`test` 이슈로 `docs/experiments/` 기록)
