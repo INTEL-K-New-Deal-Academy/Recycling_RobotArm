@@ -66,10 +66,12 @@ class CupArm:
     def is_fake(self) -> bool:
         return not self.bot.real
 
-    def missing_poses(self) -> list[str]:
-        """config.yaml 에 적힌 자세 중 아직 teach.py 로 저장하지 않은 것"""
+    def missing_poses(self, keys: Optional[list[str]] = None) -> list[str]:
+        """config.yaml 에 적힌 자세 중 아직 teach.py 로 저장하지 않은 것. keys 를 주면 그 자세들만 본다"""
         saved = self.bot.poses()
-        return [name for name in self.cfg["poses"].values() if name not in saved]
+        poses = self.cfg["poses"]
+        names = poses.values() if keys is None else [poses[k] for k in keys]
+        return [name for name in names if name not in saved]
 
     def go(self, key: str, speed: Optional[int] = None) -> None:
         """config.yaml poses 의 key 에 해당하는 자세로 이동 (그리퍼는 그대로)"""

@@ -78,6 +78,7 @@ python teach.py --port /dev/ttyACM0        # config.yaml 의 자세를 차례로
 python teach.py --port /dev/ttyACM0 --list # 저장 상태 보기
 python run_cup.py --port /dev/ttyACM0 --slow            # 처음엔 느리게
 python run_cup.py --port /dev/ttyACM0 --step lid        # 한 단계만 (home, pick, lid, board, pour, drop)
+python run_cup.py --port /dev/ttyACM0 --step pick,board --slow  # 여러 단계를 이어서 (컵을 쥔 채 판자 시험, #73)
 python run_cup.py --port /dev/ttyACM0 --count 10        # 10회 연속 (성공률 기록용)
 python -m pytest tests -q                  # 시험
 ```
