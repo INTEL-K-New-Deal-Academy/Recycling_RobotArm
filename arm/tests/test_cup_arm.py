@@ -71,6 +71,7 @@ def test_process_cup_order(make_arm, monkeypatch):
     assert visited == [
         "approach_cup", "grip_cup", "lift_cup",
         "hook_ready", "hook_engage", "hook_pull", "hook_clear",
+        "board_start", "board_end",
         "pour_ready", "pour_tilt", "pour_ready",
         "paper_bin", "home",
     ]
@@ -137,6 +138,7 @@ def test_hook_moves_are_slow(make_arm, monkeypatch):
 
 
 def test_slow_option_never_speeds_up_hook():
-    cfg = {"speed": {"normal": 200, "slow": 80, "test": 60, "hook": 50}}
+    cfg = {"speed": {"normal": 200, "slow": 80, "test": 60, "hook": 50, "board": 40}}
     arm = CupArm(robot=None, config=cfg, slow=True)
     assert arm.speed_hook == 50                 # --slow 여도 hook 속도보다 빨라지지 않음
+    assert arm.speed_board == 40                # 판자 통과도 마찬가지
