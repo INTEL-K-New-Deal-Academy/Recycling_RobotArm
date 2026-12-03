@@ -45,7 +45,7 @@ home → 컵 잡기(open → grip_cup, 컵 중간~아래를 hold) → lift_cup
 #### 2단계: 판자 밑 통과
 
 컵을 세운 채 판자 밑을 수평으로 지나가면, 판자 아래 모서리에 열린 뚜껑과 빨대가 걸려 아래 플라스틱함으로 떨어집니다.
-코드는 아직 없습니다 (`cup_arm.py` 의 `remove_lid` 에 붙일 예정). 판자 높이·위치, 통과 자세 이름은 실측 후 `config.yaml` 에 넣습니다.
+코드는 `cup_arm.py` 의 `pass_board` (경로 계산은 `board_pass.py`, #60) 입니다. `board_start`(판자 앞) → `board_end`(판자 지난 뒤) 두 자세를 **같은 컵 기울기로** 티칭하면, 그 사이를 IK 경유점(`board.step_mm` 간격)으로 나눠 `speed.board` 로 지나갑니다. 경로를 못 만들면 팔을 움직이기 전에 멈춥니다. 판자 높이·위치는 실측 후 정합니다 (#57).
 
 - **판자 높이 조건**: 판자 아래 모서리는 컵 림과 팔에서 가장 높은 곳(손목 카메라 마운트 포함)보다 높고, 열린 뚜껑이 걸리는 높이보다 낮아야 합니다. 틈이 몇 mm뿐이므로 판자는 슬롯 구멍 등으로 높이를 조절할 수 있게 만듭니다. (TODO: 실기 확인 필요)
 - **경로는 판자 기준으로 고정**: 판자는 움직이지 않으므로, 통과 경로는 티칭·IK로 정해 두고 매번 같은 길로 갑니다.
@@ -59,7 +59,8 @@ home → 컵 잡기(open → grip_cup, 컵 중간~아래를 hold) → lift_cup
 | 파일 | 내용 |
 |---|---|
 | `config.yaml` | 포트, 속도, 그리퍼 %, 기다리는 시간, 자세 이름 — **실측값은 모두 여기** |
-| `cup_arm.py` | 단계별 동작 함수 (`pick_cup`, `remove_lid`, `pour`, `drop_cup`, `process_cup`, `safe_stop`) |
+| `cup_arm.py` | 단계별 동작 함수 (`pick_cup`, `remove_lid`, `pass_board`, `pour`, `drop_cup`, `process_cup`, `safe_stop`) |
+| `board_pass.py` | 판자 밑 직선 통과 경유점 계산 (IK, 높이·기울기 유지) |
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
 | `data/poses.json` | 저장된 자세 (teach.py 가 만듦, Git 에 올림) |
@@ -73,10 +74,10 @@ home → 컵 잡기(open → grip_cup, 컵 중간~아래를 hold) → lift_cup
 ```bash
 cd arm
 python run_cup.py --port fake              # 가상 팔로 흐름 확인 (자세가 없으면 건너뜀)
-python teach.py --port /dev/ttyACM0        # 자세 9개를 차례로 저장
+python teach.py --port /dev/ttyACM0        # config.yaml 의 자세를 차례로 저장
 python teach.py --port /dev/ttyACM0 --list # 저장 상태 보기
 python run_cup.py --port /dev/ttyACM0 --slow            # 처음엔 느리게
-python run_cup.py --port /dev/ttyACM0 --step lid        # 한 단계만 (home, pick, lid, pour, drop)
+python run_cup.py --port /dev/ttyACM0 --step lid        # 한 단계만 (home, pick, lid, board, pour, drop)
 python run_cup.py --port /dev/ttyACM0 --count 10        # 10회 연속 (성공률 기록용)
 python -m pytest tests -q                  # 시험
 ```

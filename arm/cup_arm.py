@@ -2,7 +2,7 @@
 
 동작 순서:
     대기 → 컵 중간 잡고 들기 → 고정 고리에 뚜껑 가장자리 걸기 → 내리며 기울여 뚜껑·빨대 벗기기
-    → 배수통에 음료·얼음 붓기 → 종이류함에 빈 컵 버리기 → 대기
+    → 고정 판자 밑을 직선으로 지나가 뚜껑·빨대 떨어뜨리기 → 배수통에 음료·얼음 붓기 → 종이류함에 빈 컵 버리기 → 대기
 
 (2026-11-27 실물 시험에서 「컵 윗부분을 눌러 뚜껑 헐겁게」 방식이 실패해 고리 방식으로 바꿨다)
 
@@ -23,7 +23,9 @@ from typing import Optional
 
 import yaml
 
+from board_pass import straight_waypoints
 from soarm import Robot, RobotError
+from soarm.robot import deg_to_pos, pos_to_deg
 
 log = logging.getLogger("arm")
 
@@ -47,6 +49,7 @@ class CupArm:
         self.speed_normal = sp["test"] if slow else sp["normal"]
         self.speed_carry = sp["test"] if slow else sp["slow"]
         self.speed_hook = min(sp["test"], sp["hook"]) if slow else sp["hook"]
+        self.speed_board = min(sp["test"], sp["board"]) if slow else sp["board"]
         self.timeout = float(config.get("pose_timeout_sec", 10.0))
 
     @classmethod
@@ -113,6 +116,35 @@ class CupArm:
         self.go("hook_clear", speed=self.speed_hook)
         time.sleep(self.cfg["wait"]["lid_drop_sec"])
 
+    def pass_board(self) -> None:
+        """컵을 세운 채 고정 판자 밑을 직선으로 지나가, 판자에 열린 뚜껑·빨대가 걸려 플라스틱함으로 떨어지게 한다 (#60).
+
+        뚜껑이 없던 컵도 항상 지나간다 (빨대만 꽂혀 있을 수 있음).
+        판자 아래 구간은 IK 경유점으로 높이·기울기를 일정하게 유지한 채 느리게 간다 (arm/README.md).
+        경로를 못 만들면 움직이기 전에 PathError — 메인 프로그램이 safe_stop 한다.
+        """
+        self.go("board_start", speed=self.speed_carry)
+        self._straight_to("board_end", speed=self.speed_board)
+        time.sleep(self.cfg["wait"]["board_drop_sec"])
+
+    def _straight_to(self, key: str, speed: int) -> None:
+        """지금 자세 → key 자세를 손끝 직선으로. 가상 팔에서 자세가 없으면 go() 처럼 건너뛴다"""
+        name = self.cfg["poses"][key]
+        saved = self.bot.poses()
+        if self.is_fake and name not in saved:
+            self.go(key, speed=speed)
+            return
+        if name not in saved:
+            raise RobotError(f"자세 '{name}' 이 없습니다. teach.py 로 먼저 저장하세요")
+        end = {sid: deg_to_pos(a) for sid, a in saved[name]["angles"].items()}
+        path = straight_waypoints(self.bot.positions(), end, step_m=self.cfg["board"]["step_mm"] / 1000)
+        log.info("판자 밑 직선 통과: 경유점 %d개 → %s", len(path), name)
+        for wp in path[:-1]:
+            self.bot.move_all({sid: pos_to_deg(p) for sid, p in wp.items()}, speed=speed)
+            self.bot.wait_until_settled(tolerance_deg=self.cfg["board"]["waypoint_tol_deg"],
+                                        timeout=self.timeout)
+        self.go(key, speed=speed)                 # 마지막은 티칭한 자세 그대로
+
     def pour(self) -> None:
         """배수통 위에서 기울여 음료와 얼음을 한꺼번에 버린다"""
         self.go("pour_ready", speed=self.speed_carry)
@@ -129,6 +161,7 @@ class CupArm:
         """컵 하나 전체 처리. 끝나면 대기 자세"""
         self.pick_cup()
         self.remove_lid()
+        self.pass_board()
         self.pour()
         self.drop_cup()
         self.home()

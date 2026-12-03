@@ -3,7 +3,7 @@
     python run_cup.py                    # config.yaml 의 port 로 컵 1개 처리
     python run_cup.py --port fake        # 가상 팔로 흐름만 확인
     python run_cup.py --port COM4 --slow # 처음 시험할 때: 모든 동작을 느리게
-    python run_cup.py --step pour        # 한 단계만 (home, pick, lid, pour, drop)
+    python run_cup.py --step pour        # 한 단계만 (home, pick, lid, board, pour, drop)
     python run_cup.py --count 3          # 컵 3개 연속 (Enter 를 눌러 다음 컵)
 """
 from __future__ import annotations
@@ -19,6 +19,7 @@ STEPS = {
     "home": CupArm.home,
     "pick": CupArm.pick_cup,
     "lid": CupArm.remove_lid,
+    "board": CupArm.pass_board,
     "pour": CupArm.pour,
     "drop": CupArm.drop_cup,
     "all": CupArm.process_cup,
