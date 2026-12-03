@@ -2,6 +2,54 @@
 
 담당: **D (승준, @5Color)**
 
+> **핵심 요약 (2026-12-03 최신):** PyTorch·GPU·서브모듈 없이 **39.3 KB 고정 망막 필터(Stage 0) + 배경 무관 Object-Centric 컵 공명**으로 CPU `~9 ms` 실시간 동작합니다. (`numpy`, `opencv-python`, `pyyaml`만 있으면 즉시 실행, `GET /cup` 평탄 12키 JSON 유지)
+
+---
+
+## ⚡ 팀원 바로 실행 가이드 (30초 퀵스타트)
+
+### 1) 비전 패널 실행 (터미널 1줄)
+```powershell
+# 벨트 카메라 (CAM 1, :8765 — 기본 하이브리드, 웹에서 배경 무관 모드 1클릭 전환 가능)
+python -m vision.launch panel --role cam1
+
+# 로봇팔 카메라 (암캠, :8766 — 배경 무관 공명 자동 ON, 빈 화면 기억 불필요)
+python -m vision.launch panel --role arm_cam
+
+# 카메라 없이 화면·API만 테스트할 때
+python -m vision.cam_panel --fake-cam --port 8765
+```
+- **카메라 번호가 PC마다 다를 때**: 코드 수정 없이 브라우저 상단 **`카메라 번호: [0][1][2][3][4]`** 버튼만 클릭하면 즉시 전환됩니다. (고정 변경은 `vision/config.yaml`의 `vision_runtime.<role>.camera`)
+- **같은 와이파이 다른 노트북 접속**: 기본 `host: "0.0.0.0"`이므로 `http://<비전PC IP>:8765/` 또는 `/cup`으로 바로 접속됩니다.
+
+### 2) 10초 1클릭 컵·오답 등록 (패널 끄지 않고 즉시 반영)
+1. 브라우저에서 **`판별 구역 지정`** 클릭 → 픽업 자리 왼쪽 위·오른쪽 아래 클릭 (노란 ROI 박스).
+2. **`[배경 무관 공명: ON]`** 버튼 클릭 (또는 하이브리드 모드에서 컵 치우고 24장 빈 화면 기억 완료 대기).
+3. 컵을 올려두고 **`[+ 뚜껑O 컵]`** / **`[+ 뚜껑X 컵]`** 버튼 1~3번 클릭 (처음 갈아엎을 때만 `☑ 기존 슬롯 덮어쓰기` 체크).
+4. 헷갈리는 이물질(캔·쓰러진 컵 등)은 올려두고 **`[✕ 컵 아님 (오답)]`** 1~2번 클릭 → `robot_state/memory/cup_bank.npz`에 즉시 자동 저장!
+   - *화면에는 등록 컵(`is_cup=true`)만 초록 박스로 표시되고, 비컵(`OTHER_TRASH`)은 우측 상태창·`GET /cup`·녹화 `.jsonl`에만 깔끔하게 기록됩니다.*
+
+### 3) 메인 제어팀(C) 연동 코드 (복붙용)
+```python
+from vision.vision_client import VisionClient
+
+cam1 = VisionClient.from_config("cam1")       # http://<host>:8765/cup
+arm_cam = VisionClient.from_config("arm_cam") # http://<host>:8766/cup
+
+last_seq = 0
+r = cam1.get_cup()  # 평탄 12키 JSON (age_sec, seq 포함)
+if r["stable"] and r["is_cup"] and r["seq"] != last_seq:
+    last_seq = r["seq"]
+    # r["has_lid"] -> True(뚜껑 제거 포함) / False(뚜껑 단계 생략)
+    # r["center_norm"] -> [cx, cy] (0~1 정규화 좌표)
+```
+- 실시간 터미널 모니터링: `python -m vision.launch watch --role cam1`
+- 단위 테스트 검증: `python -m unittest vision/tests/test_cup_classifier.py vision/tests/test_vision_client.py vision/tests/test_cup_detector.py -v`
+
+---
+
+## (참고) 레거시 ResNet 서브모듈 & 상세 문서
+
 [5Color/dtra](https://github.com/5Color/dtra) `v3.1.0` 태그를 `git submodule`로 연결해 사용합니다 (`vision/third_party/dtra`, 코드 복제 없음).
 
 | 카메라 | 역할 |
