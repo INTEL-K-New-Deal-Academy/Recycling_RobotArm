@@ -139,8 +139,19 @@ class AutoBgGuard:
 
 
 class Panel:
-    def __init__(self, cam_index: int, fake: bool, width: int, height: int, bank: Path, follow: bool = False, cam_fps: int = 15):
+    def __init__(
+        self,
+        cam_index: int,
+        fake: bool,
+        width: int,
+        height: int,
+        bank: Path,
+        follow: bool = False,
+        cam_fps: int = 15,
+        bg_free: bool = False,
+    ):
         self.follow = follow
+        self.bg_free = bool(bg_free)
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._cam_lock = threading.Lock()
@@ -165,7 +176,7 @@ class Panel:
         self.jpeg: Optional[bytes] = None
         self.fps = 0.0
         self.recog: dict = {"state": "준비 중"}
-        self.want_bg = True
+        self.want_bg = not self.bg_free
         self.bg_gen = 0
         self.running = True
         from vision.dtra_see import StableVoter
@@ -201,8 +212,13 @@ class Panel:
         if not fake:
             from vision.roi import load_roi
             self.roi = load_roi(cam_index)
-        from vision.cup_classifier import Stage0CupClassifier
-        clf = Stage0CupClassifier()
+        from vision.cup_classifier import CupClassifierConfig, Stage0CupClassifier
+        clf = Stage0CupClassifier(
+            cfg=CupClassifierConfig(
+                enable_bg_free_resonance=True,
+                detect_other_trash=not self.bg_free,
+            )
+        )
         if bank.exists():
             try:
                 clf.load_bank(bank)
@@ -224,8 +240,24 @@ class Panel:
         """빈 화면 재기억 요청: 진행 중 버스트 폐기 + 투표·/cup 상태 즉시 무효화."""
         with self._state_lock:
             self.bg_gen += 1
-            self.want_bg = True
+            self.want_bg = not self.bg_free
             self._invalidate_cup_locked(clear_active=True)
+
+    def set_bg_free(self, on: Optional[bool] = None) -> dict:
+        """배경 무관 공명(Option A) <-> 하이브리드(Option B) 모드를 실시간 전환한다."""
+        if self.follow or self.clf is None:
+            raise ValueError("배경 모드 전환을 지원하지 않는 모드입니다.")
+        with self._state_lock:
+            target = (not self.bg_free) if on is None else bool(on)
+            self.bg_free = target
+            self.bg_gen += 1
+            has_bg = self.clf.bg_side is not None and self.clf.bg_e_side is not None
+            self.want_bg = False if target else (not has_bg)
+            self._invalidate_cup_locked(clear_active=True)
+        with self._clf_lock:
+            self.clf.cfg.enable_bg_free_resonance = True
+            self.clf.cfg.detect_other_trash = not target
+        return {"ok": True, "bg_free": target}
 
     def add_bg_mode_live(self) -> dict:
         """기존 배경 기억을 지우지 않고 현재 빈 화면(조명·그림자·보드 변화)을 다중 배경 뱅크에 1클릭 추가한다."""
@@ -338,7 +370,8 @@ class Panel:
             from vision.roi import crop
             with self._state_lock:
                 cur_roi = self.roi
-                cur_want_bg = self.want_bg
+                cur_bg_free = self.bg_free
+                cur_want_bg = False if cur_bg_free else self.want_bg
                 cur_bg_gen = self.bg_gen
             if cur_bg_gen != bg_seen_gen:
                 bg_frames = []
@@ -385,14 +418,18 @@ class Panel:
             elif time.time() - last_rec > 0.1:
                 last_rec = time.time()
                 try:
-                    # V2 경계 분할 + 편향 경쟁 + IOR(NMS) 다중 객체 동시 탐지 (10 Hz 추론 → 3연속 확정 0.3초)
+                    # Option A(배경 무관 공명) vs Option B(하이브리드 V2 다중 탐지 + 드리프트 시 배경 무관 구제)
                     with self._clf_lock:
-                        dets = self.clf.predict_multi(rgb, update_background=prev_was_empty)
-                        bg_side_ref = self.clf.bg_side
+                        if cur_bg_free:
+                            dets = self.clf.predict_bg_free(rgb)
+                            bg_side_ref = None
+                        else:
+                            dets = self.clf.predict_multi(rgb, update_background=prev_was_empty)
+                            bg_side_ref = self.clf.bg_side
                         rgb128 = self.clf._prep_rgb128(rgb)
                     res = dets[0]
                     prev_was_empty = res.status == "EMPTY"
-                    if self.auto_bg.observe(rgb128, bg_side_ref, bool(res.is_cup), res.status):
+                    if (not cur_bg_free) and self.auto_bg.observe(rgb128, bg_side_ref, bool(res.is_cup), res.status):
                         res = None
                         dets = []
                         prev_was_empty = False
@@ -451,12 +488,14 @@ class Panel:
         items = res if isinstance(res, list) else ([res] if res is not None else [])
         sx, sy = cw / 128.0, ch / 128.0
         for item in items:
-            if item is None or item.status == "EMPTY" or not any(item.bbox):
+            # 화면 오버레이(어노테이션)는 등록 컵(is_cup=True)만 깔끔하게 표시하고,
+            # 비컵/오답(OTHER_TRASH)은 박스 없이 우측 상태창·GET /cup·.jsonl 로그에만 기록한다.
+            if item is None or (not item.is_cup) or not any(item.bbox):
                 continue
             u0, v0, u1, v1 = item.bbox
             p0 = (ox + int(u0 * sx), oy + int(v0 * sy))
             p1 = (ox + int(u1 * sx), oy + int(v1 * sy))
-            color = (60, 200, 60) if item.is_cup else (40, 40, 230)
+            color = (60, 200, 60)
             cv2.rectangle(bgr, p0, p1, color, 2)
             cv2.putText(bgr, f"{item.status} {item.confidence:.2f}", (p0[0], max(18, p0[1] - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
@@ -564,9 +603,13 @@ class Panel:
         with self._state_lock:
             self.roi = saved
             self.bg_gen += 1
-            self.want_bg = True
+            self.want_bg = not self.bg_free
             self._invalidate_cup_locked(clear_active=True)
-            self.roi_note = "구역 저장됨 (빈 화면을 다시 기억합니다 — 필요하면 아래 1클릭 학습으로 보강하세요)"
+            self.roi_note = (
+                "구역 저장됨 (배경 무관 공명 모드로 즉시 판별합니다)"
+                if self.bg_free
+                else "구역 저장됨 (빈 화면을 다시 기억합니다 — 필요하면 아래 1클릭 학습으로 보강하세요)"
+            )
         return {"roi": saved}
 
     def enroll_live(self, slot: str, replace: bool = False) -> dict:
@@ -591,24 +634,35 @@ class Panel:
 
         with self._state_lock:
             frames = list(self._recent_rgb)[-1:]
+            cur_bg_free = self.bg_free
         if not frames:
             raise ValueError("아직 카메라 프레임이 들어오지 않았습니다. 잠시 후 다시 눌러주세요.")
         if self.clf is None:
             raise ValueError("분류기가 준비되지 않았습니다.")
 
         with self._clf_lock:
-            if self.clf.bg_side is None or self.clf.bg_e_side is None:
+            if (not cur_bg_free) and (self.clf.bg_side is None or self.clf.bg_e_side is None):
                 raise ValueError("먼저 컵을 치우고 '빈 화면 다시 기억'이 끝난 뒤 눌러주세요.")
-            info = self.clf.enroll_class(
-                label,
-                frames,
-                cup_type=cup_type,
-                is_cup=is_cup,
-                is_transparent=is_trans,
-                has_lid=has_lid,
-                replace=bool(replace),
-            )
-            saved_path = self.clf.save_bank(self.bank)
+            # 배경 무관 모드에서는 배경 차분 없이 국소 테두리 링(Center-Surround)으로 1클릭 등록 + rect_260 자동 저장
+            saved_bg = None
+            if cur_bg_free and self.clf.bg_side is not None:
+                saved_bg = (self.clf.bg_side, self.clf.bg_e_side)
+                self.clf.bg_side = None
+                self.clf.bg_e_side = None
+            try:
+                info = self.clf.enroll_class(
+                    label,
+                    frames,
+                    cup_type=cup_type,
+                    is_cup=is_cup,
+                    is_transparent=is_trans,
+                    has_lid=has_lid,
+                    replace=bool(replace),
+                )
+                saved_path = self.clf.save_bank(self.bank)
+            finally:
+                if saved_bg is not None:
+                    self.clf.bg_side, self.clf.bg_e_side = saved_bg
 
         with self._state_lock:
             self.bank_error = ""
@@ -794,7 +848,7 @@ class Panel:
                 self.roi = new_roi
                 self.roi_note = ""
                 self.bg_gen += 1
-                self.want_bg = True
+                self.want_bg = not self.bg_free
                 self._invalidate_cup_locked()
         return {"ok": True, "camera": idx, "roi": new_roi}
 
@@ -827,6 +881,7 @@ class Panel:
             "bank": str(self.bank) if (self.clf and self.clf.keys) else None,
             "slots": list(self.clf.class_names) if (self.clf and self.clf.keys) else [],
             "bg_modes": len(self.clf.bg_modes_side) if self.clf else 0,
+            "bg_free": bool(self.bg_free),
         }
 
 
@@ -868,7 +923,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <div class="err" id="camErr"></div></section>
 <div class="side">
 <section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
-<div><button onclick="fetch('/bg',{method:'POST'})">빈 화면 새로 기억 (24장)</button> <button onclick="addBgMode()">+ 이 화면도 빈 화면 추가</button></div>
+<div><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: OFF</button> <button onclick="fetch('/bg',{method:'POST'})">빈 화면 새로 기억 (24장)</button> <button onclick="addBgMode()">+ 이 화면도 빈 화면 추가</button></div>
 <div class="dim" id="bgInfo"></div>
 <div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
 <div class="dim" id="roiInfo"></div>
@@ -885,7 +940,12 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 function row(k,v){return `<div class="row"><span class="dim">${k}</span><span>${v}</span></div>`}
 let lastCamIdx=null;
 let isRec=false;
+let isBgFree=false;
 async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:!isRec})});}catch(e){}}
+async function toggleBgFree(){const el=document.getElementById('bgInfo');
+try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
+const d=await res.json();
+el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A) 전환됨 — 빈 화면 없이 즉시 컵 탐지·학습':'✓ 하이브리드(Option B) 전환됨 — 배경 차분 + 드리프트 자동 공명 구제'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
 async function addBgMode(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-add',{method:'POST'});const d=await res.json();
 el.textContent=res.ok?`✓ 빈 화면 배경 상태 추가됨 (${d.bg_modes}/${d.max_bg_modes}개 기억 중)`:(d.error||'배경 추가 실패');}catch(e){el.textContent='배경 추가 요청 실패';}}
@@ -904,6 +964,9 @@ if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.
 document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
 isRec=!!s.recording;
+isBgFree=!!s.bg_free;
+const bfb=document.getElementById('bgFreeBtn');
+if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON (Option A)':'배경 무관 공명: OFF (하이브리드)';bfb.classList.toggle('active',isBgFree);}
 const rb=document.getElementById('recBtn');
 rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · 10fps)`:'● 녹화 시작 (10fps)';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
@@ -1030,6 +1093,22 @@ def make_handler(panel: Panel):
                     self.end_headers()
                     self.wfile.write(out)
                 return
+            if self.path == "/bg-mode":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    out = json.dumps(panel.set_bg_free(body.get("bg_free")), ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(out)
+                except (ValueError, RuntimeError, TypeError) as e:
+                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(out)
+                return
             if self.path == "/bg-add":
                 try:
                     out = json.dumps(panel.add_bg_mode_live(), ensure_ascii=False).encode("utf-8")
@@ -1066,10 +1145,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--bank", default=str(CUP_BANK), help=f"컵 기억 파일 (기본 {CUP_BANK})")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 네트워크의 다른 기기에서도 보기")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--bg-free", action="store_true", help="배경 차분 없이 순수 Object-Centric 공명 모드로 실행 (암캠 권장)")
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args(argv)
 
-    panel = Panel(args.camera, args.fake_cam, args.width, args.height, Path(args.bank), follow=args.follow, cam_fps=args.fps)
+    panel = Panel(
+        args.camera,
+        args.fake_cam,
+        args.width,
+        args.height,
+        Path(args.bank),
+        follow=args.follow,
+        cam_fps=args.fps,
+        bg_free=args.bg_free,
+    )
     worker = threading.Thread(target=panel.loop, daemon=True)
     worker.start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))

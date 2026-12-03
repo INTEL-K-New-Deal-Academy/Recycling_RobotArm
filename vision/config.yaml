@@ -108,6 +108,7 @@ vision_runtime:
     width: 640
     height: 480
     fps: 15
+    bg_free: false          # Option B 하이브리드 (정상 배경 308D OOD + 드리프트 시 배경 무관 공명 자동 구제)
     bank: "robot_state/memory/cup_bank.npz"
   arm_cam:
     camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
@@ -115,6 +116,7 @@ vision_runtime:
     width: 320              # 단일 허브(HDMI + CAM1 + 암캠) USB 2.0 대역폭 절감용
     height: 240
     fps: 15
+    bg_free: true           # Option A 순수 배경 무관 공명 (로봇팔 이동 대응, 빈 화면 기억 불필요)
     bank: "robot_state/memory/arm_bank.npz"
     ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
     max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)

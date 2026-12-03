@@ -570,6 +570,97 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertLessEqual(len(non_empty), 2, msg=f"too many nested boxes: {non_empty}")
         self.assertTrue(all(not d.is_cup for d in non_empty))
 
+    def test_bg_free_resonance_unseen_background_and_no_reset_bg(self) -> None:
+        """배경 차분 없이(Option A: reset_background 미호출 / Option B: 배경 완전 교체) 컵 공명 탐지 및 OOD 차단 검증."""
+        # 배경 A (회색 벽 + 초록 벨트)
+        bg_a = np.full((128, 128, 3), (172, 174, 176), dtype=np.uint8)
+        bg_a[88:128, :] = (40, 78, 62)
+
+        # 완전히 다른 배경 B (파란 장비 + 나무 테이블 + 대각선 무늬 — 배경 A와 완전 이질적)
+        yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+        bg_b = np.zeros((128, 128, 3), dtype=np.uint8)
+        bg_b[:80, :, 0] = np.clip(55 + 18 * np.sin((xx[:80] + yy[:80]) / 7.0), 0, 255).astype(np.uint8)
+        bg_b[:80, :, 1] = np.clip(88 + 14 * np.cos(xx[:80] / 6.0), 0, 255).astype(np.uint8)
+        bg_b[:80, :, 2] = np.clip(145 + 20 * np.sin(yy[:80] / 8.0), 0, 255).astype(np.uint8)
+        bg_b[80:, :] = (128, 98, 72)
+
+        def _draw_red_cup(canvas: np.ndarray, dx: int = 0) -> np.ndarray:
+            img = canvas.copy()
+            u0, u1 = 44 + dx, 84 + dx
+            img[42:112, u0:u1] = (205, 28, 32)  # 빨간 종이컵 몸통
+            img[32:44, u0 - 2 : u1 + 2] = (240, 240, 242)  # 흰 뚜껑
+            mid = (u0 + u1) // 2
+            img[10:32, mid - 2 : mid + 2] = (20, 20, 24)  # 검은 빨대
+            return img
+
+        # 1) Option A (암캠 모드): reset_background()를 한 번도 호출하지 않고 바로 등록 & 추론!
+        clf_arm = Stage0CupClassifier(
+            cfg=CupClassifierConfig(detect_other_trash=False),
+            stage0_onnx_path=None,
+        )
+        clf_arm.enroll_class(
+            "paper_cup_with_lid",
+            [_draw_red_cup(bg_a, dx=0)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        # 완전히 처음 보는 빈 배경 B -> EMPTY (오탐 0)
+        p_empty_b = clf_arm.predict(bg_b)
+        self.assertEqual(p_empty_b.status, "EMPTY", msg=f"false positive on unseen empty bg_b: {p_empty_b}")
+        # 완전히 처음 보는 배경 B + 옆으로 크게 이동(dx=+14)한 컵 -> 배경 차분 없이 공명 탐지!
+        p_cup_b = clf_arm.predict(_draw_red_cup(bg_b, dx=14))
+        self.assertEqual(p_cup_b.status, "paper_cup_with_lid", msg=f"missed cup on unseen bg_b: {p_cup_b}")
+        self.assertTrue(p_cup_b.is_cup)
+        self.assertLess(p_cup_b.latency_ms, 80.0)
+
+        # 대형 팝콘통(부분 크롭 방지) & 유광 금속 캔 -> 컵으로 오탐 금지
+        popcorn_b = _render_synth_object(bg_b, "popcorn")
+        p_pop_b = clf_arm.predict(popcorn_b)
+        self.assertFalse(p_pop_b.is_cup, msg=f"popcorn falsely matched as cup in bg_free: {p_pop_b}")
+
+        can_b = bg_b.copy()
+        can_b[66:114, 48:78] = (200, 22, 26)
+        can_b[66:114, 56:62] = (248, 246, 246)
+        can_b[60:67, 49:77] = (185, 188, 192)
+        p_can_b = clf_arm.predict(can_b)
+        self.assertFalse(p_can_b.is_cup, msg=f"metallic can falsely matched as cup in bg_free: {p_can_b}")
+
+        # 2) Option B (벨트캠 하이브리드): bg_a로 배경을 기억해 뒀는데 갑자기 bg_b로 배경이 통째로 바뀐 상황!
+        clf_belt = Stage0CupClassifier(stage0_onnx_path=None)
+        clf_belt.reset_background([bg_a, bg_a, bg_a])
+        clf_belt.enroll_class(
+            "paper_cup_with_lid",
+            [_draw_red_cup(bg_a, dx=0)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        # 배경 차분은 완전히 깨졌지만 Option B 하이브리드 공명 경로가 배경 B 위의 컵을 그대로 구제!
+        p_rescue = clf_belt.predict(_draw_red_cup(bg_b, dx=-14))
+        self.assertEqual(p_rescue.status, "paper_cup_with_lid", msg=f"Option B hybrid failed to rescue cup: {p_rescue}")
+        self.assertTrue(p_rescue.is_cup)
+        dets_rescue = clf_belt.predict_multi(_draw_red_cup(bg_b, dx=-14))
+        self.assertTrue(
+            any(d.status == "paper_cup_with_lid" and d.is_cup for d in dets_rescue),
+            msg=f"Option B predict_multi failed to rescue cup: {dets_rescue}",
+        )
+
+        # 3) rect_260 사각형 Coarse 템플릿 저장/복원(save_bank -> load_bank) 및 3단계 스케일 내성 검증
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "rect260_bank.npz"
+            clf_arm.save_bank(bank_path)
+            clf_reloaded = Stage0CupClassifier(
+                cfg=CupClassifierConfig(detect_other_trash=False),
+                stage0_onnx_path=None,
+            )
+            clf_reloaded.load_bank(bank_path)
+            self.assertEqual(len(clf_reloaded.rect_queries), len(clf_reloaded.val_queries))
+            self.assertEqual(clf_reloaded.rect_queries[0].shape[1], 260)
+            p_re = clf_reloaded.predict(_draw_red_cup(bg_b, dx=-10))
+            self.assertEqual(p_re.status, "paper_cup_with_lid")
+            self.assertTrue(p_re.is_cup)
+
 
 if __name__ == "__main__":
     unittest.main()
