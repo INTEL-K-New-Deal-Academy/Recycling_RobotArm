@@ -39,6 +39,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--cup-offset", nargs=2, type=float, metavar=("DX", "DY"), default=None,
                     help="컵이 티칭 위치에서 옮겨진 거리 (m, 로봇 바닥 좌표). config 의 cup_transport.enabled 필요")
     ap.add_argument("--no-fallback", action="store_true", help="오류 시 자세 재생으로 넘어가지 않음")
+    ap.add_argument("--see", type=int, nargs="?", const=-1, default=None, metavar="카메라",
+                    help="카메라로 보고 판단해서 움직이기 (번호 생략 = config see.camera). 컵 종류에 따라 단계를 고르고, 모르는 물건은 집지 않음")
+    ap.add_argument("--cup-bank", default="robot_state/memory/cup_bank.npz", help="컵 기억 파일 (vision.enroll_cups 로 등록)")
     ap.add_argument("--time-scale", type=float, default=1.0, help=argparse.SUPPRESS)  # 시험용
     args = ap.parse_args(argv)
 
@@ -82,34 +85,108 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ex = DTRASkillExecutor(arm, bank, teach_cfg, rls=rls, transport=transport, cup_dxy=dxy,
                            slow=args.slow)  # 시험용 --time-scale 은 위에서 arm.cfg 속도·대기에 이미 반영
+    ex.status_path = Path("robot_state/arm_status.json")   # 카메라 패널에 현재 단계·각도 표시
+    ex.status_path.parent.mkdir(parents=True, exist_ok=True)
     steps = ORDER if args.step == "all" else [args.step]
-    try:
-        for i in range(args.count):
-            if i > 0:
-                input(f"[{i + 1}/{args.count}] 다음 컵을 놓고 Enter ")
-            log.info("=== DTRA %s 시작 (%d/%d) ===", args.step, i + 1, args.count)
-            for s in steps:
-                try:
-                    ex.run_skill(s)
-                except KeyboardInterrupt:
+
+    def run_steps(seq):
+        for s in seq:
+            try:
+                ex.run_skill(s)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if args.no_fallback:
                     raise
-                except Exception as e:  # noqa: BLE001
-                    if args.no_fallback:
-                        raise
-                    log.warning("DTRA '%s' 실패 (%s) → 자세 재생(arm/cup_arm.py)으로 대신합니다", s, e)
-                    ex.stats.fallbacks.append(s)
-                    getattr(arm, FALLBACK[s])()
-            log.info("=== 완료 | 곡선 %d개, 최대 도착 오차 %.2f°, 폴백 %s, 보정 기록 %s ===",
-                     ex.stats.segments, ex.stats.max_track_err_deg, ex.stats.fallbacks or "없음",
-                     rls.n_write if rls else "끔")
+                log.warning("DTRA '%s' 실패 (%s) → 자세 재생(arm/cup_arm.py)으로 대신합니다", s, e)
+                ex.stats.fallbacks.append(s)
+                getattr(arm, FALLBACK[s])()
+        log.info("=== 완료 | 이동 %d번, 최대 도착 오차 %.2f°, 폴백 %s, 보정 기록 %s ===",
+                 ex.stats.segments, ex.stats.max_track_err_deg, ex.stats.fallbacks or "없음",
+                 rls.n_write if rls else "끔")
+
+    watcher = None
+    try:
+        if args.see is not None:
+            watcher = start_watcher(args, teach_cfg["see"])
+            if watcher is None:
+                return 1
+            see_loop(ex, watcher, teach_cfg["see"], args.count, run_steps)
+        else:
+            for i in range(args.count):
+                if i > 0:
+                    input(f"[{i + 1}/{args.count}] 다음 컵을 놓고 Enter ")
+                log.info("=== DTRA %s 시작 (%d/%d) ===", args.step, i + 1, args.count)
+                run_steps(steps)
     except KeyboardInterrupt:
         log.warning("Ctrl+C: 대기 자세로 돌아간 뒤 토크를 끕니다")
     finally:
         if rls is not None:
             rls.save(DEFAULT_RLS, bank.digest)
+        if watcher is not None:
+            watcher.stop()
+            watcher.join(timeout=2.0)
+            watcher.cam.release()
         ex.safe_stop()
         arm.close()
     return 0
+
+
+def start_watcher(args, see_cfg):
+    """카메라 + 컵 판별기 스레드를 띄운다. 컵 기억이 없으면 안내하고 None."""
+    log = logging.getLogger("dtra_teach")
+    bank = Path(args.cup_bank)
+    if not bank.exists():
+        log.error("컵 기억 파일이 없습니다: %s  →  python -m vision.enroll_cups --side <카메라> --only paper_cup_with_lid", bank)
+        return None
+    from vision.camera import OpenCVCameraSource
+    from vision.cup_classifier import Stage0CupClassifier
+    from vision.dtra_see import CameraWatcher
+
+    clf = Stage0CupClassifier()
+    clf.load_bank(bank)
+    cam_idx = see_cfg["camera"] if args.see == -1 else args.see
+    from vision.roi import load_roi
+
+    roi = load_roi(int(cam_idx))
+    if roi is not None:
+        log.info("판별 구역 사용: %s", roi)
+    w = CameraWatcher(OpenCVCameraSource(index=int(cam_idx)), clf, roi=roi)
+    w.start()
+    return w
+
+
+def see_loop(ex, watcher, see_cfg, count, run_steps, ask=input):
+    """보고 판단해서 움직이기. count=0 이면 Ctrl+C 까지 계속."""
+    from vision.dtra_see import StableVoter, plan_for, wait_for_decision, wait_until_clear
+
+    log = logging.getLogger("dtra_teach")
+    routes = see_cfg["routes"]
+    voter = StableVoter(see_cfg.get("persistence", 3), see_cfg.get("min_confidence", 0.5))
+    ex.run_skill("home")                                   # 손목 카메라는 대기 자세에서 본다
+    watcher.decision = "빈 화면 기억 대기"
+    ask("픽업 자리를 비우고 Enter (팔은 대기 자세에서 빈 화면을 기억합니다) ")
+    if not watcher.reset_background():
+        raise RuntimeError("카메라에서 화면을 받지 못했습니다")
+    done = 0
+    while count == 0 or done < count:
+        watcher.decision = "컵 기다리는 중"
+        log.info("[보기] 컵을 기다립니다 (%d/%s)", done + 1, count or "∞")
+        label = wait_for_decision(watcher, voter, routes)
+        seq = plan_for(label, routes)
+        if not seq:
+            watcher.decision = f"{label}: 모르는 물건 — 집지 않음. 치워 주세요"
+            log.warning("[보기] %s → 집지 않습니다 (등록한 영화관 컵이 아님). 치울 때까지 기다립니다", label)
+            wait_until_clear(watcher, voter)
+            continue
+        watcher.decision = f"{label} → {' → '.join(seq)}"
+        log.info("[보기] %s 로 판단 → 단계 %s", label, seq)
+        watcher.paused = True                              # 팔이 움직이는 동안은 판별 쉼
+        try:
+            run_steps(seq)
+        finally:
+            watcher.paused = False
+        done += 1
 
 
 if __name__ == "__main__":

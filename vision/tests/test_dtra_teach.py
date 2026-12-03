@@ -197,5 +197,295 @@ class EndToEndFakeArmTest(unittest.TestCase):
         self.assertEqual(run_dtra_arm.main(["--port", "fake"]), 1)
 
 
+@unittest.skipUnless(_HAS_DEPS, "pyserial / pyyaml 필요")
+class SeeRoutingTest(unittest.TestCase):
+    """보고 판단해서 행동 고르기: 뚜껑 없으면 뚜껑 단계 생략, 모르는 물건은 집지 않음."""
+
+    ROUTES = {"paper_cup_with_lid": ["pick", "lid", "pour", "drop", "home"],
+              "paper_cup_no_lid": ["pick", "pour", "drop", "home"], "OTHER_TRASH": []}
+
+    def test_voter_needs_repeats_and_confidence(self):
+        from vision.dtra_see import StableVoter
+
+        v = StableVoter(n=3, min_conf=0.5)
+        self.assertIsNone(v.feed("paper_cup_with_lid", 0.9))
+        self.assertIsNone(v.feed("paper_cup_no_lid", 0.9))          # 바뀌면 처음부터
+        self.assertIsNone(v.feed("paper_cup_no_lid", 0.9))
+        self.assertEqual(v.feed("paper_cup_no_lid", 0.9), "paper_cup_no_lid")
+        v.reset()
+        for _ in range(2):
+            v.feed("paper_cup_with_lid", 0.2)                        # 확신 낮음 → 모르는 물건
+        self.assertEqual(v.feed("paper_cup_with_lid", 0.2), "OTHER_TRASH")
+
+    def test_plan_for(self):
+        from vision.dtra_see import plan_for
+
+        self.assertEqual(plan_for("paper_cup_no_lid", self.ROUTES), ["pick", "pour", "drop", "home"])
+        self.assertEqual(plan_for("popcorn_bucket", self.ROUTES), [])   # 등록 안 된 것 → 집지 않음
+
+    def test_see_loop_rejects_then_picks_without_lid_step(self):
+        from types import SimpleNamespace
+
+        from vision import run_dtra_arm
+
+        script = ["OTHER_TRASH"] * 3 + ["EMPTY"] * 3 + ["paper_cup_no_lid"] * 3
+
+        class StubWatcher:
+            paused, decision = True, ""
+
+            def __init__(self):
+                self.i, self.t = 0, 0.0
+
+            def reset_background(self):
+                return True
+
+            def latest(self):
+                lab = script[min(self.i, len(script) - 1)]
+                self.i += 1
+                self.t += 1.0
+                return SimpleNamespace(status=lab, confidence=0.9), self.t
+
+        ran = []
+        ex = SimpleNamespace(run_skill=lambda s: ran.append(("skill", s)))
+        cfg = {"routes": self.ROUTES, "persistence": 3, "min_confidence": 0.5}
+        with mock.patch("vision.dtra_see.time.sleep"):
+            run_dtra_arm.see_loop(ex, StubWatcher(), cfg, 1, lambda seq: ran.append(("seq", seq)), ask=lambda _m: "")
+        self.assertEqual(ran, [("skill", "home"), ("seq", ["pick", "pour", "drop", "home"])])
+
+
+@unittest.skipUnless(_HAS_DEPS, "pyserial / pyyaml 필요")
+class BabbleLearnTest(unittest.TestCase):
+    """옹알이 학습: 예측 오차가 줄고, 배운 보정을 쓰면 처음 보는 자세에서 더 정확해야 한다."""
+
+    def test_sag_rls_learns_pose_dependent_sag(self):
+        from vision.babble_learn import SagRLS, features
+
+        rng = np.random.default_rng(1)
+        true_w = rng.normal(0, 0.5, size=(4, 7))
+        m = SagRLS()
+        errs = []
+        for _ in range(60):
+            q = rng.uniform(-60, 60, size=5)
+            sag = true_w @ features(q)
+            errs.append(np.mean(np.abs(sag - m.predict(q))))
+            m.update(q, sag)
+        self.assertLess(np.mean(errs[-10:]), 0.05 * np.mean(errs[:3]))
+
+    def test_fake_arm_end_to_end_report(self):
+        from vision import babble_learn
+
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                rc = babble_learn.main(["--port", "fake", "--moves", "10", "--tests", "3", "--speed", "3000", "--yes"])
+                self.assertEqual(rc, 0)
+                out = sorted(Path("robot_state/babble").iterdir())[-1]
+                res = json.loads((out / "report.json").read_text(encoding="utf-8"))
+                self.assertTrue((out / "summary.txt").exists())
+            finally:
+                os.chdir(cwd)
+        self.assertLess(res["pred_err_last_deg"], res["pred_err_first_deg"])
+        self.assertLess(res["arrive_comp_mean_deg"], res["arrive_raw_mean_deg"])
+
+
+class RoiTest(unittest.TestCase):
+    """판별 구역: 저장·불러오기, 잘라 내기, 너무 작은 구역 거절."""
+
+    def test_roi_roundtrip_and_crop(self):
+        from vision import roi as R
+
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                self.assertIsNone(R.load_roi(1))
+                saved = R.save_roi(1, [0.75, 0.6, 0.25, 0.1])          # 순서 뒤집혀도 정리됨
+                self.assertEqual(saved, (0.25, 0.1, 0.75, 0.6))
+                self.assertEqual(R.load_roi(1), saved)
+                frame = np.zeros((100, 200, 3), np.uint8)
+                c, (ox, oy) = R.crop(frame, saved)
+                self.assertEqual((c.shape[1], c.shape[0], ox, oy), (100, 50, 50, 10))
+                with self.assertRaises(ValueError):
+                    R.save_roi(1, [0.1, 0.1, 0.12, 0.5])
+                R.save_roi(1, None)
+                self.assertIsNone(R.load_roi(1))
+            finally:
+                os.chdir(cwd)
+
+
+class CamPanelAndEnrollCliTest(unittest.TestCase):
+    """GET /cup 평탄 11키 스키마·안정화 일관성 및 enroll_cups --negative CLI 안전장치 검증."""
+
+    EXPECTED_CUP_KEYS = {
+        "status",
+        "is_cup",
+        "has_lid",
+        "stable",
+        "confidence",
+        "bbox",
+        "center_px",
+        "center_norm",
+        "width",
+        "height",
+        "age_sec",
+        "seq",
+    }
+
+    def test_cam_panel_cup_geometry_and_stale_reset(self):
+        import time as _time
+        from vision.cam_panel import Panel
+
+        p = Panel(cam_index=0, fake=True, width=640, height=480, bank=Path("nonexistent_bank.npz"), follow=True)
+        # 기동 직후에도 11키 스키마 완전 일치
+        st0 = p.cup_state()
+        self.assertEqual(set(st0.keys()), self.EXPECTED_CUP_KEYS)
+        self.assertEqual(st0["status"], "UNKNOWN")
+        self.assertEqual(st0["confidence"], 0.0)
+
+        for _ in range(3):
+            p._update_cup(
+                status="paper_cup_with_lid",
+                has_lid=True,
+                conf=0.92,
+                is_cup=True,
+                bbox128=(32, 24, 96, 104),
+                center128=(64.0, 64.0),
+                frame_wh=(640, 480),
+                roi_box=(160, 120, 320, 240),
+            )
+        st = p.cup_state()
+        self.assertEqual(set(st.keys()), self.EXPECTED_CUP_KEYS)
+        self.assertEqual(st["status"], "paper_cup_with_lid")
+        self.assertTrue(st["stable"])
+        self.assertTrue(st["is_cup"])
+        self.assertTrue(st["has_lid"])
+        self.assertEqual(st["bbox"], [240, 165, 400, 315])
+        self.assertEqual(st["width"], 160)
+        self.assertEqual(st["height"], 150)
+        self.assertAlmostEqual(st["center_norm"][0], 0.5, places=3)
+        self.assertAlmostEqual(st["center_norm"][1], 0.5, places=3)
+        self.assertEqual(st["center_px"], [320.0, 240.0])
+
+        # /bg 요청 시 즉시 UNKNOWN 무효화 + voter 리셋
+        p.request_bg_reset()
+        st_bg = p.cup_state()
+        self.assertEqual(set(st_bg.keys()), self.EXPECTED_CUP_KEYS)
+        self.assertEqual(st_bg["status"], "UNKNOWN")
+        self.assertFalse(st_bg["stable"])
+        self.assertFalse(st_bg["is_cup"])
+        self.assertEqual(st_bg["confidence"], 0.0)
+
+        # EMPTY 시 기하 필드는 None / 0
+        p._update_cup("EMPTY", None, 1.0, False, bbox128=(0, 0, 0, 0), frame_wh=(640, 480))
+        st_empty = p.cup_state()
+        self.assertEqual(set(st_empty.keys()), self.EXPECTED_CUP_KEYS)
+        self.assertIsNone(st_empty["bbox"])
+        self.assertIsNone(st_empty["center_norm"])
+        self.assertEqual(st_empty["width"], 0)
+        self.assertEqual(st_empty["height"], 0)
+
+        # 오래된(>1.5초) 상태는 UNKNOWN + confidence=0.0 + 기하 초기화
+        p._update_cup("paper_cup_with_lid", True, 0.94, True, bbox128=(20, 20, 80, 100), frame_wh=(640, 480))
+        p._cup_ts = _time.time() - 3.0
+        st_stale = p.cup_state()
+        self.assertEqual(set(st_stale.keys()), self.EXPECTED_CUP_KEYS)
+        self.assertEqual(st_stale["status"], "UNKNOWN")
+        self.assertFalse(st_stale["stable"])
+        self.assertFalse(st_stale["is_cup"])
+        self.assertEqual(st_stale["confidence"], 0.0)
+        self.assertIsNone(st_stale["bbox"])
+        self.assertEqual(st_stale["width"], 0)
+
+    def test_low_conf_never_sets_stable_and_is_cup_true(self):
+        """P0-1 회귀: conf < 0.5 3연속 시 is_cup=True와 stable=True가 모순 결합되면 안 된다."""
+        from vision.cam_panel import Panel
+
+        p = Panel(cam_index=0, fake=True, width=640, height=480, bank=Path("nonexistent_bank.npz"), follow=True)
+        for _ in range(3):
+            p._update_cup("paper_cup_with_lid", True, 0.40, True, bbox128=(30, 30, 90, 100), frame_wh=(640, 480))
+        st = p.cup_state()
+        self.assertEqual(st["status"], "OTHER_TRASH")
+        self.assertFalse(st["is_cup"])
+        self.assertIsNone(st["has_lid"])
+        self.assertTrue(st["stable"])
+
+    def test_follow_loop_deduplicates_same_result_time(self):
+        """P0-2 회귀: follow_loop가 같은 result_time의 SEE_STATE를 여러 번 읽어도 1표만 카운트해야 한다."""
+        import threading
+        import time as _time
+        from vision import cam_panel, dtra_see
+
+        with tempfile.TemporaryDirectory() as td:
+            jpg = Path(td) / "cam.jpg"
+            st_file = Path(td) / "see_state.json"
+            jpg.write_bytes(b"fakejpeg")
+            st_file.write_text(
+                json.dumps(
+                    {
+                        "time": _time.time(),
+                        "result_time": 1234.5,
+                        "paused": False,
+                        "decision": "",
+                        "result": {
+                            "status": "paper_cup_with_lid",
+                            "cup_type": "paper_cup",
+                            "has_lid": True,
+                            "confidence": 0.95,
+                            "is_cup": True,
+                            "latency_ms": 5.0,
+                            "bbox": [100, 100, 200, 220],
+                            "center_px": [150.0, 160.0],
+                            "center_norm": [0.2344, 0.3333],
+                            "width": 100,
+                            "height": 120,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p = cam_panel.Panel(cam_index=0, fake=True, width=640, height=480, bank=Path("nonexistent.npz"), follow=True)
+            with mock.patch.object(dtra_see, "CAM_JPEG", jpg), mock.patch.object(dtra_see, "SEE_STATE", st_file):
+                t = threading.Thread(target=p.follow_loop, daemon=True)
+                t.start()
+                _time.sleep(0.25)  # 0.05s 주기로 4~5회 폴링
+                p.running = False
+                t.join(timeout=2.0)
+            st = p.cup_state()
+            self.assertEqual(st["status"], "paper_cup_with_lid")
+            self.assertFalse(st["stable"], msg="duplicate result_time must not trigger 3-vote stability")
+
+    def test_enroll_cups_cli_negative_targets_and_guards(self):
+        from vision import enroll_cups
+
+        ap = enroll_cups.build_parser()
+        t_all_neg = enroll_cups._resolve_targets(ap.parse_args(["--negative"]))
+        self.assertEqual(len(t_all_neg), 3)
+        self.assertTrue(all(not t[3] for t in t_all_neg))  # all is_cup=False
+
+        t_custom = enroll_cups._resolve_targets(ap.parse_args(["--negative", "my_tray"]))
+        self.assertEqual(len(t_custom), 1)
+        self.assertEqual(t_custom[0][0], "my_tray")
+        self.assertFalse(t_custom[0][3])
+
+        t_only_neg = enroll_cups._resolve_targets(ap.parse_args(["--only", "not_cup_holder"]))
+        self.assertEqual(len(t_only_neg), 1)
+        self.assertEqual(t_only_neg[0][0], "not_cup_holder")
+        self.assertFalse(t_only_neg[0][3])
+
+        t_only_cup = enroll_cups._resolve_targets(ap.parse_args(["--only", "paper_cup_with_lid"]))
+        self.assertEqual(len(t_only_cup), 1)
+        self.assertTrue(t_only_cup[0][3])
+
+        # P1-7 안전장치 검증: 예약어·기존 컵명·빈 문자열·--shots 0·--only+--negative 충돌 차단
+        for bad in ("EMPTY", "OTHER_TRASH", "UNKNOWN", "paper_cup_with_lid", ""):
+            with self.assertRaises(ValueError):
+                enroll_cups._resolve_targets(ap.parse_args(["--negative", bad]))
+        with self.assertRaises(ValueError):
+            enroll_cups._resolve_targets(ap.parse_args(["--shots", "0"]))
+        with self.assertRaises(SystemExit):
+            ap.parse_args(["--only", "paper_cup_with_lid", "--negative"])
+
+
 if __name__ == "__main__":
     unittest.main()
