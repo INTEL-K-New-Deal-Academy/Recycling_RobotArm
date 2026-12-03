@@ -63,6 +63,8 @@ home → 컵 잡기(open → grip_cup, 컵 중간~아래를 hold) → lift_cup
 | `board_pass.py` | 판자 밑 직선 통과 경유점 계산 (IK, 높이·기울기 유지) |
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
+| `arm_ui.py`, `arm_ui.html` | 로봇팔 시험 화면 (브라우저 :8001) — 자세 저장·고른 단계 실행·관절 미세 조정·그리퍼·결과 기록을 버튼으로 (#89) |
+| `restart_ui.sh` | Pi에서 시험 화면 다시 켜기. 토크가 켜져 있거나 실행 중이면 하지 않음 |
 | `data/poses.json` | 저장된 자세 (teach.py 가 만듦, Git 에 올림) |
 | `soarm/`, `model/` | 로봇팔 SDK — 아래 "가져온 코드" 참고 |
 | `tests/` | 가상 팔로 돌리는 시험 |
@@ -82,6 +84,19 @@ python run_cup.py --port /dev/ttyACM0 --step pick,board --slow  # 여러 단계�
 python run_cup.py --port /dev/ttyACM0 --count 10        # 10회 연속 (성공률 기록용)
 python -m pytest tests -q                  # 시험
 ```
+
+### 시험 화면 (`arm_ui.py`)
+`teach.py`·`run_cup.py`와 같은 일을 브라우저 버튼으로 합니다. 팀 패널(`panel/panel.py`, :8000)과 **같은 팔 포트를 쓰므로 동시에 켜지 않습니다** — 팀 패널을 끈 뒤 켭니다.
+
+```bash
+cd arm
+python3 arm_ui.py                 # Pi에서. 브라우저: http://192.168.0.114:8001
+python arm_ui.py --port fake      # 노트북에서 가상 팔로 화면만 확인
+./restart_ui.sh                   # Pi에서 다시 켜기 (토크가 켜져 있거나 실행 중이면 하지 않음)
+```
+- 자세 저장: 토크를 끄고 팔을 손으로 옮긴 뒤 「지금 자세 저장」. 어깨 안전 한계를 넘은 자세는 저장하지 않습니다.
+- 실행: 고른 단계를 이어서 실행합니다 (`run_cup.py --step pick,board`와 같음). 끝나면 그 자리에서 컵을 잡고 있습니다 → 「대기 자세로」 → 팔을 받친 뒤 「토크 끄기」.
+- 결과 기록: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl`에 쌓습니다.
 
 > 실물로 처음 돌릴 때는 물로 시험하고, Pi·배선을 배수통에서 멀리 두세요 (CLAUDE.md 4.3).
 > `safe_stop` 은 토크를 끄므로 팔이 힘이 빠져 내려옵니다. 대기 자세(home)를 팔이 내려와도 안전한 자세로 저장하세요.
