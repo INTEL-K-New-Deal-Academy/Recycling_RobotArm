@@ -2,7 +2,7 @@
 
 담당: **C (이름, @yooneerum)**
 
-시스템 시작·종료와 현재 상태(벨트, 로봇팔, 인식 결과)를 보여 주는 패널입니다. 참고: `robot-delivery/arm/arm_control/panel/`
+Pi에서 벨트(GPIO17)와 로봇팔 포트를 여는 **유일한 프로그램(팀 패널)** 입니다. 노트북의 메인 프로그램은 `interfaces/pi_http.py`로 이 패널에 HTTP 명령(:8000)을 보냅니다. 시스템 시작·종료와 현재 상태(벨트, 로봇팔, 인식 결과)도 보여 줍니다. 참고: `robot-delivery/arm/arm_control/panel/`
 
 ## 팔·벨트 동시 구동 시험 패널 (#21)
 로봇팔과 컨베이어를 같은 Pi에서 동시에 돌려도 서로 영향(전압 강하, 모터 응답 끊김, 메모리 부족)이 없는지 확인하는 웹 패널입니다. `panel.py`(서버, 파이썬 기본 기능 + `gpiozero` + `arm/soarm`)와 `page.html`(화면)로 되어 있습니다.

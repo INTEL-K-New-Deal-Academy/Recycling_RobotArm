@@ -1,7 +1,7 @@
 # Recycling RobotArm — 영화관 분리수거 로봇
 
 영화가 끝난 뒤 상영관에 남겨진 음료 컵을 **로봇팔이 부품별로 분리수거**하는 시스템입니다.
-컵이 Raspberry Pi로 움직이는 컨베이어 벨트를 타고 들어오면, 카메라가 컵을 찾고 로봇팔이 컵을 들어 뚜껑을 떼고 남은 음료를 비운 뒤 각각 알맞은 통에 넣습니다.
+컵이 Raspberry Pi로 움직이는 컨베이어 벨트를 타고 들어오면, 카메라가 컵을 찾고 로봇팔이 컵을 들어 뚜껑을 떼고 남은 음료를 비운 뒤 빈 컵을 쓰레기통 위치에 놓습니다 (쓰레기통은 실물 없이 가상 위치).
 
 > 아직 정하지 않은 내용은 `(TBD)`, 회의에서 미룬 내용은 `(보류)`로 표시합니다.
 
@@ -26,7 +26,7 @@
 
 ### 시연 시나리오
 
-전체 흐름도: [docs/usecase.puml](docs/usecase.puml) (PlantUML). 흐름도는 로봇팔 동작을 "뚜껑 제거 → 음료 비우기"로 간소화해 두었고, 세부 동작은 실습하며 실험해 확정합니다.
+전체 흐름도: [docs/usecase.puml](docs/usecase.puml) (PlantUML). 걸쇠로 뚜껑 열기, 판자 밑 통과, 잡기 재시도(최대 3회)까지 들어 있고, 자세·위치 같은 세부 값은 실험으로 정합니다.
 
 ```text
 [사용자] 시스템 시작, 컨베이어에 쓰레기 투입
@@ -67,7 +67,7 @@
 | 예산 | 30만 원 — 내역은 [docs/budget.md](docs/budget.md) |
 | 발표 | **2026년 12월 18일** |
 | 보유 장비 | 로봇팔 SO-ARM101 + Raspberry Pi 5 + USB 카메라, 로봇카 MentorPi Mecanum — 이전 프로젝트 `robot-delivery`에서 사용 |
-| 받아올 장비 | 서울 교육장에서 컨베이어 벨트, 릴레이, 24V 어댑터를 **11/30**에 받아옴 (아두이노는 쓰지 않음) |
+| 받아온 장비 | 서울 교육장에서 컨베이어 벨트, 릴레이, 24V 어댑터를 **11/30**에 받아옴 (아두이노는 쓰지 않음) |
 | 구매 예정 | 그리퍼 보강 부품, 시연용 컵·빨대·뚜껑, 웹캠 거치대 (TBD) |
 
 ## 5. 기술 스택
@@ -76,9 +76,9 @@
 
 | 항목 | 내용 |
 |---|---|
-| 언어 | Python 3, Bash, YAML, XML/CFG, HTML |
+| 언어 | Python 3, Bash, YAML, HTML |
 | 통신 | HTTP — 노트북 → Pi 팀 패널(`panel/panel.py`, :8000). ROS 2는 쓰지 않음 (2026-12-01 결정) |
-| 로봇팔 컨테이너 | `ros:humble-ros-base` (Ubuntu 22.04) 바탕, Python 3.10 (추정) |
+| 실행 환경 | 노트북(Windows): Python 3.12 가상환경 / Pi 5: 기본 `python3` (2026-12-01 확인) |
 | 로봇팔 라이브러리 | pyserial, OpenCV, numpy |
 | AI | PyTorch 2.3.1 (Pi) / 2.8 (학습 서버), ONNX Runtime 1.19.2, ONNX 1.16.2 (opset 17) |
 | 버전 고정 | numpy 1.26.4, protobuf 3.20.3 |
@@ -110,8 +110,8 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 |---|---|
 | 로봇팔 | SO-ARM101 (관절 모터 6개) |
 | 모터 | Feetech STS3215 서보 (반이중 UART) |
-| 모터 보드 연결 | USB 시리얼, CH340 계열 칩 → 컨테이너 안 `/dev/ttyACM0` |
-| 제어 SDK | `soarm` (pyserial 사용, `robot-delivery`에서 가져옴) |
+| 모터 보드 연결 | USB 시리얼, CH340 계열 칩 → Pi에서 `/dev/serial/by-id/...` 경로로 연결 (`ttyACM` 번호는 다시 꽂으면 바뀜) |
+| 제어 SDK | `soarm` (pyserial 사용, `th2102da/so101-lab`에서 가져옴 — [arm/README.md](arm/README.md)) |
 | 컨베이어 | 로봇팔과 같은 Raspberry Pi 5의 GPIO17 + 1채널 릴레이 + 24V 전원, 고정 속도 — 배선은 [conveyor/README.md](conveyor/README.md) |
 
 ### 실행 장비
@@ -127,10 +127,8 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 ### Docker
 
-- 로봇팔 이미지는 `robot-delivery`의 `team/arm` 이미지(`ros:humble-ros-base` 바탕, arm64·amd64)를 이어서 씁니다.
-- `network_mode: host`, `ROS_DOMAIN_ID=4`, `--privileged` 대신 필요한 장치(로봇팔 USB 시리얼, 카메라)만 연결합니다.
-- `stop_signal: SIGINT`로 `docker stop`도 Ctrl+C처럼 처리해 대기 자세 → 토크 끄기 순서로 안전하게 멈춥니다.
-- 이 프로젝트용 이미지 이름·서비스 구성은 (TBD)입니다.
+- **Docker는 쓰지 않습니다** (2026-12-02 결정, #54). ROS 2를 쓰지 않기로 하면서(2026-12-01) `robot-delivery`의 ROS 이미지(`ros:humble-ros-base`)를 이어 쓸 이유가 없어졌습니다.
+- 노트북은 Python 3.12 가상환경, Pi는 기본 `python3`로 실행합니다. 버전은 위 표의 버전 고정 값을 따릅니다.
 
 ## 6. 팀과 역할
 
@@ -139,7 +137,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 | A | 예은 | 로봇팔 제어 (C와 공동) | | @ye2un96-tech |
 | B | 재상 | 컨베이어·기구 | Pi GPIO 릴레이 제어 코드 | @ijaesang807-tech |
 | C | 이름 | 팀장 / 통합 | Git 리뷰어, 통신(HTTP), 패널 제작, 로봇팔 제어(A와 공동) | @yooneerum |
-| D | 승준 | AI 비전 모델 | Docker 관리 | @5Color |
+| D | 승준 | AI 비전 모델 | | @5Color |
 
 | 역할 | 맡는 일 |
 |---|---|
@@ -154,7 +152,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 ## 7. 일정
 
-마일스톤과 이슈는 GitHub의 Milestones / Issues 탭에서 관리합니다.
+진행 상황은 조직 프로젝트 보드 [영화관 분리수거 로봇팔](https://github.com/orgs/INTEL-K-New-Deal-Academy/projects/1)에서 봅니다. 마일스톤·이슈 규칙은 CLAUDE.md 3장에 있습니다.
 
 | 마일스톤 | 기간 | 목표 |
 |---|---|---|
@@ -168,7 +166,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 
 ```text
 Recycling_RobotArm/
-├── interfaces/   # 신호 약속: 장비 사이 명령·토픽 이름·형식 (C)
+├── interfaces/   # 신호 약속: 노트북 → Pi HTTP 명령 형식 (C)
 ├── main/         # 메인 프로그램: AI 결과 → 로봇팔·컨베이어 (C)
 ├── panel/        # 조작·상태 패널 (C)
 ├── arm/          # 로봇팔 제어 (A·C 공동)
