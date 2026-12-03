@@ -243,6 +243,104 @@ class TestVisionClientAndLauncher(unittest.TestCase):
         p.request_bg_reset()
         self.assertEqual(p.cup_state()["seq"], 4)
 
+    def test_live_1click_enroll_cup_and_negative_saves_bank(self) -> None:
+        import tempfile
+        import numpy as np
+        from vision.cam_panel import Panel
+
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "live_cup_bank.npz"
+            p = Panel(cam_index=2, fake=True, width=160, height=120, bank=bank_path)
+            try:
+                bg = np.full((120, 160, 3), (220, 222, 224), dtype=np.uint8)
+                bg[86:120, :] = (42, 76, 64)
+                p.clf.reset_background([bg, bg, bg])
+
+                # 1) 뚜껑O 종이컵 1클릭 실시간 등록 -> 즉시 파일 저장 + 판별 통과
+                cup = bg.copy()
+                cup[40:108, 56:104] = (205, 28, 32)
+                cup[30:42, 54:106] = (242, 242, 245)
+                cup[8:30, 78:82] = (18, 18, 22)
+                for _ in range(4):
+                    p._recent_rgb.append(cup.copy())
+                r_cup = p.enroll_live("paper_cup_with_lid", replace=True)
+                self.assertTrue(r_cup["ok"])
+                self.assertTrue(r_cup["is_cup"])
+                self.assertTrue(bank_path.exists())
+                self.assertEqual(p.clf.predict(cup).status, "paper_cup_with_lid")
+
+                # 2) 오답 물체 1클릭 [✕ 컵 아님] 학습 -> 즉시 OTHER_TRASH 차단, 기존 컵 유지
+                can = bg.copy()
+                can[44:108, 58:102] = (195, 24, 28)
+                can[44:108, 70:78] = (248, 248, 250)
+                can[36:45, 58:102] = (175, 178, 182)
+                p._recent_rgb.clear()
+                for _ in range(4):
+                    p._recent_rgb.append(can.copy())
+                r_neg = p.enroll_live("not_cup", replace=False)
+                self.assertTrue(r_neg["ok"])
+                self.assertFalse(r_neg["is_cup"])
+                self.assertEqual(p.clf.predict(can).status, "OTHER_TRASH")
+                self.assertEqual(p.clf.predict(cup).status, "paper_cup_with_lid")
+            finally:
+                if p.cam is not None:
+                    p.cam.release()
+
+    def test_bg_free_panel_mode_enroll_and_launch_cmd(self) -> None:
+        import tempfile
+        import numpy as np
+        from vision.cam_panel import Panel
+
+        # 1) config.yaml 기반 런처: cam1은 하이브리드(기본), arm_cam은 --bg-free 자동 부여
+        cam1_cmd = build_panel_cmd("cam1")
+        arm_cmd = build_panel_cmd("arm_cam")
+        self.assertNotIn("--bg-free", cam1_cmd)
+        self.assertIn("--bg-free", arm_cmd)
+
+        # 2) bg_free=True 패널: reset_background() 없이 1클릭 등록 -> rect_260 저장 -> 이질적 배경에서 바로 판별
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "arm_bg_free_bank.npz"
+            p = Panel(cam_index=3, fake=True, width=160, height=120, bank=bank_path, bg_free=True)
+            try:
+                self.assertFalse(p.want_bg)
+                self.assertTrue(p.state()["bg_free"])
+                self.assertIsNone(p.clf.bg_side)
+
+                bg_a = np.full((120, 160, 3), (175, 178, 180), dtype=np.uint8)
+                bg_a[86:120, :] = (40, 78, 62)
+                cup_a = bg_a.copy()
+                cup_a[40:106, 56:104] = (205, 28, 32)
+                cup_a[30:42, 54:106] = (242, 242, 245)
+                cup_a[10:30, 78:82] = (18, 18, 22)
+                p._recent_rgb.append(cup_a.copy())
+
+                r_en = p.enroll_live("paper_cup_with_lid", replace=True)
+                self.assertTrue(r_en["ok"])
+                self.assertTrue(bank_path.exists())
+                self.assertEqual(len(p.clf.rect_queries), 1)
+                self.assertEqual(p.clf.rect_queries[0].shape[1], 260)
+
+                # 완전히 다른 배경 B에서 컵 즉시 공명 탐지 & 빈 배경 B는 EMPTY
+                bg_b = np.full((120, 160, 3), (62, 96, 152), dtype=np.uint8)
+                bg_b[80:120, :] = (128, 98, 72)
+                cup_b = bg_b.copy()
+                cup_b[40:106, 70:118] = (205, 28, 32)
+                cup_b[30:42, 68:120] = (242, 242, 245)
+                cup_b[10:30, 92:96] = (18, 18, 22)
+                self.assertEqual(p.clf.predict_bg_free(bg_b)[0].status, "EMPTY")
+                self.assertEqual(p.clf.predict_bg_free(cup_b)[0].status, "paper_cup_with_lid")
+
+                # 실시간 모드 토글(Option A <-> Option B)
+                r_off = p.set_bg_free(False)
+                self.assertFalse(r_off["bg_free"])
+                self.assertTrue(p.want_bg)
+                r_on = p.set_bg_free(True)
+                self.assertTrue(r_on["bg_free"])
+                self.assertFalse(p.want_bg)
+            finally:
+                if p.cam is not None:
+                    p.cam.release()
+
 
 if __name__ == "__main__":
     unittest.main()

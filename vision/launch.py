@@ -17,7 +17,7 @@ from vision.vision_client import VISION_CONFIG, load_runtime_config
 def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
     rt = load_runtime_config(config_path)
     sec = rt[role]
-    return [
+    cmd = [
         sys.executable,
         "-m",
         "vision.cam_panel",
@@ -36,6 +36,9 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
         "--bank",
         str(sec["bank"]),
     ]
+    if bool(sec.get("bg_free", False)):
+        cmd.append("--bg-free")
+    return cmd
 
 
 def build_enroll_cmds(role: str, mode: str, config_path: Path = VISION_CONFIG) -> List[List[str]]:
