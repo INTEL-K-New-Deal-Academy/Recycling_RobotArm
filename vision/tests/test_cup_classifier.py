@@ -450,6 +450,126 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertFalse(desc["empty"])
         self.assertEqual(desc["vec"].shape, (308,))
 
+    def test_small_white_spoon_never_imprints_ghost_after_removal(self) -> None:
+        """작은 흰 티스푼을 올려뒀다 치워도 배경 EMA에 유령 잔상이 남아 OTHER_TRASH가 고정되면 안 된다."""
+        bg = np.full((128, 128, 3), (180, 182, 184), dtype=np.uint8)
+        bg[84:128, :] = (135, 138, 140)  # 회색 책상
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.reset_background(bg)
+        clf.enroll_class("paper_cup_with_lid", [_render_synth_object(bg, "cgv_red", True)])
+
+        # 임계 경계 근처의 작고 얇은 흰 티스푼을 여러 프레임 올려둠 (update_background=True)
+        spoon = bg.copy()
+        spoon[92:98, 56:88] = (232, 234, 238)
+        for _ in range(30):
+            clf.predict(spoon, update_background=True)
+
+        # 티스푼을 치운 원래 빈 화면 -> 잔상 없이 반드시 EMPTY로 복귀
+        after = clf.predict(bg, update_background=False)
+        self.assertEqual(after.status, "EMPTY", msg=f"ghost imprint stuck after removal: {after}")
+
+    def test_v1_shift_invariance_cast_shadow_metallic_can_and_v2_multi_object(self) -> None:
+        """V1 3x3 이동 불변성 + 물리 그림자 억제 + 금속 코카콜라 캔 OOD 차단 + V2/IOR 겹침 다중 객체 분리 검증."""
+        bg = np.full((128, 128, 3), (225, 226, 228), dtype=np.uint8)  # 흰색 무광 보드
+        bg[0:86, 98:128] = (72, 74, 78)  # 우측 보드 끝 경계
+        bg[86:128, :] = (130, 132, 135)  # 회색 책상
+        bg[96:128, :] = (42, 76, 64)  # 초록 컨베이어 벨트
+
+        def _render_cgv_cup(dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 44 + dx, 84 + dx
+            im[44:116, u0:u1] = (205, 28, 32)  # 무광 빨간 영화관 종이컵 (h=72, w=40)
+            im[34:46, u0 - 2 : u1 + 2] = (240, 240, 242)  # 흰 뚜껑
+            mid = (u0 + u1) // 2
+            im[6:34, mid - 2 : mid + 2] = (18, 18, 22)  # 검은 빨대
+            return im
+
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.reset_background([bg, bg, bg])
+        clf.enroll_class(
+            "paper_cup_with_lid",
+            [_render_cgv_cup(d) for d in (-4, 0, 4)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+
+        # 1) V1 이동 불변성: 카메라·흰 보드가 ±2px(실물 ~3mm) 평행이동해도 OTHER_TRASH 없이 EMPTY 유지
+        shifted = np.pad(bg, ((0, 0), (2, 0), (0, 0)), mode="edge")[:, :-2, :]
+        p_shift = clf.predict(shifted)
+        self.assertEqual(p_shift.status, "EMPTY", msg=f"micro-shift falsely triggered {p_shift}")
+
+        # 2) 물리 그림자 억제: (a) 무채색 그림자 + (b) 실내 파란빛 색온도 편이가 섞인 부드러운 손 그림자 -> 모두 EMPTY
+        shadowed = bg.copy().astype(np.float32)
+        shadowed[55:115, 35:90] *= 0.65
+        p_sh = clf.predict(np.clip(shadowed, 0, 255).astype(np.uint8))
+        self.assertEqual(p_sh.status, "EMPTY", msg=f"cast shadow falsely triggered {p_sh}")
+
+        import cv2
+        m_sh = np.zeros((128, 128), dtype=np.float32)
+        m_sh[42:118, 28:92] = 1.0
+        m_sh = cv2.GaussianBlur(m_sh, (17, 17), 4.5)
+        blue_sh = bg.astype(np.float32) * (1.0 - m_sh[..., None] * np.array([0.45, 0.40, 0.30], dtype=np.float32))
+        p_bsh = clf.predict(np.clip(blue_sh, 0, 255).astype(np.uint8))
+        self.assertEqual(p_bsh.status, "EMPTY", msg=f"blue-tinted soft shadow falsely triggered {p_bsh}")
+
+        # 3) 유광 금속 코카콜라 캔 (키가 35% 작고 + 정반사 세로 하이라이트 줄무늬) -> OTHER_TRASH
+        can = bg.copy()
+        can[66:116, 48:78] = (200, 22, 26)  # h=50, w=30 (종이컵보다 훨씬 작음)
+        can[66:116, 56:62] = (248, 246, 246)  # 강한 세로 금속 정반사(specular)
+        can[60:67, 49:77] = (185, 188, 192)  # 은색 알루미늄 뚜껑
+        p_can = clf.predict(can)
+        self.assertEqual(p_can.status, "OTHER_TRASH", msg=f"metallic Coke can not rejected: {p_can}")
+        self.assertFalse(p_can.is_cup)
+
+        # 4) V2 경계 분할 + 편향 경쟁 + IOR(NMS): 빨간 컵 옆에 작은 흰 컵이 맞닿아 겹쳐도 2개 동시 분리 탐지
+        overlap = _render_cgv_cup(dx=14)  # 우측(u=58..98)에 빨간 CGV 컵
+        overlap[72:116, 16:59] = (242, 242, 240)  # 좌측(u=16..59)에 맞닿은 작은 흰 컵
+        overlap[72:76, 16:59] = (175, 175, 178)  # 작은 흰 컵 테두리
+        dets = clf.predict_multi(overlap)
+        self.assertGreaterEqual(len(dets), 2, msg=f"expected >=2 split objects, got {dets}")
+        self.assertTrue(any(d.status == "paper_cup_with_lid" and d.is_cup for d in dets), msg=f"cup missed in overlap: {dets}")
+        self.assertTrue(any(d.status == "OTHER_TRASH" and not d.is_cup for d in dets), msg=f"secondary trash missed: {dets}")
+
+    def test_wide_lighting_and_multi_bg_modes_and_containment_nms(self) -> None:
+        """광범위 조명 변화(-35%/+45%) 내성 + 다중 배경 모드 추가 + 단일 물체 내부 중첩 박스 억제 검증."""
+        bg = np.full((128, 128, 3), (170, 172, 174), dtype=np.uint8)
+        bg[88:128, :] = (42, 76, 64)
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.reset_background([bg, bg, bg])
+
+        cup = bg.copy()
+        cup[40:112, 44:84] = (205, 28, 32)
+        cup[30:42, 42:86] = (240, 240, 242)
+        cup[8:30, 62:66] = (18, 18, 22)
+        clf.enroll_class("paper_cup_with_lid", [cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+
+        # 1) 광범위 조명 변화 (-35% 어두워짐, +45% 밝아짐) -> EMPTY 유지
+        dim = np.clip(bg.astype(np.float32) * 0.65, 0, 255).astype(np.uint8)
+        bright = np.clip(bg.astype(np.float32) * 1.45, 0, 255).astype(np.uint8)
+        self.assertEqual(clf.predict(dim).status, "EMPTY")
+        self.assertEqual(clf.predict(bright).status, "EMPTY")
+
+        # 2) 보드가 크게 이동한 새 빈 화면을 add_background_mode로 추가 -> 기존·신규 빈 화면 둘 다 EMPTY!
+        bg_moved = bg.copy()
+        bg_moved[0:88, 64:128] = (40, 95, 165)  # 파워서플라이 파란 영역 노출
+        n_modes = clf.add_background_mode([bg_moved, bg_moved, bg_moved])
+        self.assertEqual(n_modes, 2)
+        self.assertEqual(clf.predict(bg).status, "EMPTY")
+        self.assertEqual(clf.predict(bg_moved).status, "EMPTY")
+        # 보드가 이동한 뒤에도 실제 컵은 여전히 정상 판별
+        cup_on_orig = clf.predict(cup)
+        self.assertEqual(cup_on_orig.status, "paper_cup_with_lid")
+
+        # 3) 내부에 빈 구멍/조각이 생기는 미등록 투명 주황 컵 -> 중첩 박스 4개 대신 깔끔하게 1개 OTHER_TRASH
+        orange_cup = bg.copy()
+        orange_cup[60:112, 42:86] = (210, 105, 38)
+        orange_cup[14:50, 56:62] = (220, 95, 30)  # 주황 빨대 (중간 틈 존재)
+        dets = clf.predict_multi(orange_cup)
+        non_empty = [d for d in dets if d.status != "EMPTY"]
+        self.assertLessEqual(len(non_empty), 2, msg=f"too many nested boxes: {non_empty}")
+        self.assertTrue(all(not d.is_cup for d in non_empty))
+
 
 if __name__ == "__main__":
     unittest.main()

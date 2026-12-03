@@ -243,6 +243,49 @@ class TestVisionClientAndLauncher(unittest.TestCase):
         p.request_bg_reset()
         self.assertEqual(p.cup_state()["seq"], 4)
 
+    def test_live_1click_enroll_cup_and_negative_saves_bank(self) -> None:
+        import tempfile
+        import numpy as np
+        from vision.cam_panel import Panel
+
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "live_cup_bank.npz"
+            p = Panel(cam_index=2, fake=True, width=160, height=120, bank=bank_path)
+            try:
+                bg = np.full((120, 160, 3), (220, 222, 224), dtype=np.uint8)
+                bg[86:120, :] = (42, 76, 64)
+                p.clf.reset_background([bg, bg, bg])
+
+                # 1) 뚜껑O 종이컵 1클릭 실시간 등록 -> 즉시 파일 저장 + 판별 통과
+                cup = bg.copy()
+                cup[40:108, 56:104] = (205, 28, 32)
+                cup[30:42, 54:106] = (242, 242, 245)
+                cup[8:30, 78:82] = (18, 18, 22)
+                for _ in range(4):
+                    p._recent_rgb.append(cup.copy())
+                r_cup = p.enroll_live("paper_cup_with_lid", replace=True)
+                self.assertTrue(r_cup["ok"])
+                self.assertTrue(r_cup["is_cup"])
+                self.assertTrue(bank_path.exists())
+                self.assertEqual(p.clf.predict(cup).status, "paper_cup_with_lid")
+
+                # 2) 오답 물체 1클릭 [✕ 컵 아님] 학습 -> 즉시 OTHER_TRASH 차단, 기존 컵 유지
+                can = bg.copy()
+                can[44:108, 58:102] = (195, 24, 28)
+                can[44:108, 70:78] = (248, 248, 250)
+                can[36:45, 58:102] = (175, 178, 182)
+                p._recent_rgb.clear()
+                for _ in range(4):
+                    p._recent_rgb.append(can.copy())
+                r_neg = p.enroll_live("not_cup", replace=False)
+                self.assertTrue(r_neg["ok"])
+                self.assertFalse(r_neg["is_cup"])
+                self.assertEqual(p.clf.predict(can).status, "OTHER_TRASH")
+                self.assertEqual(p.clf.predict(cup).status, "paper_cup_with_lid")
+            finally:
+                if p.cam is not None:
+                    p.cam.release()
+
 
 if __name__ == "__main__":
     unittest.main()

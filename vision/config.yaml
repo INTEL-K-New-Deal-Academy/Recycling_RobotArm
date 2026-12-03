@@ -112,9 +112,9 @@ vision_runtime:
   arm_cam:
     camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
     port: 8766
-    width: 320              # 단일 USB 허브 2대 동시 구동용 저대역폭 + icspring 네이티브 30fps
+    width: 320              # 단일 허브(HDMI + CAM1 + 암캠) USB 2.0 대역폭 절감용
     height: 240
-    fps: 30
+    fps: 15
     bank: "robot_state/memory/arm_bank.npz"
     ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
     max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
