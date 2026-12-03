@@ -43,7 +43,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 | A | 예은 | `@ye2un96-tech` | 로봇팔 제어 — 조립, 서보 각도 조정, 집기·옮기기 동작, 그리퍼 힘 조절 (C와 공동) | | `arm/` (C와 공동) |
 | B | 재상 | `@ijaesang807-tech` | 컨베이어·기구 — 컨베이어 제작·조립, 컨베이어 제어 코드 | Pi GPIO 릴레이 제어 코드 | `conveyor/` |
 | C | 이름 | `@yooneerum` | 팀장 / 통합 — 일정 관리, 신호 약속 정하기, 메인 프로그램(AI 결과 → 컨베이어·로봇팔 전달), 전체 흐름 합치기, 발표 | Git 리뷰어, 통신(HTTP), 패널 제작, 로봇팔 제어(A와 공동) | `interfaces/`, `main/`, `panel/`, `docs/`, `.github/`, `arm/` (A와 공동) |
-| D | 승준 | `@5Color` | AI 비전 모델 — DTRA 모델 학습·적용, 컵 인식·집을 위치 판별 | Docker 관리 | `vision/`, `docker/` |
+| D | 승준 | `@5Color` | AI 비전 모델 — DTRA 모델 학습·적용, 컵 인식·집을 위치 판별 | | `vision/`, `docker/` |
 
 - 폴더 구조는 README 8절, 폴더별 할 일은 각 폴더의 `README.md`에 있다.
 - `docs/`는 공용이다. 실험 기록(`docs/experiments/`)과 예산(`docs/budget.md`)은 누구나 추가하고, 흐름도(`docs/usecase.puml`)는 C가 관리한다.

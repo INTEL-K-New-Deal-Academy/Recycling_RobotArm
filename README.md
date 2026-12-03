@@ -137,7 +137,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 | A | 예은 | 로봇팔 제어 (C와 공동) | | @ye2un96-tech |
 | B | 재상 | 컨베이어·기구 | Pi GPIO 릴레이 제어 코드 | @ijaesang807-tech |
 | C | 이름 | 팀장 / 통합 | Git 리뷰어, 통신(HTTP), 패널 제작, 로봇팔 제어(A와 공동) | @yooneerum |
-| D | 승준 | AI 비전 모델 | Docker 관리 | @5Color |
+| D | 승준 | AI 비전 모델 | | @5Color |
 
 | 역할 | 맡는 일 |
 |---|---|
