@@ -13,7 +13,7 @@ import argparse
 import sys
 
 from cup_arm import load_config
-from soarm import Robot
+from soarm import Robot, RobotError
 
 
 def main(argv=None) -> int:
@@ -46,7 +46,12 @@ def main(argv=None) -> int:
                 break
             if ans == "s":
                 continue
-            bot.save_pose(n)
+            try:
+                bot.save_pose(n)
+            except RobotError as e:      # 어깨를 너무 내린 자세 등 — 다시 옮겨서 저장
+                print(f"  저장 안 함: {e}
+  나중에 python teach.py --only {n} 으로 다시 저장하세요")
+                continue
             print(f"  저장: {n}  {[round(a, 1) for a in bot.angles().values()]}")
     except KeyboardInterrupt:
         print("\n중단")

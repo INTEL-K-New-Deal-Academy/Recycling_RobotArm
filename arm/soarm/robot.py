@@ -39,6 +39,13 @@ POSE_FORMAT = "normalized"          # 컨트롤러 앱 backend/controller.py 와
 DEFAULT_SPEED = 200                 # 서보 목표 속도 (틱/초). 200 ≈ 17.6°/s
 DEFAULT_ACCEL = 32
 
+# 안전 한계 — calibration.json 가동범위보다 좁게 막는다. 각도는 패널 각도(0° = 서보 가운데) 기준.
+# 어깨: 음료가 든 컵을 들고 이보다 + 쪽(테이블 쪽)으로 내려가면 모터가 힘을 못 받는다 (2026-12-03 실측)
+# 모든 이동 명령(_clamp)에서 이 값을 넘지 않게 자르고, 넘는 자세는 저장하지 않는다.
+# 토크가 꺼진 동안 손으로 옮기는 것은 막을 수 없다.
+SAFE_MAX_DEG = {2: -22.8}
+SAFE_MIN_DEG: dict[int, float] = {}
+
 # 관절 이름 → id. soarm.py 와 같은 이름 + LeRobot 이름도 받는다
 JOINT_BY_NAME = {
     "base": 1, "shoulder_pan": 1,
@@ -73,6 +80,22 @@ def deg_to_pos(deg: float) -> int:
 
 def pos_to_deg(pos: Optional[int]) -> Optional[float]:
     return drv.STS3215Driver.position_to_degrees(pos)
+
+
+def clamp_safe(sid: int, position: int) -> int:
+    """SAFE_MAX_DEG · SAFE_MIN_DEG 안으로 자른다 (원시값). 한계가 없는 관절은 그대로"""
+    position = int(position)
+    if sid in SAFE_MAX_DEG:
+        position = min(position, deg_to_pos(SAFE_MAX_DEG[sid]))
+    if sid in SAFE_MIN_DEG:
+        position = max(position, deg_to_pos(SAFE_MIN_DEG[sid]))
+    return position
+
+
+def safe_violations(positions: dict) -> dict[str, float]:
+    """안전 한계를 넘은 관절 {이름: 지금 각도}. 없으면 빈 dict"""
+    return {JOINT_NAMES[sid - 1]: pos_to_deg(p) for sid, p in positions.items()
+            if p is not None and clamp_safe(sid, p) != int(p)}
 
 
 def find_ports() -> list[str]:
@@ -307,7 +330,8 @@ class Robot:
 
     @staticmethod
     def _clamp(sid: int, position: int) -> int:
-        """data/calibration.json 의 가동범위 안으로 (컨트롤러 앱 _clamp_position 과 같다)"""
+        """data/calibration.json 의 가동범위 안으로 (컨트롤러 앱 _clamp_position 과 같다) + 안전 한계"""
+        position = clamp_safe(sid, position)
         lim = JOINT_LIMITS.get(sid)
         if not lim:
             return max(POS_MIN, min(POS_MAX, int(position)))
@@ -333,8 +357,12 @@ class Robot:
         """지금 자세를 이름 붙여 저장 (data/poses.json)"""
         if not name:
             raise ValueError("자세 이름이 비었습니다")
+        now = self.positions()
+        bad = safe_violations(now)
+        if bad:
+            raise RobotError(f"안전 한계를 넘은 자세라 저장하지 않습니다: {bad}")
         all_poses = _load_json(POSES_FILE, {})
-        entry = {"positions": _encode(self.positions()), "format": POSE_FORMAT,
+        entry = {"positions": _encode(now), "format": POSE_FORMAT,
                  "robot": drv.CALIBRATION_LABEL, "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
         all_poses[name] = entry
         _save_json(POSES_FILE, all_poses)

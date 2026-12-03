@@ -20,7 +20,8 @@ from soarm.robot import pos_to_deg  # noqa: E402
 from test_cup_arm import cfg, make_arm, poses_file  # noqa: E402,F401  (fixture 재사용)
 
 # 팔을 앞으로 뻗어 컵을 세워 든 듯한 자세 (URDF 각도, 도)
-Q_FRONT = np.array([0.0, -20.0, 30.0, 60.0, 0.0])
+# 어깨는 안전 한계(soarm.robot.SAFE_MAX_DEG, 패널 -22.8° ≈ URDF -21°)보다 접힌 쪽
+Q_FRONT = np.array([0.0, -30.0, 40.0, 60.0, 0.0])
 
 
 def servo(q):
@@ -50,6 +51,15 @@ def test_path_keeps_height_and_tilt():
         assert off_line < 0.002                         # 직선에서 2mm 안
         assert p[2] == pytest.approx(p0[2], abs=0.002)  # 높이 출렁임 2mm 안
         assert tool_pitch(q) == pytest.approx(pitch0, abs=0.01)
+
+
+def test_path_past_shoulder_limit_raises():
+    """어깨를 안전 한계보다 테이블 쪽으로 내리는 경로는 움직이기 전에 PathError"""
+    low = np.array([0.0, -20.0, 30.0, 60.0, 0.0])      # 패널 각도로 약 -21.5°
+    end = low.copy()
+    end[0] = 25
+    with pytest.raises(PathError, match="안전 한계"):
+        straight_waypoints(servo(low), servo(end), step_m=0.01)
 
 
 def test_unreachable_path_raises_before_moving():

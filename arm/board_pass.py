@@ -21,6 +21,7 @@ import numpy as np
 
 from soarm.driver_sdk import JOINT_LIMITS, POS_CENTER, position_from_fraction, window_fraction
 from soarm.kinematics import LIMITS_DEG, fk, frames
+from soarm.robot import safe_violations
 
 ARM_JOINTS = (1, 2, 3, 4, 5)       # 서보 id. 그리퍼(6)는 경로에서 건드리지 않는다
 MAX_JOINT_STEP_DEG = 15.0           # 경유점 사이에 관절이 이보다 많이 돌면 IK 가 이상한 해로 튄 것
@@ -114,7 +115,11 @@ def straight_waypoints(start: dict, end: dict, step_m: float = 0.01) -> list[dic
         if jump > MAX_JOINT_STEP_DEG:
             raise PathError(f"경유점 {i}/{n} 에서 관절이 {jump:.0f}° 튑니다 (IK 해가 바뀜)")
         q_next[4] = q_start[4]                      # 손목 회전은 시작 자세 그대로
-        path.append(urdf_deg_to_servo(q_next))
+        wp = urdf_deg_to_servo(q_next)
+        bad = safe_violations(wp)
+        if bad:                                     # 잘려서 직선이 깨지느니 움직이기 전에 멈춘다
+            raise PathError(f"경유점 {i}/{n} 이 안전 한계를 넘습니다: {bad}")
+        path.append(wp)
         q = q_next
     path[-1] = {sid: end[sid] for sid in ARM_JOINTS}   # 끝은 티칭한 자세 그대로
     return path
