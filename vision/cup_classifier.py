@@ -95,6 +95,7 @@ class CupClassifierConfig:
     enroll_hflip_aug: bool = True  # 등록 시 배경 정렬을 유지한 채 물체 특징만 좌우 반전 프로토타입 자동 추가
     color_weight: float = 0.95  # Stage 0 색상 채널(12:16) 가중치 (빨간 컵·은색 캔·흰 뚜껑 색대립 강화)
     max_exemplars_per_class: int = 96
+    max_negative_exemplars: int = 256  # 다양한 이물질·오답(is_cup=False)을 넉넉히 수용하는 전용 상한
     self_mask_dilate_px: int = 2
     bg_alpha: float = 0.05
     fg_dilate_px: int = 3
@@ -1489,8 +1490,9 @@ class Stage0CupClassifier:
         q_orig = np.stack(vecs_orig, axis=0).astype(np.float32)
         q_arr = np.stack(vecs, axis=0).astype(np.float32)
         r_arr = np.stack(rects, axis=0).astype(np.float32)
-        if len(q_arr) > self.cfg.max_exemplars_per_class:
-            sel = np.linspace(0, len(q_arr) - 1, self.cfg.max_exemplars_per_class, dtype=int)
+        slot_cap = self.cfg.max_exemplars_per_class if is_cup else self.cfg.max_negative_exemplars
+        if len(q_arr) > slot_cap:
+            sel = np.linspace(0, len(q_arr) - 1, slot_cap, dtype=int)
             q_arr = q_arr[sel]
             r_arr = r_arr[sel]
 
@@ -1515,24 +1517,26 @@ class Stage0CupClassifier:
                 self.slot_size_stats[label] = cur_stats
                 self.slot_gloss_stats[label] = cur_gloss
             else:
-                target_vq = np.concatenate([self.val_queries[slot_idx], q_arr], axis=0)
+                def _merge_preserve_new(old_arr: np.ndarray, new_arr: np.ndarray, cap: int) -> np.ndarray:
+                    """상한 초과 시 방금 등록한 최신 예시(new_arr)를 100% 보존하고 기존 구간만 균일 압축한다."""
+                    if len(old_arr) + len(new_arr) <= cap:
+                        return np.concatenate([old_arr, new_arr], axis=0)
+                    keep_new = new_arr[-cap:]
+                    rem = cap - len(keep_new)
+                    if rem <= 0 or len(old_arr) == 0:
+                        return keep_new
+                    sel_old = np.linspace(0, len(old_arr) - 1, rem, dtype=int)
+                    return np.concatenate([old_arr[sel_old], keep_new], axis=0)
+
+                target_vq = _merge_preserve_new(self.val_queries[slot_idx], q_arr, slot_cap)
                 prev_rq = (
                     self.rect_queries[slot_idx]
                     if slot_idx < len(self.rect_queries)
                     else _l2_normalize_np(self.val_queries[slot_idx][:, :260], axis=-1)
                 )
-                target_rq = np.concatenate([prev_rq, r_arr], axis=0)
-                if len(target_vq) > self.cfg.max_exemplars_per_class:
-                    sel = np.linspace(0, len(target_vq) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                    target_vq = target_vq[sel]
-                    if len(target_rq) >= len(sel):
-                        sel_r = np.linspace(0, len(target_rq) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                        target_rq = target_rq[sel_r]
+                target_rq = _merge_preserve_new(prev_rq, r_arr, slot_cap)
                 prev_orig = self.orig_queries[slot_idx] if slot_idx < len(self.orig_queries) else self.val_queries[slot_idx]
-                target_orig = np.concatenate([prev_orig, q_orig], axis=0)
-                if len(target_orig) > self.cfg.max_exemplars_per_class:
-                    sel_o = np.linspace(0, len(target_orig) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                    target_orig = target_orig[sel_o]
+                target_orig = _merge_preserve_new(prev_orig, q_orig, slot_cap)
                 prev_st = self.slot_size_stats.get(label)
                 if prev_st is None or len(prev_st) < 7:
                     self.slot_size_stats[label] = cur_stats
@@ -1696,11 +1700,14 @@ class Stage0CupClassifier:
         neg_indices = [i for i, nm in enumerate(self.class_names) if not bool(self.class_meta[nm]["is_cup"])]
 
         # 2) 네거티브 슬롯(is_cup=False) 우선 판정
+        # 다양한 이물질이 한 슬롯(not_cup_live 등)에 섞이면 평균 key 점수가 희석되므로
+        # 통합 점수(scores)와 순수 1-NN 예시 점수(exemplar_scores)를 함께 비교해 1클릭 오답 차단을 보장한다.
         if neg_indices:
-            best_neg_idx = max(neg_indices, key=lambda i: float(scores[i]))
+            best_neg_idx = max(neg_indices, key=lambda i: float(exemplar_scores[i]))
             best_neg_score = float(scores[best_neg_idx])
+            best_neg_ex = float(exemplar_scores[best_neg_idx])
             if not cup_indices:
-                neg_u = float(max(0.0, 1.0 - float(exemplar_scores[best_neg_idx])))
+                neg_u = float(max(0.0, 1.0 - best_neg_ex))
                 if update_debug:
                     self.last_debug["top1_label"] = self.class_names[best_neg_idx]
                     self.last_debug["matched_negative"] = self.class_names[best_neg_idx]
@@ -1711,7 +1718,7 @@ class Stage0CupClassifier:
                     is_cup=False,
                     is_transparent=False,
                     has_lid=None,
-                    confidence=round(float(exemplar_scores[best_neg_idx]), 4),
+                    confidence=round(best_neg_ex, 4),
                     u_geom=round(neg_u, 4),
                     margin=1.0,
                     center_xy=desc["center_xy"],
@@ -1722,16 +1729,20 @@ class Stage0CupClassifier:
                 )
             best_cup_raw_idx = max(cup_indices, key=lambda i: float(scores[i]))
             best_cup_raw_score = float(scores[best_cup_raw_idx])
-            best_cup_raw_u = float(max(0.0, 1.0 - float(exemplar_scores[best_cup_raw_idx])))
-            if best_neg_score > best_cup_raw_score:
+            best_cup_raw_ex = float(exemplar_scores[best_cup_raw_idx])
+            best_cup_raw_u = float(max(0.0, 1.0 - best_cup_raw_ex))
+            neg_beats_score = best_neg_score > best_cup_raw_score
+            neg_beats_ex = best_neg_ex >= best_cup_raw_ex + self.cfg.negative_slot_margin
+            if neg_beats_score or neg_beats_ex:
                 clear_neg_win = (
                     size_ood
+                    or neg_beats_ex
                     or best_neg_score >= best_cup_raw_score + self.cfg.negative_slot_margin
                     or best_cup_raw_u >= _eff_u_thresh(best_cup_raw_idx)
                 )
                 if clear_neg_win:
-                    neg_u = float(max(0.0, 1.0 - float(exemplar_scores[best_neg_idx])))
-                    neg_margin = max(0.0, best_neg_score - best_cup_raw_score)
+                    neg_u = float(max(0.0, 1.0 - best_neg_ex))
+                    neg_margin = max(0.0, max(best_neg_score - best_cup_raw_score, best_neg_ex - best_cup_raw_ex))
                     if update_debug:
                         self.last_debug["top1_label"] = self.class_names[best_neg_idx]
                         self.last_debug["matched_negative"] = self.class_names[best_neg_idx]
@@ -1744,7 +1755,7 @@ class Stage0CupClassifier:
                         is_cup=False,
                         is_transparent=False,
                         has_lid=None,
-                        confidence=round(float(exemplar_scores[best_neg_idx]), 4),
+                        confidence=round(best_neg_ex, 4),
                         u_geom=round(neg_u, 4),
                         margin=round(neg_margin, 4),
                         center_xy=desc["center_xy"],
@@ -2213,6 +2224,26 @@ class Stage0CupClassifier:
 
         cup_order = sorted(cup_indices, key=lambda i: float(scores[i]), reverse=True)
         cup_scores = {i: float(scores[i]) for i in cup_order}
+        best_cup_raw_idx = cup_order[0]
+        best_cup_raw_score = float(scores[best_cup_raw_idx])
+        best_cup_raw_ex = float(ex_max[best_cup_raw_idx])
+
+        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 이물질이 섞인 슬롯의 평균 key 희석 방지용 순수 1-NN 비교)
+        if neg_indices:
+            best_neg_idx = max(neg_indices, key=lambda i: float(ex_max[i]))
+            neg_nm = self.class_names[best_neg_idx]
+            neg_st = self.slot_size_stats.get(neg_nm)
+            neg_size_ok = True
+            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
+                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
+                    neg_size_ok = False
+            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
+            if (
+                float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
+                or float(ex_max[best_neg_idx]) >= best_cup_raw_ex + req_margin
+            ):
+                return empty_res()
+
         # CMC (Common-Mode Cancellation): 빨간 몸통을 공유하는 뚜껑O vs 뚜껑X 컵이 근소차(<=0.10)일 때
         # 공통 몸통 성분을 소거하고 상단 뚜껑·빨대 차이 축을 증폭해 깜빡임(헷갈림)을 해소한다.
         if len(cup_order) >= 2 and (cup_scores[cup_order[0]] - cup_scores[cup_order[1]]) < 0.10:
@@ -2253,19 +2284,6 @@ class Stage0CupClassifier:
         top2_score = float(cup_scores[cup_order[1]]) if len(cup_order) >= 2 else -1.0
         margin = max(0.0, top1_score - top2_score) if len(cup_order) >= 2 else 1.0
         u_geom = float(max(0.0, 1.0 - float(ex_max[top1_idx])))
-
-        # 네거티브 슬롯이 272D/rect_260에서 이기면 기각 (단, 크기 포락선이 완전히 다른 네거티브 슬롯은 엄격 마진 적용)
-        if neg_indices:
-            best_neg_idx = max(neg_indices, key=lambda i: float(scores[i]))
-            neg_nm = self.class_names[best_neg_idx]
-            neg_st = self.slot_size_stats.get(neg_nm)
-            neg_size_ok = True
-            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
-                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
-                    neg_size_ok = False
-            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
-            if float(scores[best_neg_idx]) >= top1_score + req_margin:
-                return empty_res()
 
         selected_label = self.class_names[top1_idx]
         meta = self.class_meta[selected_label]

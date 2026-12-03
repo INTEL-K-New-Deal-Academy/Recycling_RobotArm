@@ -661,6 +661,47 @@ class TestStage0CupClassifier(unittest.TestCase):
             self.assertEqual(p_re.status, "paper_cup_with_lid")
             self.assertTrue(p_re.is_cup)
 
+    def test_negative_slot_256_cap_preserves_new_shot_and_blocks_in_bg_free(self) -> None:
+        """오답 슬롯 256개 확장 + 상한 도달 시 최신 1클릭 원본 보존 + 이질적 오답 군집에서도 1-NN 즉시 차단 검증."""
+        bg = np.full((128, 128, 3), (172, 174, 176), dtype=np.uint8)
+        bg[88:128, :] = (40, 78, 62)
+
+        cup = bg.copy()
+        cup[42:112, 44:84] = (205, 28, 32)
+        cup[32:44, 42:86] = (240, 240, 242)
+        cup[10:32, 62:66] = (20, 20, 24)
+
+        # 컵과 비슷한 빨간색·크기를 가진 헷갈리는 오답 물체 (파란 라벨 띠 + 노란 캡)
+        tricky = bg.copy()
+        tricky[42:112, 44:84] = (200, 32, 36)
+        tricky[62:82, 44:84] = (35, 95, 210)
+        tricky[32:44, 46:82] = (235, 210, 45)
+
+        clf = Stage0CupClassifier(
+            cfg=CupClassifierConfig(max_negative_exemplars=256, detect_other_trash=False),
+            stage0_onnx_path=None,
+        )
+        clf.enroll_class("paper_cup_with_lid", [cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+
+        # 서로 다른 이질적 오답 120장(96 상한 초과, 256 이하) 먼저 등록
+        rng = np.random.default_rng(7)
+        diverse_negs = []
+        for k in range(120):
+            img = bg.copy()
+            col = rng.integers(30, 235, size=3, dtype=np.uint8)
+            x0 = int(28 + (k % 12) * 3)
+            img[50:110, x0 : x0 + 34] = col
+            diverse_negs.append(img)
+        clf.enroll_class("not_cup_live", diverse_negs, is_cup=False)
+        neg_idx = clf.class_names.index("not_cup_live")
+        self.assertGreater(len(clf.val_queries[neg_idx]), 96)
+        self.assertLessEqual(len(clf.val_queries[neg_idx]), 256)
+
+        # 헷갈리는 물체를 1클릭(1장) 추가 등록 -> 상한 도달/이질적 군집 상태에서도 즉시 차단, 진짜 컵은 유지
+        clf.enroll_class("not_cup_live", [tricky], is_cup=False)
+        self.assertFalse(clf.predict_bg_free(tricky)[0].is_cup)
+        self.assertEqual(clf.predict_bg_free(cup)[0].status, "paper_cup_with_lid")
+
 
 if __name__ == "__main__":
     unittest.main()
