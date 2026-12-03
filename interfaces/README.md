@@ -51,16 +51,20 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
 
 비전 프로그램(D 관리)이 카메라마다 작은 HTTP 서버를 띄우고, 메인은 최신 판별 결과를 `GET`으로 물어봅니다.
 
-- 코드에서는 [vision/vision_client.py](../vision/vision_client.py)의 `VisionClient`를 씁니다. 비전 없이 흐름을 볼 때는 `FakeVisionClient`를 씁니다 (D 관리). <!-- TODO: vision_client.py PR 후 링크 확인 -->
-- 주소는 노트북 자신(`127.0.0.1`)이라 노트북 바깥에서는 접속할 수 없습니다.
+- 코드에서는 [vision/vision_client.py](../vision/vision_client.py)의 `VisionClient`를 씁니다 (D 관리, #76). 비전 없이 흐름을 볼 때는 `FakeVisionClient`를 씁니다.
+  - `VisionClient.from_config("cam1")` / `from_config("arm_cam")` — 포트·기준값은 [vision/config.yaml](../vision/config.yaml)의 `vision_runtime`에서 읽습니다.
+  - 원본 읽기: `get_cup()` (아래 12키 딕셔너리). 간편 함수: `is_registered_cup()`, `is_other_trash()`, `has_lid()`, `cup_offset()`.
+  - 연결 실패는 `VisionError`로 올라옵니다.
+- 메인은 `127.0.0.1`로 접속합니다. 비전 서버는 `0.0.0.0`으로 열려 있어 같은 와이파이의 팀원 노트북도 `http://<노트북 IP>:8765/cup`으로 볼 수 있습니다 (`vision/config.yaml`의 `host`).
+- 연결 확인: `python -m vision.vision_client --watch` (CAM 1), `--role arm_cam` (로봇팔캠)
 
 | 방법 | 주소 | 카메라 | 하는 일 |
 |---|---|---|---|
 | GET | `http://127.0.0.1:8765/cup` | CAM 1 웹캠 1 | 컵 도착, 등록한 컵인지 |
-| GET | `http://127.0.0.1:8766/cup` | 로봇팔 카메라 | 뚜껑 유무, 컵 위치(티칭 위치와 차이) |
+| GET | `http://127.0.0.1:8766/cup` | 로봇팔 카메라 | 뚜껑 유무, 컵 위치(티칭 위치와 차이). 응답 형식은 CAM 1과 같은 12키 |
 | POST | `http://127.0.0.1:8765/bg` | CAM 1 | (선택) 빈 화면 다시 기억 |
 
-### 응답: 고정 11키 JSON
+### 응답: 고정 12키 JSON
 
 ```json
 {
@@ -74,7 +78,8 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
   "center_norm": [0.281, 0.401],
   "width": 120,
   "height": 195,
-  "age_sec": 0.12
+  "age_sec": 0.12,
+  "seq": 7
 }
 ```
 
@@ -90,21 +95,30 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
 | `center_norm` | `[nx, ny] \| null` | 정규화 중심 (0.0~1.0). 로봇팔캠에서 티칭 위치와 차이를 구할 때 씀 |
 | `width`, `height` | `int` | 물체 크기 (px, 없으면 `0`) |
 | `age_sec` | `float` | 마지막 판별 뒤 지난 시간(초). 1.5초를 넘거나 팔 이동·빈 화면 재기억 중이면 비전이 `UNKNOWN`, `stable: false`로 바꿈 |
+| `seq` | `int` | 물체 번호. 새 물체가 확정될 때마다 1 늘어남 (빈 화면 뒤 새 물체, 중심이 0.30 이상 이동, 기타 쓰레기 → 컵으로 바뀜). **같은 물체면 그대로** |
 
 - 떨림 처리(연속 3회)와 오래된 결과 처리(`age_sec`)는 **비전 쪽**에서 합니다. 메인은 받은 값을 그대로 판단에 씁니다.
+- 같은 컵을 두 번 세지 않는 것은 `seq`로 합니다 (2026-12-03, #76). 메인은 마지막으로 처리한 `seq`만 기억합니다.
+
+### 로봇팔캠 위치 차이
+
+`cup_offset()`이 `((dx, dy), ok)`를 돌려줍니다.
+- `dx`, `dy`: 티칭 때 컵 중심(`ref_center_norm`)과 지금 중심의 차이 (정규화 0~1 단위)
+- `ok`: 차이가 `max_offset_norm`(기본 0.15) 이내면 `true`. `false`면 너무 많이 틀어진 것 → 작업자 알림
+- 두 기준값은 `vision/config.yaml`의 `vision_runtime.arm_cam`에 있습니다 (`ref_center_norm`은 실기 확인 필요).
 
 ### 메인 판단 기준 (CAM 1)
 
 | 조건 | 메인이 하는 일 |
 |---|---|
-| `stable` 이고 `is_cup` | 벨트 정지(`pi.belt_off()`) → 로봇팔캠으로 `has_lid`·`center_norm` 확인 |
+| `stable` 이고 `is_cup` 이고 `seq`가 마지막으로 처리한 번호와 다름 | 벨트 정지(`pi.belt_off()`) → 로봇팔캠으로 `has_lid`·`cup_offset()` 확인 |
+| `stable` 이고 `is_cup` 이지만 `seq`가 이미 처리한 번호 | 같은 컵 — 다시 세지 않음 |
 | `stable` 이고 `status == "OTHER_TRASH"` | 기타 쓰레기, 벨트 그대로 통과 |
 | `status`가 `EMPTY`·`UNKNOWN`, 또는 `stable`이 `false` | 대기 |
 
 ### 아직 정하지 않은 것 (TBD)
-- **같은 컵을 두 번 세지 않기:** 벨트가 멈춘 뒤에도 CAM 1에는 같은 컵이 계속 `stable`로 보입니다. 메인 상태로 거를지, 비전이 새 물체마다 늘어나는 번호(`seq`)를 줄지 승준 님과 정합니다.
-- **로봇팔캠 잡기 성공·뚜껑 떨어짐:** 그리퍼 교체(#72) 뒤 형식을 정합니다 (`status` 값으로 줄지, 다른 주소로 줄지). 확정은 #59.
-- **`center_norm` → 팔 미세조정 값:** 티칭 때 기준 위치를 어디에 저장하고, 차이를 `/api/skill`의 `offset`(단위)으로 누가 바꿀지 A·D와 정합니다. 너무 많이 틀어졌을 때(작업자 알림) 기준도 함께 정합니다.
+- **로봇팔캠 잡기 성공·뚜껑 떨어짐:** 비전이 JSON으로 내보내기로 함 (2026-12-03 D 답변). 키 이름·값은 그리퍼 교체(#72) 뒤 정해서 여기 추가합니다. 확정은 #59.
+- **`(dx, dy)` → 팔 미세조정 값:** 정규화 차이를 `/api/skill`의 `offset`(관절 각도 또는 mm)으로 바꾸는 방법과 담당을 A·D와 정합니다 (비전 쪽 `dtra_teach.cup_transport`, 팀 합의 필요).
 
 ## 지킬 규칙
 - GPIO17(벨트)과 로봇팔 USB 포트는 **팀 패널 한 프로그램만** 엽니다. 메인 프로그램은 위 HTTP 명령으로 부릅니다.
@@ -116,5 +130,5 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
 
 ## 정할 것
 - 노트북 → Pi 로봇팔: **단계 이름만 보낸다**로 결정 (2026-12-01). 예: `POST /api/skill {"name": "pick" | "remove_lid" | "pass_board" | "pour" | "drop" | "home", "offset": 미세조정 값}` → 팀 패널이 `arm/cup_arm.py` 함수를 실행하고 끝나면 응답. 주소·본문·응답 형식은 패널 구현(#42)과 함께 확정합니다 (TBD).
-- 비전 → 메인: 위 "비전 → 메인"의 TBD 세 가지 (같은 컵 중복, 잡기 성공·뚜껑 떨어짐, 미세조정 값 변환)
+- 비전 → 메인: 위 "비전 → 메인"의 TBD 두 가지 (잡기 성공·뚜껑 떨어짐 키, 미세조정 값 변환)
 - (정해짐, 2026-12-01) 재시도 횟수: 컵 잡기·뚜껑 버리기 최대 3회, 그래도 안 되면 작업자에게 알림. 횟수는 설정값으로 둡니다.
