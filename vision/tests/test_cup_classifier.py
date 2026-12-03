@@ -702,6 +702,53 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertFalse(clf.predict_bg_free(tricky)[0].is_cup)
         self.assertEqual(clf.predict_bg_free(cup)[0].status, "paper_cup_with_lid")
 
+    def test_foveated_head_lid_disambiguation_and_metallic_tumbler_gloss_gate(self) -> None:
+        """몸통 로고 회전에 흔들리지 않는 중심와 상단(row 0~1) 뚜껑 O/X 판별 + 무채색 유광 금속 텀블러 차단 검증."""
+        bg = np.full((128, 128, 3), (170, 174, 178), dtype=np.uint8)
+        bg[92:128, :] = (40, 76, 62)
+
+        def _make_cup(has_lid: bool, logo_side: str = "front") -> np.ndarray:
+            img = bg.copy()
+            img[44:114, 42:86] = (205, 28, 32)  # 빨간 몸통
+            if logo_side == "front":
+                img[62:96, 52:76] = (238, 238, 240)  # 앞면 흰 로고 띠
+            else:
+                img[66:92, 46:60] = (235, 210, 85)  # 뒷면 노란 캐릭터 패턴
+            if has_lid:
+                img[30:46, 40:88] = (242, 242, 244)  # 흰 뚜껑
+                img[8:30, 62:66] = (18, 18, 22)      # 검은 빨대
+            else:
+                img[40:46, 42:86] = (45, 38, 38)     # 열린 컵 어두운 내부
+            return img
+
+        clf = Stage0CupClassifier(
+            cfg=CupClassifierConfig(detect_other_trash=False),
+            stage0_onnx_path=None,
+        )
+        # 뚜껑O는 앞면만 등록, 뚜껑X는 뒷면만 등록한 극단적 로고 교차 상황에서도 상단 중심와 판별로 뚜껑 정확 구분!
+        clf.enroll_class("paper_cup_with_lid", [_make_cup(True, "front")], cup_type="paper_cup", is_cup=True, has_lid=True)
+        clf.enroll_class("paper_cup_no_lid", [_make_cup(False, "back")], cup_type="paper_cup", is_cup=True, has_lid=False)
+
+        # 뚜껑O + 뒷면 로고(몸통은 no_lid와 같지만 뚜껑이 있음) -> paper_cup_with_lid 확정!
+        p_lid_back = clf.predict_bg_free(_make_cup(True, "back"))[0]
+        self.assertEqual(p_lid_back.status, "paper_cup_with_lid", msg=f"lid+back misclassified: {p_lid_back}, dbg={clf.last_debug}")
+        self.assertTrue(p_lid_back.has_lid)
+
+        # 뚜껑X + 앞면 로고(몸통은 with_lid와 같지만 뚜껑이 없음) -> paper_cup_no_lid 확정!
+        p_nolid_front = clf.predict_bg_free(_make_cup(False, "front"))[0]
+        self.assertEqual(p_nolid_front.status, "paper_cup_no_lid", msg=f"nolid+front misclassified: {p_nolid_front}, dbg={clf.last_debug}")
+        self.assertFalse(p_nolid_front.has_lid)
+
+        # 어두운 무채색 스테인리스 금속 텀블러(저채도 + 강한 세로 정반사 하이라이트) -> V4 광택 > 0.15 검출 확인
+        from vision.cup_classifier import _compute_wall_gloss
+        tumbler = bg.copy()
+        tumbler[36:114, 44:84] = (72, 74, 78)        # 어두운 스테인리스 몸통 (저채도, p50_v < 165)
+        tumbler[36:114, 58:66] = (242, 244, 246)     # 강한 세로 금속 정반사 띠
+        mask64 = np.zeros((64, 64), dtype=bool)
+        mask64[18:57, 22:42] = True
+        gl = _compute_wall_gloss(tumbler, mask64, 22, 18, 41, 56)
+        self.assertGreater(gl, 0.18, msg=f"metallic tumbler gloss too low: {gl}")
+
 
 if __name__ == "__main__":
     unittest.main()
