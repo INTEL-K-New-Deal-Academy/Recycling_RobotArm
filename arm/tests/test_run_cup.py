@@ -7,7 +7,8 @@ import argparse
 import pytest
 
 import run_cup
-from run_cup import STEP_POSES, STEPS, needed_poses, parse_steps
+from cup_arm import load_config
+from run_cup import STEP_POSES, STEPS, UNUSED_POSES, needed_poses, parse_steps
 from test_cup_arm import cfg, make_arm, poses_file  # noqa: F401  (fixture 재사용)
 
 
@@ -20,14 +21,15 @@ def test_parse_steps():
 
 
 def test_step_poses_cover_config(cfg):  # noqa: F811
-    """config.yaml 에 자세를 추가하면 STEP_POSES 에도 넣어야 한다"""
+    """config.yaml 에 자세를 추가하면 STEP_POSES(쓰는 단계) 나 UNUSED_POSES(아직 안 씀) 에 넣어야 한다"""
     listed = {k for keys in STEP_POSES.values() if keys for k in keys}
-    assert listed == set(cfg["poses"])
+    assert listed | set(UNUSED_POSES) == set(cfg["poses"])
+    assert not listed & set(UNUSED_POSES)
     assert set(STEP_POSES) == set(STEPS)
 
 
 def test_needed_poses():
-    assert needed_poses(["all"]) is None
+    assert set(needed_poses(["all"])) == set(load_config()["poses"]) - set(UNUSED_POSES)
     assert needed_poses(["pick", "board"]) == ["home", "approach_cup", "grip_cup", "lift_cup",
                                                 "board_start", "board_end"]
 
