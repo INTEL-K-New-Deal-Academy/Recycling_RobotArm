@@ -2366,38 +2366,58 @@ class Stage0CupClassifier:
         fallback_rgb = np.median(cur64[ring_mask], axis=0).astype(np.float32)
         fallback_e = np.median(e_side[:, ring_mask], axis=1).astype(np.float32)
 
-        # 행별 좌/우 테두리 링 중앙값(벡터화)으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
-        loc_bg_rgb64 = cur64.astype(np.float32).copy()
-        loc_bg_e64 = e_side.astype(np.float32).copy()
+        cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
+        e_box = e_side[:, v0 : v1 + 1, u0 : u1 + 1]
         l0, l1 = max(0, u0 - pad_x), u0
         r0, r1 = u1 + 1, min(64, u1 + 1 + pad_x)
-        if l1 > l0 and r1 > r0:
-            ring_rgb = np.concatenate((cur64[v0 : v1 + 1, l0:l1], cur64[v0 : v1 + 1, r0:r1]), axis=1)
-            ring_e = np.concatenate((e_side[:, v0 : v1 + 1, l0:l1], e_side[:, v0 : v1 + 1, r0:r1]), axis=2)
-        elif l1 > l0:
-            ring_rgb = cur64[v0 : v1 + 1, l0:l1]
-            ring_e = e_side[:, v0 : v1 + 1, l0:l1]
-        elif r1 > r0:
-            ring_rgb = cur64[v0 : v1 + 1, r0:r1]
-            ring_e = e_side[:, v0 : v1 + 1, r0:r1]
+
+        def _side_diff(bg_rgb_row: np.ndarray, bg_e_row: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            bg_u8 = np.broadcast_to(np.clip(bg_rgb_row, 0, 255).astype(np.uint8), cur_box.shape)
+            dr = shadow_free_diff(cur_box, bg_u8)
+            ds = (np.abs(e_box - bg_e_row) / self.np_stage0.sigma_ch).mean(axis=0)
+            return dr, ds
+
+        # 양측 최근접 배경 억제(Bilateral Surround Inhibition):
+        # 좌(회색 책상)·우(파란 장비)가 서로 다른 이질 배경일 때 단일 중앙값으로 뭉개면 양쪽 배경이 마스크에 침입하므로,
+        # 각 픽셀을 좌측 링과 우측 링 각각에 비교해 더 가까운 쪽(min)을 즉석 배경으로 삼아 이질 배경 침입을 원천 차단한다.
+        candidates_d: List[Tuple[np.ndarray, np.ndarray]] = []
+        bg_rgb_list: List[np.ndarray] = []
+        bg_e_list: List[np.ndarray] = []
+        if l1 > l0:
+            lr = np.median(cur64[v0 : v1 + 1, l0:l1], axis=1, keepdims=True).astype(np.float32)
+            le = np.median(e_side[:, v0 : v1 + 1, l0:l1], axis=2, keepdims=True).astype(np.float32)
+            candidates_d.append(_side_diff(lr, le))
+            bg_rgb_list.append(lr)
+            bg_e_list.append(le)
+        if r1 > r0:
+            rr = np.median(cur64[v0 : v1 + 1, r0:r1], axis=1, keepdims=True).astype(np.float32)
+            re = np.median(e_side[:, v0 : v1 + 1, r0:r1], axis=2, keepdims=True).astype(np.float32)
+            candidates_d.append(_side_diff(rr, re))
+            bg_rgb_list.append(rr)
+            bg_e_list.append(re)
+
+        loc_bg_rgb64 = cur64.astype(np.float32).copy()
+        loc_bg_e64 = e_side.astype(np.float32).copy()
+        if len(candidates_d) == 2:
+            (dr0, ds0), (dr1, ds1) = candidates_d
+            sc0 = 0.55 * ds0 + 0.45 * (dr0 / 20.0)
+            sc1 = 0.55 * ds1 + 0.45 * (dr1 / 20.0)
+            use1 = sc1 < sc0
+            score_map = np.where(use1, sc1, sc0).astype(np.float32)
+            d_rgb = np.where(use1, dr1, dr0).astype(np.float32)
+            d_s0 = np.where(use1, ds1, ds0).astype(np.float32)
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.where(use1[..., None], bg_rgb_list[1], bg_rgb_list[0])
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.where(use1[None, ...], bg_e_list[1], bg_e_list[0])
+        elif len(candidates_d) == 1:
+            d_rgb, d_s0 = candidates_d[0]
+            score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = bg_rgb_list[0]
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = bg_e_list[0]
         else:
-            ring_rgb = None
-            ring_e = None
-        if ring_rgb is not None:
-            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_rgb, axis=1, keepdims=True)
-            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_e, axis=2, keepdims=True)
-        else:
+            d_rgb, d_s0 = _side_diff(fallback_rgb[None, None, :], fallback_e[:, None, None])
+            score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
             loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = fallback_rgb
             loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = fallback_e[:, None, None]
-
-        cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
-        bg_box_u8 = np.clip(loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1], 0, 255).astype(np.uint8)
-        d_rgb = shadow_free_diff(cur_box, bg_box_u8)
-        d_s0 = (
-            np.abs(e_side[:, v0 : v1 + 1, u0 : u1 + 1] - loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1])
-            / self.np_stage0.sigma_ch
-        ).mean(axis=0)
-        score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
 
         box_p75 = float(np.percentile(score_map, 75))
         # 하단 몸통 중앙부 vs 좌/우 링 대비: 팝콘통 등 대형 물체 내부 부분 크롭 차단
@@ -2409,9 +2429,9 @@ class Stage0CupClassifier:
         peak = float(np.percentile(score_map, 95))
         if peak < 0.12:
             return None
-        # 상한(2.2)을 두어 고대비 빨간 컵 몸통 때문에 흰 뚜껑이 잘리는 현상과 과도한 배경 침입을 동시 방지
-        thr = min(2.2, max(0.12, 0.25 * peak))
-        m_box = (score_map >= thr) & ((d_s0 >= 0.18) | (d_rgb >= 6.0))
+        # 상한(2.0)을 두어 고대비 빨간 컵 몸통 때문에 흰 뚜껑이 잘리는 현상과 과도한 배경 침입을 동시 방지
+        thr = min(2.0, max(0.12, 0.22 * peak))
+        m_box = (score_map >= thr) & ((d_s0 >= 0.16) | (d_rgb >= 6.0))
         m_open = cv2.morphologyEx(m_box.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
         if not m_open.any():
             m_open = m_box.astype(np.uint8)
@@ -2422,13 +2442,22 @@ class Stage0CupClassifier:
         if int(stats_cc[best_j, cv2.CC_STAT_AREA]) < self.cfg.min_fg_area_s0:
             return None
         blob_box = lab_cc == best_j
-        # 상단 빨대/뚜껑 등 얇은 돌출부 복원
+        # 흰 배경 위 흰 로고·뚜껑 때문에 수직 분리된 동일 컵 조각(주 몸통과 수평 정렬된 경우만) 통합
+        _, bx = np.nonzero(blob_box)
+        bx0, bx1 = max(0, int(bx.min()) - 4), min(w - 1, int(bx.max()) + 4)
+        for j in range(1, n_cc):
+            if j == best_j or int(stats_cc[j, cv2.CC_STAT_AREA]) < 12:
+                continue
+            jx = int(stats_cc[j, cv2.CC_STAT_LEFT]) + int(stats_cc[j, cv2.CC_STAT_WIDTH]) // 2
+            if bx0 <= jx <= bx1:
+                blob_box |= lab_cc == j
+        # 몸통 내부 구멍 수평 채움(흰 배경 위 컵 내부 흰 캐릭터 구멍 방지) 후 상단 얇은 빨대·돌출부 복원
         near_box = cv2.dilate(blob_box.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-        full_box = blob_box | (m_box & near_box)
+        full_box = _fill_row_spans(blob_box) | (m_box & near_box)
         obj_s = np.zeros((64, 64), dtype=bool)
         obj_s[v0 : v1 + 1, u0 : u1 + 1] = full_box
 
-        filled_area = int(_fill_row_spans(obj_s).sum())
+        filled_area = int(obj_s.sum())
         ys, xs = np.nonzero(obj_s)
         if ys.size == 0:
             return None

@@ -836,6 +836,41 @@ class TestStage0CupClassifier(unittest.TestCase):
         p_hc = clf.predict_bg_free(hand_can)[0]
         self.assertFalse(p_hc.is_cup, msg=f"hand+can fusion falsely accepted as cup: {p_hc}, dbg={clf.last_debug}")
 
+    def test_cross_background_bilateral_ring_and_interior_fill_invariance(self) -> None:
+        """흰 폼보드 등록 컵이 좌(어두운 책상)·우(파란 파워서플라이) 이질 배경으로 바뀌어도 재등록 없이 판별됨을 검증."""
+        # 배경 1: 균일 흰 폼보드 + 녹색 벨트
+        bg_white = np.full((128, 128, 3), (235, 236, 238), dtype=np.uint8)
+        bg_white[102:128, :] = (38, 74, 60)
+
+        # 배경 2: 좌측 어두운 회색 책상 + 우측 선명한 파란 파워서플라이 (극단적 좌/우 이질 배경)
+        bg_split = np.full((128, 128, 3), (62, 66, 70), dtype=np.uint8)
+        bg_split[:102, 64:] = (28, 86, 195)
+        bg_split[102:128, :] = (32, 58, 48)
+
+        def _draw_logo_cup(canvas: np.ndarray) -> np.ndarray:
+            img = canvas.copy()
+            img[44:112, 42:86] = (205, 26, 30)      # 빨간 몸통
+            img[62:86, 52:76] = (238, 238, 240)     # 가운데 흰 캐릭터 로고 (흰 배경과 동일 색!)
+            img[30:44, 40:88] = (238, 240, 242)     # 흰 뚜껑
+            img[10:30, 62:66] = (22, 22, 26)        # 검은 빨대
+            return img
+
+        # 1) 흰 폼보드에서만 등록 -> 이질 배경(어두운 책상+파란 장비)에서 재등록 없이 즉시 판별!
+        clf_w2d = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_w2d.enroll_class("paper_cup_with_lid", [_draw_logo_cup(bg_white)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_d = clf_w2d.predict(_draw_logo_cup(bg_split))
+        self.assertTrue(p_d.is_cup, msg=f"white->split transfer failed: {p_d}, dbg={clf_w2d.last_debug}")
+        self.assertEqual(p_d.status, "paper_cup_with_lid")
+        self.assertFalse(clf_w2d.predict(bg_split).is_cup)
+
+        # 2) 반대로 이질 배경에서만 등록 -> 흰 폼보드에서 재등록 없이 즉시 판별!
+        clf_d2w = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_d2w.enroll_class("paper_cup_with_lid", [_draw_logo_cup(bg_split)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_w = clf_d2w.predict(_draw_logo_cup(bg_white))
+        self.assertTrue(p_w.is_cup, msg=f"split->white transfer failed: {p_w}, dbg={clf_d2w.last_debug}")
+        self.assertEqual(p_w.status, "paper_cup_with_lid")
+        self.assertFalse(clf_d2w.predict(bg_white).is_cup)
+
 
 if __name__ == "__main__":
     unittest.main()
