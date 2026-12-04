@@ -118,6 +118,6 @@ vision_runtime:
     fps: 30
     bg_free: true           # Option A 순수 배경 무관 공명 (로봇팔 이동 대응, 빈 화면 기억 불필요)
     bank: "robot_state/memory/arm_bank.npz"
-    ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
+    ref_center_norm: [0.675, 0.196]  # 2026-12-04 실기 암캠 ROI([0.36, 0.00, 0.99, 0.39]) 중심 실측 반영
     max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
 
