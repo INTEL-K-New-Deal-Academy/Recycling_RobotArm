@@ -99,8 +99,8 @@ class AdaptiveHookConfig:
     empty_load_baseline: float = 0.0
     # `check_lid` 도착 후 암캠 StableVoter(n=3) 신선 프레임 확정 대기 (초)
     lid_check_wait_sec: float = 0.65
-    # True(거름망 모드): 고정 판자 통과(`board_start`→`board_end`)를 생략하고 걸쇠 해제 후 바로 거름망 쏟기로 이동
-    skip_board: bool = False
+    # True(거름망 모드, 12/4 회의 #96/#98 기본값): 판자 통과를 생략하고 걸쇠 해제 후 바로 거름망 쏟기로 이동
+    skip_board: bool = True
 
 
 class WeightCompRLS:
@@ -775,7 +775,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--slow", action="store_true", help="처음 실기 시험 시 느린 안전 속도(--slow)")
     ap.add_argument("--manual-check", action="store_true", help="암캠 대신 터미널 y/n으로 뚜껑 성공 여부 확인")
     ap.add_argument("--arm-cam", action="store_true", help="암캠(:8766 GET /cup)으로 뚜껑 제거 자동 판정")
-    ap.add_argument("--no-board", action="store_true", help="거름망 모드: 판자 통과 생략, 걸쇠 해제 후 바로 쏟기")
+    ap.add_argument("--no-board", action="store_true", help="(기본값, 호환용) 거름망 모드: 판자 통과 생략")
+    ap.add_argument("--with-board", action="store_true", help="구형 고정 판자 통과(board_start→board_end) 모드 사용")
     ap.add_argument("--loop", action="store_true", help="cam1(:8765) 감시 + (선택 Pi 벨트) 연속 통합 루프 실행")
     ap.add_argument("--pi-host", default="", help="실제 Pi 벨트 제어 호스트 IP (비우면 벨트 로그 시뮬)")
     ap.add_argument("--pi-port", type=int, default=8000, help="Pi 패널 포트 (기본 8000)")
@@ -801,7 +802,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rls_path.unlink()
         print("RLS 무게 보정 기억 초기화(스냅백) 완료.")
 
-    cfg = AdaptiveHookConfig(skip_board=bool(args.no_board))
+    cfg = AdaptiveHookConfig(skip_board=(not bool(args.with_board)))
     with CupArm.from_config(port=args.port, slow=args.slow) as arm:
         ctrl = AdaptiveHookController(arm, rls_path=rls_path, cfg=cfg)
         if args.calibrate_empty:
