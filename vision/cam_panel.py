@@ -1005,9 +1005,10 @@ main{display:grid;grid-template-columns:minmax(0,2fr) minmax(270px,1fr);gap:14px
 .card{background:var(--card);border-radius:12px;padding:14px 16px}
 h2{font-size:14px;margin:0 0 10px;color:var(--dim);font-weight:600}
 img{width:100%;border-radius:8px;display:block;background:#000}
-.big{font-size:24px;font-weight:700;margin:2px 0 6px}
-.row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #262c35;font-size:13px}
+.big{font-size:20px;font-weight:700;margin:2px 0 6px;height:28px;line-height:28px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #262c35;font-size:13px;font-variant-numeric:tabular-nums}
 .dim{color:var(--dim);font-size:12px}
+.msg{min-height:18px;line-height:18px;margin-top:4px}
 button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:7px 11px;cursor:pointer;font-size:12px}
 button.active{background:var(--ok);color:#09110c;font-weight:700}
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
@@ -1044,17 +1045,21 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
 <h2 style="margin:0">② 인식 · 실시간 학습</h2><span id="cupBadge"></span></div>
 <div class="big" id="label">-</div>
-<div id="recog"></div>
+<div id="recog">
+<div class="row"><span class="dim">뚜껑</span><span id="rLid">-</span></div>
+<div class="row"><span class="dim">확신</span><span id="rConf">-</span></div>
+<div class="row"><span class="dim">지연</span><span id="rLat">-</span></div></div>
 <div class="sec">
 <div class="bar" style="margin-top:0">
 <button class="btn-lid" id="btnLid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
 <button class="btn-nolid" id="btnNoLid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
 <button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (파지 O)</button>
 <button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님</button></div>
-<div id="slotInfo" class="dim" style="margin-top:6px"></div>
-<div id="learnInfo" class="dim"></div></div>
+<div id="slotInfo" class="dim msg"></div>
+<div id="learnInfo" class="dim msg"></div></div>
 <div class="bar"><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button><button onclick="setRoi(null)">구역 해제</button></div>
-<div class="dim" id="roiInfo" style="margin-top:4px"></div>
+<div class="dim msg" id="roiInfo"></div>
+<div class="dim msg" id="rHint"></div>
 <details><summary>⚙ 고급 설정 (덮어쓰기 · 배경 모드)</summary>
 <label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:8px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기</label>
 <div class="bar"><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: ON</button>
@@ -1113,9 +1118,11 @@ rb.textContent=isRec?`■ 중지 (${s.rec_frames}f)`:'● 녹화';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
 document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`저장됨: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
-document.getElementById('label').textContent=r.label||r.state;
-let h='';if(r.label){h+=(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('지연',r.latency_ms+' ms')}
-if(r.hint)h+=`<div class="dim" style="margin-top:4px">${escHtml(r.hint)}</div>`;document.getElementById('recog').innerHTML=h;
+document.getElementById('label').textContent=r.label||r.state||'-';
+document.getElementById('rLid').textContent=r.lid||'-';
+document.getElementById('rConf').textContent=(r.confidence!=null&&r.label)?String(r.confidence):'-';
+document.getElementById('rLat').textContent=(r.latency_ms!=null&&r.label)?(r.latency_ms+' ms'):'-';
+document.getElementById('rHint').textContent=r.hint||'';
 const sc=s.slot_counts||{};const ks=Object.keys(sc);
 document.getElementById('slotInfo').textContent=ks.length?('기억: '+ks.map(k=>k==='not_cup_live'?`오답 ${sc[k]}/48`:`${k} ${sc[k]}`).join(' · ')):'등록된 기억 없음';
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
