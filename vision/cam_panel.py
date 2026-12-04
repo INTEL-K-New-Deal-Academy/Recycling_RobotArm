@@ -954,6 +954,11 @@ class Panel:
         with self._clf_lock:
             has_keys = bool(self.clf and self.clf.keys)
             slots = list(self.clf.class_names) if has_keys else []
+            slot_counts = (
+                {n: int(len(self.clf.val_queries[i])) for i, n in enumerate(self.clf.class_names)}
+                if has_keys
+                else {}
+            )
             bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
         return {
             "fps": round(self.fps, 1),
@@ -973,6 +978,7 @@ class Panel:
             "bank": str(self.bank) if has_keys else None,
             "bank_path": str(self.bank),
             "slots": slots,
+            "slot_counts": slot_counts,
             "bg_modes": bg_modes,
             "bg_free": bool(self.bg_free),
         }
@@ -994,67 +1000,75 @@ PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name=
 <title>비전 실시간 패널</title><style>
 :root{--bg:#111418;--card:#1b2027;--fg:#e8ecf1;--dim:#8b95a3;--ok:#3ccf6e;--warn:#f0b429;--bad:#ef5350}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,'Malgun Gothic',sans-serif}
-main{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px;padding:16px}
-@media(max-width:800px){main{grid-template-columns:1fr}}
+main{display:grid;grid-template-columns:minmax(0,2fr) minmax(270px,1fr);gap:14px;padding:14px;max-width:1440px;margin:0 auto}
+@media(max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border-radius:12px;padding:14px 16px}
-h2{font-size:15px;margin:0 0 10px;color:var(--dim);font-weight:600}
+h2{font-size:14px;margin:0 0 10px;color:var(--dim);font-weight:600}
 img{width:100%;border-radius:8px;display:block;background:#000}
-.big{font-size:26px;font-weight:700;margin:4px 0}.row{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #262c35}
-.dim{color:var(--dim);font-size:13px}button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:8px 12px;cursor:pointer;margin-top:10px}
+.big{font-size:24px;font-weight:700;margin:2px 0 6px}
+.row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #262c35;font-size:13px}
+.dim{color:var(--dim);font-size:12px}
+button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:7px 11px;cursor:pointer;font-size:12px}
 button.active{background:var(--ok);color:#09110c;font-weight:700}
-.cam-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
-.cam-bar button{margin-top:0;padding:5px 10px;font-size:13px}
-.cam-bar input{width:54px;background:#111418;color:var(--fg);border:1px solid #354050;border-radius:6px;padding:5px 6px;font-size:13px}
-.err{color:var(--bad);font-size:13px;margin-top:6px}
-.oktxt{color:var(--ok);font-size:13px;margin-top:6px}
-.learn-box{margin-top:12px;padding-top:10px;border-top:1px solid #262c35}
-.learn-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.learn-bar button{margin-top:0;padding:6px 10px;font-size:12px;font-weight:600}
-.btn-lid{background:#1f5e3b}.btn-nolid{background:#1f4b6e}.btn-neg{background:#6e2424}
-pre.json{background:#111418;border:1px solid #262c35;border-radius:8px;padding:8px 10px;font-size:12px;color:#b8c7dc;overflow-x:auto;margin:8px 0 0;line-height:1.4}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
+.bar input{width:48px;background:#111418;color:var(--fg);border:1px solid #354050;border-radius:6px;padding:5px 6px;font-size:12px}
+.err{color:var(--bad);font-size:12px;margin-top:6px}
+.oktxt{color:var(--ok);font-size:12px;margin-top:6px}
+.sec{margin-top:12px;padding-top:10px;border-top:1px solid #262c35}
+.btn-lid{background:#1f5e3b;font-weight:600}.btn-nolid{background:#1f4b6e;font-weight:600}.btn-neg{background:#6e2424;font-weight:600}
+details{margin-top:10px;border-top:1px solid #262c35;padding-top:8px}
+summary{cursor:pointer;color:var(--dim);font-size:12px;user-select:none}
+pre.json{background:#111418;border:1px solid #262c35;border-radius:8px;padding:8px 10px;font-size:11px;color:#b8c7dc;overflow-x:auto;margin:6px 0 0;line-height:1.35}
 a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
-.side{display:flex;flex-direction:column;gap:16px}.pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px}
+.side{display:flex;flex-direction:column;gap:14px}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:700}
 </style></head><body><main>
-<section class="card"><h2>① 카메라가 보는 것</h2><img id="cam_img" src="/stream" alt="비전 카메라 실시간 화면" style="cursor:crosshair"><div class="dim" id="cam" style="margin-top:6px"></div>
-<div class="cam-bar"><span class="dim">카메라 번호:</span>
-<button class="cbtn" data-idx="0" onclick="switchCam(0)">0</button>
-<button class="cbtn" data-idx="1" onclick="switchCam(1)">1</button>
-<button class="cbtn" data-idx="2" onclick="switchCam(2)">2</button>
-<button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
-<button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
-<input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
-<button id="retBtn" onclick="toggleRetina()" style="margin-left:auto">👁 AI 망막 뷰 (20ch): OFF</button>
-<button id="recBtn" onclick="toggleRec()">● 녹화 시작 (15fps)</button></div>
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+<h2 style="margin:0">① 실시간 카메라</h2><span class="dim" id="cam"></span></div>
+<img id="cam_img" src="/stream" alt="비전 카메라 실시간 화면" style="cursor:crosshair">
+<div class="bar">
+<span class="dim">카메라 #</span><input id="camNum" type="number" min="0" max="15" value="0">
+<button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
+<button id="retBtn" onclick="toggleRetina()" style="margin-left:auto">👁 AI 망막 뷰: OFF</button>
+<button id="recBtn" onclick="toggleRec()">● 녹화</button></div>
 <div class="dim" id="recInfo" style="margin-top:4px"></div>
 <div class="err" id="camErr"></div>
-<div id="retBox" style="display:none;margin-top:12px;padding-top:10px;border-top:1px solid #262c35">
+<div id="retBox" class="sec" style="display:none">
 <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">
-<span style="font-size:13px;font-weight:600">👁 AI 인공 망막 시점 (Stage 0 · 20채널 64×64)</span>
-<span class="dim">DoG 4ch · V1 Gabor 8ch · 색대립 4ch · 광택/투명 4ch</span></div>
-<img id="retImg" alt="AI 인공 망막 20채널 실시간 뷰" style="max-width:440px;margin:0 auto;border:1px solid #262c35"></div></section>
+<span style="font-size:13px;font-weight:600">👁 AI 인공 망막 시점 (Stage 0 · 20ch)</span>
+<span class="dim">DoG 4 · V1 Gabor 8 · 색대립 4 · 광택/투명 4</span></div>
+<img id="retImg" alt="AI 인공 망막 20채널 실시간 뷰" style="max-width:420px;margin:0 auto;border:1px solid #262c35"></div></section>
 <div class="side">
-<section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
-<div><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: OFF</button> <button onclick="fetch('/bg',{method:'POST'})">빈 화면 새로 기억 (24장)</button> <button onclick="addBgMode()">+ 이 화면도 빈 화면 추가</button></div>
-<div class="dim" id="bgInfo"></div>
-<div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
-<div class="dim" id="roiInfo"></div>
-<div class="learn-box"><div class="dim">실시간 1클릭 학습 (패널 끄지 않고 즉시 반영)</div>
-<div class="learn-bar" id="learnBar">
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+<h2 style="margin:0">② 인식 · 실시간 학습</h2><span id="cupBadge"></span></div>
+<div class="big" id="label">-</div>
+<div id="recog"></div>
+<div class="sec">
+<div class="bar" style="margin-top:0">
 <button class="btn-lid" id="btnLid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
 <button class="btn-nolid" id="btnNoLid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
 <button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (파지 O)</button>
-<button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님 (오답)</button></div>
-<label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기 (체크 안 하면 추가 학습)</label>
-<div id="learnInfo" class="dim"></div></div></section>
-<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
-<div id="cupBadge" style="margin-bottom:6px"></div><div id="cupRows"></div><pre class="json" id="cupJson">{}</pre></section>
+<button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님</button></div>
+<div id="slotInfo" class="dim" style="margin-top:6px"></div>
+<div id="learnInfo" class="dim"></div></div>
+<div class="bar"><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button><button onclick="setRoi(null)">구역 해제</button></div>
+<div class="dim" id="roiInfo" style="margin-top:4px"></div>
+<details><summary>⚙ 고급 설정 (덮어쓰기 · 배경 모드)</summary>
+<label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:8px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기</label>
+<div class="bar"><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: ON</button>
+<button onclick="fetch('/bg',{method:'POST'})">빈 화면 기억</button></div>
+<div class="dim" id="bgInfo" style="margin-top:4px"></div></details></section>
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+<h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
+<div id="cupRows"></div>
+<details><summary>원본 JSON 보기</summary><pre class="json" id="cupJson">{}</pre></details></section>
 </div></main><script>
 function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function row(k,v){return `<div class="row"><span class="dim">${escHtml(k)}</span><span>${escHtml(v)}</span></div>`}
-let lastCamIdx=null;
-let isRec=false;
-let isBgFree=false;
-let enrollBusy=false;
+let lastCamIdx=null,isRec=false,isBgFree=false,enrollBusy=false;
 let showRetina=false,retTimer=null,retLoading=false;
 function refreshRetina(){if(!showRetina||retLoading)return;retLoading=true;
 const img=document.getElementById('retImg'),tmp=new Image();
@@ -1063,7 +1077,7 @@ tmp.onerror=()=>{retLoading=false;};
 tmp.src='/retina.jpg?t='+Date.now();}
 function toggleRetina(){showRetina=!showRetina;
 const btn=document.getElementById('retBtn'),box=document.getElementById('retBox');
-btn.textContent=showRetina?'👁 AI 망막 뷰 (20ch): ON':'👁 AI 망막 뷰 (20ch): OFF';
+btn.textContent=showRetina?'👁 AI 망막 뷰: ON':'👁 AI 망막 뷰: OFF';
 btn.classList.toggle('active',showRetina);box.style.display=showRetina?'block':'none';
 if(showRetina){refreshRetina();if(!retTimer)retTimer=setInterval(refreshRetina,120);}
 else if(retTimer){clearInterval(retTimer);retTimer=null;retLoading=false;}}
@@ -1071,15 +1085,12 @@ async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Co
 async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
 const d=await res.json();
-el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A) 전환됨 — 빈 화면 없이 즉시 컵 탐지·학습':'✓ 하이브리드(Option B) 전환됨 — 배경 차분 + 드리프트 자동 공명 구제'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
-async function addBgMode(){const el=document.getElementById('bgInfo');
-try{const res=await fetch('/bg-add',{method:'POST'});const d=await res.json();
-el.textContent=res.ok?`✓ 빈 화면 배경 상태 추가됨 (${d.bg_modes}/${d.max_bg_modes}개 기억 중)`:(d.error||'배경 추가 실패');}catch(e){el.textContent='배경 추가 요청 실패';}}
+el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A)':'✓ 하이브리드(Option B)'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
 async function enrollLive(slot){if(enrollBusy)return;enrollBusy=true;const el=document.getElementById('learnInfo');const rep=!!document.getElementById('repChk').checked;
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ 학습 완료: ${d.label} (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk}) → 즉시 반영됨`;}
+if(res.ok){el.className='oktxt';const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
@@ -1090,36 +1101,36 @@ const isArm=s.role==='arm_cam';
 document.getElementById('btnLid').style.display=isArm?'none':'';
 document.getElementById('btnNoLid').style.display=isArm?'none':'';
 document.getElementById('btnCupOnly').style.display=isArm?'':'none';
-document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님 (오답)';}
-document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
-if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;
-document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
+document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';}
+document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · ROI':'');
+if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
-isRec=!!s.recording;
-isBgFree=!!s.bg_free;
+isRec=!!s.recording;isBgFree=!!s.bg_free;
 const bfb=document.getElementById('bgFreeBtn');
-if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON (Option A)':'배경 무관 공명: OFF (하이브리드)';bfb.classList.toggle('active',isBgFree);}
+if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON':'배경 무관 공명: OFF';bfb.classList.toggle('active',isBgFree);}
 const rb=document.getElementById('recBtn');
-rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · ${Math.round(s.rec_fps||15)}fps)`:'● 녹화 시작 (15fps)';
+rb.textContent=isRec?`■ 중지 (${s.rec_frames}f)`:'● 녹화';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
-document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`마지막 저장: ${s.rec_path}`:'');
+document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`저장됨: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
 document.getElementById('label').textContent=r.label||r.state;
-let h='';if(r.label){h+=row('상태',r.state)+row('종류',r.cup_type)+(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('판별 시간',r.latency_ms+' ms')}
-if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${escHtml(r.hint)}</div>`;document.getElementById('recog').innerHTML=h;
+let h='';if(r.label){h+=(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('지연',r.latency_ms+' ms')}
+if(r.hint)h+=`<div class="dim" style="margin-top:4px">${escHtml(r.hint)}</div>`;document.getElementById('recog').innerHTML=h;
+const sc=s.slot_counts||{};const ks=Object.keys(sc);
+document.getElementById('slotInfo').textContent=ks.length?('기억: '+ks.map(k=>k==='not_cup_live'?`오답 ${sc[k]}/48`:`${k} ${sc[k]}`).join(' · ')):'등록된 기억 없음';
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
-const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기 (3연속 미확정)';
-document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg};font-weight:700">${escHtml(stTxt)}</span>`;
+const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기';
+document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg}">${escHtml(stTxt)}</span>`;
 const cn=c.center_norm?`[${c.center_norm[0]}, ${c.center_norm[1]}]`:'null';
 document.getElementById('cupRows').innerHTML=row('is_cup',String(c.is_cup))+row('has_lid',String(c.has_lid))+row('stable',String(c.stable))+row('seq',String(c.seq))+row('center_norm',cn);
 document.getElementById('cupJson').textContent=JSON.stringify(c,null,2);}catch(e){}}
 let roiPts=null;
-function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 픽업 자리의 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
+function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
 async function setRoi(r){try{const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
 let d={};try{d=await res.json();}catch(_){}
-document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨 (화면 전체)'):(d.error||'구역이 너무 작습니다. 다시 지정하세요');}
-catch(e){document.getElementById('roiInfo').textContent='구역 저장 요청 실패';}finally{roiPts=null;}}
+document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨'):(d.error||'구역이 너무 작습니다');}
+catch(e){document.getElementById('roiInfo').textContent='구역 저장 실패';}finally{roiPts=null;}}
 document.getElementById('cam_img').addEventListener('click',e=>{if(roiPts===null)return;const b=e.target.getBoundingClientRect();
 roiPts.push([(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height]);
 if(roiPts.length===1){document.getElementById('roiInfo').textContent='이제 오른쪽 아래를 클릭하세요';}
