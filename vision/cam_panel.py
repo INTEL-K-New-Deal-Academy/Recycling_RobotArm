@@ -1128,7 +1128,7 @@ def make_handler(panel: Panel):
                                 + jpg
                                 + b"\r\n"
                             )
-                        time.sleep(0.033)
+                        time.sleep(0.06)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
             else:
@@ -1204,7 +1204,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--fps", type=int, default=30, help="카메라 캡처 FPS (기본 30)")
+    ap.add_argument("--fps", type=int, default=15, help="카메라 캡처 FPS (기본 15 — USB 허브 대역폭 절감)")
     ap.add_argument("--bank", default=str(CUP_BANK), help=f"컵 기억 파일 (기본 {CUP_BANK})")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 네트워크의 다른 기기에서도 보기")
     ap.add_argument("--port", type=int, default=8765)
