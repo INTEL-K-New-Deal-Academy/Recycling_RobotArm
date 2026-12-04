@@ -750,6 +750,34 @@ class TestStage0CupClassifier(unittest.TestCase):
         gl = _compute_wall_gloss(tumbler, mask64, 22, 18, 41, 56)
         self.assertGreater(gl, 0.18, msg=f"metallic tumbler gloss too low: {gl}")
 
+    def test_bg_free_color_ood_gate_and_hard_negative_subwindow_harvesting(self) -> None:
+        """52D 순수 색대립 OOD 게이트(베이지 우유팩 차단) + 비컵 1클릭 오탐 부분 윈도우 자동 수확 검증."""
+        bg = np.full((128, 128, 3), (150, 154, 158), dtype=np.uint8)
+        bg[92:128, :] = (40, 74, 62)
+
+        red_cup = bg.copy()
+        red_cup[36:112, 42:86] = (205, 26, 30)
+        red_cup[54:74, 52:76] = (242, 240, 238)
+
+        # 같은 크기·윤곽이지만 베이지색 우유팩 -> 색대립 게이트로 즉시 OTHER_TRASH 차단
+        beige_carton = bg.copy()
+        beige_carton[36:112, 42:86] = (205, 186, 152)
+        beige_carton[54:74, 52:76] = (55, 45, 38)
+
+        clf = Stage0CupClassifier()
+        clf.enroll_class("paper_cup_no_lid", [red_cup], cup_type="paper_cup", is_cup=True, has_lid=False)
+        self.assertEqual(clf.predict_bg_free(red_cup)[0].status, "paper_cup_no_lid")
+        self.assertFalse(clf.predict_bg_free(beige_carton)[0].is_cup)
+
+        # 비슷한 빨간 코카콜라 캔 1클릭 오답 학습 -> 오탐 부분 윈도우까지 수확해 즉시 차단, 원본 컵 유지
+        red_can = bg.copy()
+        red_can[42:112, 46:82] = (195, 24, 28)
+        red_can[36:43, 46:82] = (178, 182, 186)
+        red_can[52:96, 62:68] = (246, 246, 248)
+        clf.enroll_class("not_cup_live", [red_can], cup_type="OTHER_TRASH", is_cup=False)
+        self.assertFalse(clf.predict_bg_free(red_can)[0].is_cup)
+        self.assertEqual(clf.predict_bg_free(red_cup)[0].status, "paper_cup_no_lid")
+
 
 if __name__ == "__main__":
     unittest.main()

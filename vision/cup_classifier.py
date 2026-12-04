@@ -105,6 +105,7 @@ class CupClassifierConfig:
     bg_free_coarse_thresh: float = 0.56  # Coarse 260D 슬라이딩 공명 후보 채택 하한
     bg_free_u_threshold: float = 0.28  # Fine 272D/rect_260 배경 무관 ART 경계도 상한
     bg_free_sil_threshold: float = 0.38  # 배경 무관 국소 테두리 링 마스크 실루엣 ART 경계도 상한
+    bg_free_color_threshold: float = 0.30  # 배경 무관 52D 색대립(R-G/B-Y) OOD 상한 (다른 색 우유팩·노란 테이프 즉시 차단)
     bg_free_ring_contrast_min: float = 0.14  # 국소 테두리 링 대비 최소 전경 대비(빈 배경·대형 물체 부분 크롭 차단)
     enable_resnet_fallback: bool = False
     fallback_margin_threshold: float = 0.025
@@ -1474,27 +1475,58 @@ class Stage0CupClassifier:
 
         for idx, s_rgb in enumerate(side_frames_rgb):
             t_rgb = None if top_frames_rgb is None else top_frames_rgb[idx]
+            harvested_descs: List[Dict[str, Any]] = []
+            # 비컵(오답) 1클릭 학습 시 현재 화면에서 컵으로 오탐(is_cup=True) 중인 부분 윈도우(예: 나란히 놓인 콜라캔·우유팩)를
+            # 정확히 수확해 not_cup 슬롯에 직접 등록하면 다음 프레임부터 1-NN으로 즉시 차단된다.
+            if (not is_cup) and (self.bg_side is None or self.bg_e_side is None) and self.keys:
+                s128_hn = self._prep_rgb128(s_rgb)
+                e_hn, _, _, _ = self._run_stage0_pair(s128_hn, None)
+                hits_hn = self._scan_resonance_candidates(e_hn, max_candidates=4)
+                for _, box_hn, _ in hits_hn:
+                    ring_hn = self._local_ring_mask_and_bg(s128_hn, e_hn, box_hn)
+                    if ring_hn is None:
+                        continue
+                    obj_hn, ref_hn, cxy_hn, area_hn, lbg_hn, lbe_hn, rc_hn = ring_hn
+                    t_hn = self.np_stage0.group_transient(e_hn, lbe_hn)
+                    d_hn = self._build_descriptor_from_blob(
+                        s128=s128_hn,
+                        e_side=e_hn,
+                        t_side=t_hn,
+                        obj_s=obj_hn,
+                        box_s=ref_hn,
+                        center_xy=cxy_hn,
+                        area_s=area_hn,
+                        bg_rgb128=lbg_hn,
+                        bg_e64=lbe_hn,
+                    )
+                    if d_hn.get("vec") is not None:
+                        p_hn = self._classify_descriptor_bg_free(d_hn, t0=0.0, ring_contrast=rc_hn, update_debug=False)
+                        if p_hn.is_cup:
+                            harvested_descs.append(d_hn)
+
             desc = self.extract_descriptor(s_rgb, t_rgb, update_background=False)
-            if desc["empty"] or desc["vec"] is None:
-                continue
-            v = desc["vec"]
-            r260 = desc.get("rect_260")
-            if r260 is None:
-                r260 = _l2_normalize_np(v[:260])
-            vecs_orig.append(v)
-            vecs.append(v)
-            rects.append(r260)
-            if self.cfg.enroll_hflip_aug and desc.get("vec_hflip") is not None:
-                vf = desc["vec_hflip"]
-                if float(np.dot(v, vf)) < 0.995:
-                    vecs.append(vf)
-                    rf = desc.get("rect_260_hflip")
-                    rects.append(_l2_normalize_np(vf[:260]) if rf is None else rf)
-            areas_s.append(int(desc["area_side"]))
-            widths_s.append(int(desc["width_side"]))
-            heights_s.append(int(desc["height_side"]))
-            areas_t.append(int(desc["area_top"]))
-            glosses.append(float(desc.get("gloss_score", 0.0)))
+            if not desc["empty"] and desc["vec"] is not None:
+                harvested_descs.append(desc)
+
+            for d_cur in harvested_descs:
+                v = d_cur["vec"]
+                r260 = d_cur.get("rect_260")
+                if r260 is None:
+                    r260 = _l2_normalize_np(v[:260])
+                vecs_orig.append(v)
+                vecs.append(v)
+                rects.append(r260)
+                if self.cfg.enroll_hflip_aug and d_cur.get("vec_hflip") is not None:
+                    vf = d_cur["vec_hflip"]
+                    if float(np.dot(v, vf)) < 0.995:
+                        vecs.append(vf)
+                        rf = d_cur.get("rect_260_hflip")
+                        rects.append(_l2_normalize_np(vf[:260]) if rf is None else rf)
+                areas_s.append(int(d_cur["area_side"]))
+                widths_s.append(int(d_cur["width_side"]))
+                heights_s.append(int(d_cur["height_side"]))
+                areas_t.append(int(d_cur["area_top"]))
+                glosses.append(float(d_cur.get("gloss_score", 0.0)))
 
         if not vecs:
             raise RuntimeError(f"'{label}' 예시들에서 전경 물체를 찾지 못했습니다. 배경 설정을 확인하세요.")
@@ -2331,19 +2363,14 @@ class Stage0CupClassifier:
         best_cup_raw_score = float(scores[best_cup_raw_idx])
         best_cup_raw_ex = float(ex_max[best_cup_raw_idx])
 
-        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 이물질이 섞인 슬롯의 평균 key 희석 방지용 순수 1-NN 비교)
+        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 크기의 이물질이 섞인 오답 슬롯에 크기 패널티 미적용)
         if neg_indices:
             best_neg_idx = max(neg_indices, key=lambda i: float(ex_max[i]))
             neg_nm = self.class_names[best_neg_idx]
-            neg_st = self.slot_size_stats.get(neg_nm)
-            neg_size_ok = True
-            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
-                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
-                    neg_size_ok = False
-            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
+            req_margin = self.cfg.negative_slot_margin
             if (
-                float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
-                or float(ex_max[best_neg_idx]) >= best_cup_raw_ex + req_margin
+                float(ex_max[best_neg_idx]) >= best_cup_raw_ex
+                or float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
             ):
                 neg_ex_val = float(ex_max[best_neg_idx])
                 if update_debug:
@@ -2439,6 +2466,30 @@ class Stage0CupClassifier:
         u_sil = float(max(0.0, 1.0 - float((vq_sil @ q_sil).max())))
         shape_ood = u_sil >= self.cfg.bg_free_sil_threshold
 
+        # 52D 순수 색대립(R-G/B-Y) OOD 게이트: 흑백 윤곽이 비슷한 다른 색 물체(베이지 우유팩·노란 테이프 등) 즉시 차단
+        color_ood = False
+        u_color = 0.0
+        if not bool(meta.get("is_transparent", False)):
+            vq_all = self.val_queries[top1_idx]
+            vq_col_raw = np.concatenate(
+                [vq_all[:, :240].reshape(-1, 12, 20)[:, :, 12:16].reshape(-1, 48), vq_all[:, 240:260][:, 12:16]],
+                axis=1,
+            )
+            slot_col_energy = float(np.linalg.norm(vq_col_raw, axis=1).mean())
+            if slot_col_energy >= 0.05:
+                q_col_raw = np.concatenate(
+                    [desc["vec"][:240].reshape(12, 20)[:, 12:16].reshape(-1), desc["vec"][240:260][12:16]],
+                    axis=0,
+                )
+                if float(np.linalg.norm(q_col_raw)) < 0.02:
+                    u_color = 1.0
+                    color_ood = True
+                else:
+                    q_col = _l2_normalize_np(q_col_raw)
+                    vq_col = _l2_normalize_np(vq_col_raw, axis=-1)
+                    u_color = float(max(0.0, 1.0 - float((vq_col @ q_col).max())))
+                    color_ood = u_color >= self.cfg.bg_free_color_threshold
+
         # V4 금속 광택 게이트 (단일 이상치에 강한 mean_gl 기반 상한으로 금속 캔·텀블러 차단)
         gloss_ood = False
         gloss_val = float(desc.get("gloss_score", 0.0))
@@ -2468,15 +2519,17 @@ class Stage0CupClassifier:
                     "top1_label": selected_label,
                     "u_geom": round(u_geom, 4),
                     "u_sil": round(u_sil, 4),
+                    "u_color": round(u_color, 4),
                     "ring_contrast": round(ring_contrast, 4),
                     "eff_u_thresh": round(eff_u_thresh, 4),
                     "size_ood": bool(size_ood),
                     "shape_ood": bool(shape_ood),
+                    "color_ood": bool(color_ood),
                     "gloss_ood": bool(gloss_ood),
                 }
             )
 
-        if size_ood or shape_ood or gloss_ood or u_geom >= eff_u_thresh:
+        if size_ood or shape_ood or color_ood or gloss_ood or u_geom >= eff_u_thresh:
             return empty_res()
 
         # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 몸통 로고 회전을 무시하고 뚜껑 O/X를 안정 확정
