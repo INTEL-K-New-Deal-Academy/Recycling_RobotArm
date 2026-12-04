@@ -13,7 +13,6 @@ import argparse
 import logging
 import signal
 import sys
-from typing import Optional
 
 from cup_arm import CupArm
 
@@ -36,8 +35,10 @@ STEP_POSES = {
     "board": ["board_start", "board_end"],
     "pour": ["pour_ready", "pour_tilt"],
     "drop": ["paper_bin"],
-    "all": None,                      # 전부
+    "all": None,                      # 위 단계 전부
 }
+# config.yaml 에는 있지만 아직 어느 단계도 쓰지 않는 (제안) 자세 — 실기 실행 전에 저장돼 있지 않아도 된다
+UNUSED_POSES = ["look_cup", "check_lid", "board_bypass"]
 
 
 def parse_steps(text: str) -> list[str]:
@@ -52,10 +53,10 @@ def parse_steps(text: str) -> list[str]:
     return steps
 
 
-def needed_poses(steps: list[str]) -> Optional[list[str]]:
-    """고른 단계에 필요한 자세 key. None = 전부"""
+def needed_poses(steps: list[str]) -> list[str]:
+    """고른 단계에 필요한 자세 key"""
     if "all" in steps:
-        return None
+        steps = [s for s in STEPS if s != "all"]
     keys = ["home"]
     for s in steps:
         keys += [k for k in STEP_POSES[s] if k not in keys]
