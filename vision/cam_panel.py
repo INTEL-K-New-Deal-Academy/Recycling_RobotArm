@@ -37,7 +37,11 @@ RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
-STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)"}
+STATUS_KO = {
+    "EMPTY": "비어 있음",
+    "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)",
+    "cup_present": "컵 있음 (파지 확인)",
+}
 
 
 def _unknown_cup(seq: int = 0) -> dict:
@@ -685,6 +689,7 @@ class Panel:
         presets = {
             "paper_cup_with_lid": ("paper_cup_with_lid", "paper_cup", True, False, True),
             "paper_cup_no_lid": ("paper_cup_no_lid", "paper_cup", True, False, False),
+            "cup_present": ("cup_present", "paper_cup", True, False, None),
             "clear_pet_with_lid": ("clear_pet_with_lid", "clear_pet", True, True, True),
             "clear_pet_no_lid": ("clear_pet_no_lid", "clear_pet", True, True, False),
             "not_cup": ("not_cup_live", "OTHER_TRASH", False, False, None),
@@ -1015,10 +1020,11 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
 <div class="dim" id="roiInfo"></div>
 <div class="learn-box"><div class="dim">실시간 1클릭 학습 (패널 끄지 않고 즉시 반영)</div>
-<div class="learn-bar">
-<button class="btn-lid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
-<button class="btn-nolid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
-<button class="btn-neg" onclick="enrollLive('not_cup')">✕ 컵 아님 (오답)</button></div>
+<div class="learn-bar" id="learnBar">
+<button class="btn-lid" id="btnLid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
+<button class="btn-nolid" id="btnNoLid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
+<button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (파지 O)</button>
+<button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님 (오답)</button></div>
 <label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기 (체크 안 하면 추가 학습)</label>
 <div id="learnInfo" class="dim"></div></div></section>
 <section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
@@ -1048,7 +1054,12 @@ async function switchCam(idx){const el=document.getElementById('camErr');el.text
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
 const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 실패');}catch(e){el.textContent='카메라 전환 요청 실패';}}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{};
-if(s.role)document.title=`[${s.role}] 비전 실시간 패널`;
+if(s.role){document.title=`[${s.role}] 비전 실시간 패널`;
+const isArm=s.role==='arm_cam';
+document.getElementById('btnLid').style.display=isArm?'none':'';
+document.getElementById('btnNoLid').style.display=isArm?'none':'';
+document.getElementById('btnCupOnly').style.display=isArm?'':'none';
+document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님 (오답)';}
 document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
 if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;
 document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
