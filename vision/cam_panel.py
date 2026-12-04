@@ -32,7 +32,7 @@ import numpy as np
 STATUS = Path("robot_state/arm_status.json")
 CUP_BANK = Path("robot_state/memory/cup_bank.npz")
 RECORD_DIR = Path("raw_data/recordings")
-RECORD_FPS = 10.0
+RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
@@ -961,7 +961,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
 <button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
 <input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
-<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (10fps)</button></div>
+<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (15fps)</button></div>
 <div class="dim" id="recInfo" style="margin-top:4px"></div>
 <div class="err" id="camErr"></div></section>
 <div class="side">
@@ -1011,7 +1011,7 @@ isBgFree=!!s.bg_free;
 const bfb=document.getElementById('bgFreeBtn');
 if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON (Option A)':'배경 무관 공명: OFF (하이브리드)';bfb.classList.toggle('active',isBgFree);}
 const rb=document.getElementById('recBtn');
-rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · 10fps)`:'● 녹화 시작 (10fps)';
+rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · ${Math.round(s.rec_fps||15)}fps)`:'● 녹화 시작 (15fps)';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
 document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`마지막 저장: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
