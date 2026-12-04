@@ -4,9 +4,10 @@
 
 핵심 동작 원리 (빈 컵 티칭 기준 `poses.json` → 팥·음료 등 무게가 달라져도 자동 적응)
   1. `lift_cup` 도달 직후 어깨(2)·팔꿈치(3)·손목피치(4)의 **서보 처짐(`목표각 - 실제각`)**과
-     **모터 부하(`Present_Load`, 레지스터 60)**를 읽어 **무게 지수 `w`**를 0.2초 만에 측정한다.
+     **모터 부하(`Present_Load`, 레지스터 60)**를 다중 샘플 평균으로 읽어 **무게 지수 `w`**를 측정한다.
   2. 온라인 최소자승법(`WeightCompRLS`, `robot_state/memory/hook_rls.json`)으로 무게 `w`에 필요한
      걸쇠·판자 높이 보상각 `Δθ(w) = θ0 + k·w` (안전 상한 `±6°`)를 미리 계산해 적용한다.
+     (`+Δθ` = SO-101 기구학 기준 컵 수평을 유지하며 `+Z` 수직 상승)
   3. `remove_lid → pass_board` 직후 `check_lid` 자세에서 **암캠(`:8766` `GET /cup`의 `has_lid`)**
      또는 `--manual-check`로 뚜껑 제거 성공 여부를 판정한다:
        - 성공(`has_lid == False`): 이번 `(w, Δθ)`를 RLS 메모리에 강화 저장 → 바로 `pour → drop → home`.
@@ -14,18 +15,21 @@
          최대 3회 시행착오 재시도 → 성공한 `(w, Δθ)`를 RLS에 즉시 학습해 다음부터 첫 시도 성공!
 
 실행 예시:
-  python -m vision.adaptive_hook --port fake                     # 가상 팔로 무거운 컵 시행착오 학습 검증
+  python -m vision.adaptive_hook --port fake                        # 가상 팔로 무거운 컵 시행착오 학습 검증
+  python -m vision.adaptive_hook --port COM4 --slow --calibrate-empty  # 빈 컵 영점(기준선) 보정
   python -m vision.adaptive_hook --port COM4 --slow --manual-check  # 실기(암캠 미등록 시 y/n 확인으로 팥 무게 학습)
-  python -m vision.adaptive_hook --port COM4 --arm-cam           # 실기 + 암캠(:8766) 완전 자동 폐루프
+  python -m vision.adaptive_hook --port COM4 --arm-cam              # 실기 + 암캠(:8766) 완전 자동 폐루프
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
+import signal
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -36,8 +40,21 @@ from vision.dtra_skills import ARM_JOINTS, TICKS_TO_DEG, ensure_arm_on_path, pla
 log = logging.getLogger("vision.adaptive_hook")
 
 DEFAULT_HOOK_RLS_PATH = Path("robot_state/memory/hook_rls.json")
+ARM_STATUS_PATH = Path("robot_state/arm_status.json")
 LIFT_JOINTS: Tuple[int, ...] = (2, 3, 4)  # 어깨(2), 팔꿈치(3), 손목피치(4) — 중력 처짐 주요 관절
 HOOK_COMP_POSES: Tuple[str, ...] = ("hook_engage", "hook_pull", "board_start", "board_end")
+
+
+def _write_arm_status(moving: bool, skill: str = "adaptive_hook") -> None:
+    """`arm_cam` 패널이 팔 이동 중 판별을 일시 정지·리셋할 수 있도록 상태를 원자적으로 기록한다."""
+    try:
+        ARM_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"skill": skill, "moving": bool(moving), "ts": round(time.time(), 3)}
+        tmp = ARM_STATUS_PATH.with_name(f"{ARM_STATUS_PATH.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, ARM_STATUS_PATH)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @dataclass
@@ -47,6 +64,7 @@ class WeightReading:
     weight_index: float  # 0.0(빈 컵 기준) ~ 1.5+(무거운 컵)
     sag_deg: Dict[int, float]  # 관절별 (목표각 - 실제각), 도
     load_raw: Dict[int, float]  # 관절별 Present_Load 크기 (0~1000)
+    sensor_ok: bool = True  # False면 센서 읽기 실패 — RLS 학습에 반영하지 않음
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -56,34 +74,40 @@ class WeightReading:
 class AdaptiveHookConfig:
     max_corr_deg: float = 6.0  # 티칭 각도 대비 최대 허용 보정각 (±6° 안전 가드)
     forget: float = 0.95  # RLS 망각 계수 λ
-    init_cov: float = 4.0  # 초기 공분산 크기 (3~5회 시행착오로 빠르게 수렴)
+    init_cov: float = 4.0  # 기울기 k 초기 공분산 크기 (3~5회 시행착오로 빠르게 수렴)
+    init_intercept_cov: float = 0.15  # 절편 θ0은 0 근처 좁은 사전분산 (무거운 컵 학습이 빈 컵 오프셋을 오염시키지 않게)
     max_cov_trace: float = 25.0  # 공분산 폭주(Windup) 방지 상한
-    settle_measure_sec: float = 0.05  # `lift_cup` 정지 직후 무게·처짐 측정 안정화 대기 (50 ms 초고속)
+    settle_measure_sec: float = 0.20  # `lift_cup` 정지 직후 잔여 진동 감쇠 대기 (200 ms)
+    weight_samples: int = 5  # 무게·처짐 다중 샘플 평균 횟수 (단발 노이즈 제거)
+    weight_sample_interval_sec: float = 0.02  # 샘플 간격 (20 ms)
     use_bspline: bool = True  # DTRA 단조 3차 B-스플라인(오버슈트 0)으로 연속 자세를 멈춤 없이 부드럽게 통과
-    spline_via_sec: float = 0.20  # B-스플라인 경유점 전송 주기 (초)
+    spline_via_sec: float = 0.25  # B-스플라인 경유점 전송 주기 (초)
     spline_min_leg_sec: float = 0.30  # 구간 최소 시간 (초)
-    spline_time_slack: float = 1.30  # 구간 여유 배수
+    spline_time_slack: float = 1.25  # 구간 여유 배수
     max_retries: int = 3  # 뚜껑 제거 실패 시 시행착오 최대 재시도 횟수
-    # 실패 시 시도할 높이 보정 탐색 스텝(도): 무거워서 처지는 경우가 많아 +2° 먼저 탐색
-    retry_step_offsets_deg: Tuple[float, ...] = (2.0, -2.0, 4.0)
-    # 기본 보정 분배 비율 (어깨 2번 +1.0, 팔꿈치 3번 -0.5, 손목 4번 -0.5 → 컵을 수평 유지하며 위로 들어 올림)
-    joint_lift_ratios: Dict[int, float] = field(default_factory=lambda: {2: 1.0, 3: -0.5, 4: -0.5})
+    # 실패 시 시도할 높이 보정 탐색 스텝(도): 무거워서 처지는 경우가 많아 +2°(위로 상승) 먼저 탐색
+    retry_step_offsets_deg: Tuple[float, ...] = (2.0, -2.0, 4.0, -4.0)
+    # SO-ARM101 실기 FK 검증 보정 분배 비율:
+    # J2/J3/J4 모두 +방향이 아래(-Z)로 내려가므로, {2: -0.5, 3: -0.5, 4: +1.0} 적용 시
+    # +4°에서 dZ ≈ +9.2 mm 수직 상승 + 컵 기울기 변화(Δpitch ≈ 0.003) 최소화
+    joint_lift_ratios: Dict[int, float] = field(default_factory=lambda: {2: -0.5, 3: -0.5, 4: 1.0})
     # 무게 지수 산출 정규화 기준 (어깨 처짐 4° 또는 부하 400 = weight_index 1.0)
     sag_norm_deg: float = 4.0
     load_norm_raw: float = 400.0
-    # 빈 컵 기준선 (최초 빈 컵 측정 시 자동 보정 가능)
+    # 빈 컵 기준선 (`--calibrate-empty`로 실기 영점 저장)
     empty_sag_baseline_deg: float = 0.0
     empty_load_baseline: float = 0.0
-    lid_check_wait_sec: float = 0.35
+    # `check_lid` 도착 후 암캠 StableVoter(n=3) 신선 프레임 확정 대기 (초)
+    lid_check_wait_sec: float = 0.65
 
 
 class WeightCompRLS:
     """무게 지수 `w` → 걸쇠 높이 보상각 `Δθ(w) = θ0 + k·w`를 시행착오로 학습하는 2-파라미터 온라인 RLS."""
 
     def __init__(self, cfg: Optional[AdaptiveHookConfig] = None) -> None:
-        self.cfg = cfg or AdaptiveHookConfig()
+        self.cfg = replace(cfg) if cfg is not None else AdaptiveHookConfig()
         self.theta = np.zeros(2, dtype=np.float64)  # [θ0 (기본 오프셋), k (무게 비례 기울기)]
-        self.P = np.eye(2, dtype=np.float64) * float(self.cfg.init_cov)
+        self.P = np.diag([float(self.cfg.init_intercept_cov), float(self.cfg.init_cov)]).astype(np.float64)
         self.n_updates: int = 0
         self.history: List[Dict[str, float]] = []
 
@@ -124,7 +148,7 @@ class WeightCompRLS:
     def reset(self) -> float:
         """학습 보정값을 exact 0.0으로 초기화(스냅백)한다."""
         self.theta.fill(0.0)
-        self.P = np.eye(2, dtype=np.float64) * float(self.cfg.init_cov)
+        self.P = np.diag([float(self.cfg.init_intercept_cov), float(self.cfg.init_cov)]).astype(np.float64)
         self.n_updates = 0
         self.history.clear()
         return float(np.max(np.abs(self.theta)))
@@ -141,7 +165,9 @@ class WeightCompRLS:
             "empty_load_baseline": float(self.cfg.empty_load_baseline),
             "history": self.history[-30:],
         }
-        out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, out)
         return out
 
     @classmethod
@@ -150,23 +176,47 @@ class WeightCompRLS:
         p = Path(path)
         if not p.exists():
             return obj
-        data = json.loads(p.read_text(encoding="utf-8"))
-        obj.theta = np.asarray(data.get("theta", [0.0, 0.0]), dtype=np.float64)
-        obj.P = np.asarray(data.get("P", np.eye(2) * obj.cfg.init_cov), dtype=np.float64)
-        obj.n_updates = int(data.get("n_updates", 0))
-        obj.cfg.empty_sag_baseline_deg = float(data.get("empty_sag_baseline_deg", obj.cfg.empty_sag_baseline_deg))
-        obj.cfg.empty_load_baseline = float(data.get("empty_load_baseline", obj.cfg.empty_load_baseline))
-        obj.history = list(data.get("history", []))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            theta = np.asarray(data.get("theta", [0.0, 0.0]), dtype=np.float64)
+            cov = np.asarray(data.get("P", obj.P.tolist()), dtype=np.float64)
+            if theta.shape == (2,) and cov.shape == (2, 2) and np.all(np.isfinite(theta)) and np.all(np.isfinite(cov)):
+                obj.theta = theta
+                obj.P = cov
+            obj.n_updates = int(data.get("n_updates", 0))
+            obj.cfg.empty_sag_baseline_deg = float(data.get("empty_sag_baseline_deg", obj.cfg.empty_sag_baseline_deg))
+            obj.cfg.empty_load_baseline = float(data.get("empty_load_baseline", obj.cfg.empty_load_baseline))
+            obj.history = list(data.get("history", []))
+        except (json.JSONDecodeError, ValueError, TypeError, OSError) as e:
+            log.warning("RLS 메모리 파일(%s) 복원 실패 — 기본값(0)으로 시작합니다: %s", p, e)
         return obj
 
 
-def _decode_signed_load(raw_load: Optional[int]) -> float:
-    """STS3215 Present_Load(bit10=방향, bit0~9=크기 0~1023)를 절댓값 크기(0~1000)로 정규화한다."""
+def _decode_signed_load(raw_load: Optional[int]) -> Optional[float]:
+    """STS3215 Present_Load(bit10=방향, bit0~9=크기 0~1023 또는 이미 디코딩된 부호 정수)를 크기(0~1000)로 정규화한다."""
     if raw_load is None:
-        return 0.0
+        return None
     v = int(raw_load)
     mag = v & 0x3FF if v >= 0 else abs(v)
     return float(min(mag, 1000))
+
+
+def _read_loads_fast(bot) -> Dict[int, Optional[float]]:
+    """필요한 관절(2, 3, 4)의 Present_Load만 빠르게 읽는다 (driver.get_load 우선, 없으면 bot.status 폴백)."""
+    driver = getattr(bot, "driver", None)
+    if driver is not None and callable(getattr(driver, "get_load", None)):
+        out: Dict[int, Optional[float]] = {}
+        for j in LIFT_JOINTS:
+            try:
+                out[j] = _decode_signed_load(driver.get_load(j))
+            except Exception:  # noqa: BLE001
+                out[j] = None
+        return out
+    try:
+        st = bot.status() or {}
+    except Exception:  # noqa: BLE001
+        st = {}
+    return {j: _decode_signed_load((st.get(j) or {}).get("load")) for j in LIFT_JOINTS}
 
 
 def measure_cup_weight(
@@ -174,49 +224,109 @@ def measure_cup_weight(
     cfg: Optional[AdaptiveHookConfig] = None,
     target_angles_deg: Optional[Dict[int, float]] = None,
 ) -> WeightReading:
-    """`lift_cup` 정지 상태에서 서보 처짐(목표각 - 실제각)과 모터 부하(Present_Load)로 무게 지수를 측정한다."""
+    """`lift_cup` 정지 상태에서 서보 처짐(목표각 - 실제각)과 모터 부하(Present_Load)를 평균내어 무게 지수를 측정한다."""
     c = cfg or AdaptiveHookConfig()
-    if c.settle_measure_sec > 0 and getattr(arm.bot, "real", False):
+    is_real = bool(getattr(arm.bot, "real", False))
+    if c.settle_measure_sec > 0 and is_real:
         time.sleep(c.settle_measure_sec)
 
-    actual = arm.bot.angles() or {}
     if target_angles_deg is None:
-        # `lift_cup` 티칭 자세의 목표 각도를 기준으로 처짐 계산
         target_angles_deg = {}
         try:
             lift_name = arm.cfg["poses"]["lift_cup"]
             saved = arm.bot.poses()
             if lift_name in saved and "angles" in saved[lift_name]:
-                target_angles_deg = {int(k): float(v) for k, v in saved[lift_name]["angles"].items()}
+                target_angles_deg = {
+                    int(k): float(v)
+                    for k, v in saved[lift_name]["angles"].items()
+                    if int(k) in ARM_JOINTS and v is not None
+                }
         except Exception:  # noqa: BLE001
             target_angles_deg = {}
 
-    sag_deg: Dict[int, float] = {}
-    for j in LIFT_JOINTS:
-        act = actual.get(j)
-        tgt = target_angles_deg.get(j)
-        sag_deg[j] = round(float(tgt - act), 3) if (act is not None and tgt is not None) else 0.0
+    n_samples = max(1, int(c.weight_samples)) if is_real else 1
+    sag_acc: Dict[int, List[float]] = {j: [] for j in LIFT_JOINTS}
+    load_acc: Dict[int, List[float]] = {j: [] for j in LIFT_JOINTS}
 
-    load_raw: Dict[int, float] = {}
-    try:
-        st = arm.bot.status() or {}
-    except Exception:  # noqa: BLE001
-        st = {}
-    for j in LIFT_JOINTS:
-        entry = st.get(j) or {}
-        load_raw[j] = round(_decode_signed_load(entry.get("load")), 2)
+    for s_idx in range(n_samples):
+        try:
+            actual = arm.bot.angles() or {}
+        except Exception:  # noqa: BLE001
+            actual = {}
+        for j in LIFT_JOINTS:
+            act = actual.get(j)
+            tgt = target_angles_deg.get(j)
+            if act is not None and tgt is not None:
+                sag_acc[j].append(float(tgt - act))
 
-    # 어깨(2) 처짐·부하를 주 지표, 팔꿈치(3)를 보조 지표로 결합
-    eff_sag = max(0.0, abs(sag_deg.get(2, 0.0)) + 0.5 * abs(sag_deg.get(3, 0.0)) - c.empty_sag_baseline_deg)
-    eff_load = max(0.0, load_raw.get(2, 0.0) + 0.5 * load_raw.get(3, 0.0) - c.empty_load_baseline)
+        loads = _read_loads_fast(arm.bot)
+        for j in LIFT_JOINTS:
+            if loads.get(j) is not None:
+                load_acc[j].append(float(loads[j]))
+
+        if is_real and s_idx + 1 < n_samples and c.weight_sample_interval_sec > 0:
+            time.sleep(c.weight_sample_interval_sec)
+
+    has_sag = any(len(sag_acc[j]) > 0 for j in (2, 3))
+    has_load = any(len(load_acc[j]) > 0 for j in (2, 3))
+    sensor_ok = bool(has_sag or has_load)
+
+    sag_deg: Dict[int, float] = {
+        j: (round(float(np.mean(sag_acc[j])), 3) if sag_acc[j] else 0.0) for j in LIFT_JOINTS
+    }
+    load_raw: Dict[int, float] = {
+        j: (round(float(np.mean(load_acc[j])), 2) if load_acc[j] else 0.0) for j in LIFT_JOINTS
+    }
+
+    # 어깨(2) 처짐·부하를 주 지표, 팔꿈치(3)를 보조 지표로 결합 (불연속 임계 분기 없이 연속 결합)
+    raw_sag = abs(sag_deg.get(2, 0.0)) + 0.5 * abs(sag_deg.get(3, 0.0))
+    raw_load = load_raw.get(2, 0.0) + 0.5 * load_raw.get(3, 0.0)
+    eff_sag = max(0.0, raw_sag - c.empty_sag_baseline_deg)
+    eff_load = max(0.0, raw_load - c.empty_load_baseline)
     w_sag = eff_sag / max(c.sag_norm_deg, 0.5)
     w_load = eff_load / max(c.load_norm_raw, 10.0)
-    # 실물에서 load와 sag가 모두 읽히면 50:50 결합, 한쪽만 읽히면 읽힌 신호 사용
-    if eff_load > 1.0 and eff_sag > 0.05:
+
+    if has_sag and has_load:
         w_idx = 0.5 * w_sag + 0.5 * w_load
+    elif has_sag:
+        w_idx = w_sag
+    elif has_load:
+        w_idx = w_load
     else:
-        w_idx = max(w_sag, w_load)
-    return WeightReading(weight_index=round(float(w_idx), 4), sag_deg=sag_deg, load_raw=load_raw)
+        w_idx = 0.0
+    return WeightReading(
+        weight_index=round(float(w_idx), 4),
+        sag_deg=sag_deg,
+        load_raw=load_raw,
+        sensor_ok=sensor_ok,
+    )
+
+
+def _pose_arm_angles_with_offset(
+    arm,
+    pose_key: str,
+    lift_delta_deg: float,
+    cfg: AdaptiveHookConfig,
+) -> Optional[Dict[int, float]]:
+    """티칭 자세(`pose_key`)에서 그리퍼(6번)를 제외한 팔 5관절(`ARM_JOINTS`)만 추출해 높이 보정을 적용한다."""
+    name = arm.cfg.get("poses", {}).get(pose_key)
+    if not name:
+        return None
+    saved = arm.bot.poses()
+    entry = saved.get(name)
+    if not entry or "angles" not in entry:
+        return None
+    ang = entry["angles"]
+    lim = float(cfg.max_corr_deg)
+    clamped = float(np.clip(lift_delta_deg, -lim, lim))
+    out: Dict[int, float] = {}
+    for j in ARM_JOINTS:
+        v = ang.get(j, ang.get(str(j)))
+        if v is None:
+            continue
+        ratio = float(cfg.joint_lift_ratios.get(j, 0.0)) if abs(clamped) >= 1e-3 else 0.0
+        out[j] = float(v) + clamped * ratio
+    return out if len(out) == len(ARM_JOINTS) else None
 
 
 def _go_pose_with_lift_offset(
@@ -226,24 +336,54 @@ def _go_pose_with_lift_offset(
     speed: int,
     cfg: AdaptiveHookConfig,
 ) -> None:
-    """티칭 자세(`pose_key`)에 높이 보정각(`lift_delta_deg`)을 안전하게 더해 이동한다 (`arm/` 파일 무수정)."""
+    """티칭 자세(`pose_key`)에 높이 보정각(`lift_delta_deg`)을 안전하게 더해 이동한다 (6번 그리퍼 절대 미건드림)."""
     if abs(lift_delta_deg) < 1e-3:
         arm.go(pose_key, speed=speed)
         return
-    name = arm.cfg["poses"][pose_key]
-    saved = arm.bot.poses()
-    if name not in saved or "angles" not in saved[name]:
+    angles = _pose_arm_angles_with_offset(arm, pose_key, lift_delta_deg, cfg)
+    if angles is None:
         arm.go(pose_key, speed=speed)
         return
-    angles = {int(k): float(v) for k, v in saved[name]["angles"].items() if v is not None}
     lim = float(cfg.max_corr_deg)
     clamped = float(np.clip(lift_delta_deg, -lim, lim))
-    for j, ratio in cfg.joint_lift_ratios.items():
-        if j in angles:
-            angles[j] = angles[j] + clamped * float(ratio)
-    log.info("보정 자세 이동: %s (lift_delta=%+.2f°)", name, clamped)
+    log.info("보정 자세 이동: %s (lift_delta=%+.2f°)", arm.cfg["poses"][pose_key], clamped)
     arm.bot.move_all(angles, speed=speed)
     arm.bot.wait_until_settled(timeout=arm.timeout)
+
+
+def _straight_to_with_lift_offset(
+    arm,
+    pose_key: str,
+    lift_delta_deg: float,
+    speed: int,
+    cfg: AdaptiveHookConfig,
+) -> None:
+    """`board_end` 직선 통과 시에도 `board_start`와 동일한 `lift_delta_deg`를 적용해 수평 경로를 유지한다."""
+    if abs(lift_delta_deg) < 1e-3:
+        arm._straight_to(pose_key, speed=speed)
+        return
+    angles = _pose_arm_angles_with_offset(arm, pose_key, lift_delta_deg, cfg)
+    if angles is None or not callable(getattr(arm.bot, "positions", None)):
+        arm._straight_to(pose_key, speed=speed)
+        return
+    try:
+        ensure_arm_on_path()
+        from board_pass import straight_waypoints  # noqa: E402
+        from soarm.robot import deg_to_pos, pos_to_deg  # noqa: E402
+
+        end = {sid: deg_to_pos(a) for sid, a in angles.items()}
+        step_m = float(arm.cfg.get("board", {}).get("step_mm", 15.0)) / 1000.0
+        tol_deg = float(arm.cfg.get("board", {}).get("waypoint_tol_deg", 3.0))
+        path = straight_waypoints(arm.bot.positions(), end, step_m=step_m)
+        log.info("보정 판자 밑 직선 통과: 경유점 %d개 → %s (lift_delta=%+.2f°)", len(path), pose_key, lift_delta_deg)
+        for wp in path[:-1]:
+            cmd = {sid: pos_to_deg(p) for sid, p in wp.items() if sid in ARM_JOINTS}
+            arm.bot.move_all(cmd, speed=speed)
+            arm.bot.wait_until_settled(tolerance_deg=tol_deg, timeout=arm.timeout)
+        _go_pose_with_lift_offset(arm, pose_key, lift_delta_deg, speed, cfg)
+    except Exception as e:  # noqa: BLE001
+        log.warning("보정 직선 경로 생성 실패(%s) — 기본 _straight_to 사용", e)
+        arm._straight_to(pose_key, speed=speed)
 
 
 @dataclass
@@ -270,30 +410,45 @@ class AdaptiveHookController:
         cfg: Optional[AdaptiveHookConfig] = None,
     ) -> None:
         self.arm = arm
-        self.cfg = cfg or (rls.cfg if rls is not None else AdaptiveHookConfig())
-        self.rls = rls if rls is not None else (WeightCompRLS.load(rls_path, cfg=self.cfg) if rls_path else WeightCompRLS(self.cfg))
+        if rls is not None:
+            self.rls = rls
+            self.cfg = cfg if cfg is not None else rls.cfg
+        elif rls_path is not None:
+            self.rls = WeightCompRLS.load(rls_path, cfg=cfg)
+            self.cfg = self.rls.cfg
+        else:
+            self.cfg = replace(cfg) if cfg is not None else AdaptiveHookConfig()
+            self.rls = WeightCompRLS(self.cfg)
         self.rls_path = rls_path
+        self._behind_board: bool = False
+
+    def calibrate_empty_cup(self, save_rls: bool = True) -> WeightReading:
+        """빈 컵을 `lift_cup`에 든 상태에서 실기 영점(`empty_sag_baseline_deg`, `empty_load_baseline`)을 저장한다."""
+        zero_cfg = replace(self.cfg, empty_sag_baseline_deg=0.0, empty_load_baseline=0.0)
+        wr = measure_cup_weight(self.arm, zero_cfg)
+        if not wr.sensor_ok:
+            raise RuntimeError("서보 각도/부하를 읽지 못해 빈 컵 영점을 보정할 수 없습니다.")
+        sag_base = abs(wr.sag_deg.get(2, 0.0)) + 0.5 * abs(wr.sag_deg.get(3, 0.0))
+        load_base = wr.load_raw.get(2, 0.0) + 0.5 * wr.load_raw.get(3, 0.0)
+        self.cfg.empty_sag_baseline_deg = round(float(sag_base), 3)
+        self.cfg.empty_load_baseline = round(float(load_base), 2)
+        self.rls.cfg.empty_sag_baseline_deg = self.cfg.empty_sag_baseline_deg
+        self.rls.cfg.empty_load_baseline = self.cfg.empty_load_baseline
+        if save_rls and self.rls_path is not None:
+            self.rls.save(self.rls_path)
+        log.info(
+            "빈 컵 영점 보정 완료: sag_base=%.3f°, load_base=%.1f",
+            self.cfg.empty_sag_baseline_deg,
+            self.cfg.empty_load_baseline,
+        )
+        return wr
 
     def _resolve_pose_vec(self, pose_key: str, lift_delta_deg: float = 0.0) -> Optional[np.ndarray]:
         """`poses.json`의 자세 키를 5관절 각도 벡터(도)로 풀고 필요 시 무게 높이 보정각을 더한다."""
-        name = self.arm.cfg.get("poses", {}).get(pose_key)
-        if not name:
+        angles = _pose_arm_angles_with_offset(self.arm, pose_key, lift_delta_deg, self.cfg)
+        if angles is None:
             return None
-        saved = self.arm.bot.poses()
-        entry = saved.get(name)
-        if not entry or "angles" not in entry:
-            return None
-        ang = entry["angles"]
-        vals = []
-        lim = float(self.cfg.max_corr_deg)
-        clamped = float(np.clip(lift_delta_deg, -lim, lim))
-        for j in ARM_JOINTS:
-            v = ang.get(j, ang.get(str(j)))
-            if v is None:
-                return None
-            ratio = float(self.cfg.joint_lift_ratios.get(j, 0.0)) if abs(clamped) >= 1e-3 else 0.0
-            vals.append(float(v) + clamped * ratio)
-        return np.array(vals, dtype=np.float64)
+        return np.array([angles[j] for j in ARM_JOINTS], dtype=np.float64)
 
     def _run_bspline_path(
         self,
@@ -336,34 +491,58 @@ class AdaptiveHookController:
             len(ts),
             lift_delta_deg,
         )
-        prev_t = 0.0
+        t0 = time.monotonic()
         for tq in ts:
             q_wp = spline(float(tq))
             cmd = {j: float(q_wp[idx]) for idx, j in enumerate(ARM_JOINTS)}
             self.arm.bot.move_all(cmd, speed=speed)
             if is_real:
-                time.sleep(max(0.02, float(tq - prev_t)))
-            prev_t = float(tq)
+                rem = (t0 + float(tq)) - time.monotonic()
+                if rem > 0.005:
+                    time.sleep(rem)
         self.arm.bot.wait_until_settled(timeout=self.arm.timeout)
         return True
 
+    def _safe_bypass_board(self) -> None:
+        """판자 뒤(`board_end`/`check_lid`)에서 복귀 시 반드시 `board_bypass`를 경유한다 (충돌 방지)."""
+        if not self._behind_board:
+            return
+        is_real = bool(getattr(self.arm.bot, "real", False))
+        has_key = "board_bypass" in self.arm.cfg.get("poses", {})
+        if not has_key:
+            if is_real:
+                raise RuntimeError("판자 충돌 방지: 'board_bypass' 자세가 config에 없어 복귀할 수 없습니다.")
+            return
+        try:
+            self.arm.go("board_bypass", speed=self.arm.speed_carry)
+            self._behind_board = False
+        except Exception as e:
+            if is_real:
+                raise RuntimeError(f"판자 충돌 방지: 'board_bypass' 이동 실패({e}) — 직선 복귀를 차단합니다.") from e
+            self._behind_board = False
+
     def _run_hook_and_board(self, lift_delta_deg: float) -> None:
-        """보정각 `lift_delta_deg`를 적용해 DTRA B-스플라인 고리 따기 → 직선 판자 통과를 수행한다."""
-        hook_seq = ("hook_ready", "hook_engage", "hook_pull", "hook_clear")
+        """빠른 접근(`hook_ready`) 후 DTRA B-스플라인 고리 따기 → 수평 보정 직선 판자 통과를 수행한다."""
+        _write_arm_status(True, "adaptive_hook")
+        # 접근 구간(lift_cup → hook_ready)은 carry 속도로 빠르게 이동해 전체 사이클 시간을 단축
+        self.arm.go("hook_ready", speed=self.arm.speed_carry)
+
+        hook_seq = ("hook_engage", "hook_pull", "hook_clear")
+        hook_comp = tuple(p for p in HOOK_COMP_POSES if p in hook_seq)
         if not self._run_bspline_path(
             hook_seq,
             speed=self.arm.speed_hook,
             lift_delta_deg=lift_delta_deg,
-            comp_keys=("hook_engage", "hook_pull"),
+            comp_keys=hook_comp,
         ):
-            self.arm.go("hook_ready", speed=self.arm.speed_carry)
             _go_pose_with_lift_offset(self.arm, "hook_engage", lift_delta_deg, self.arm.speed_hook, self.cfg)
             _go_pose_with_lift_offset(self.arm, "hook_pull", lift_delta_deg, self.arm.speed_hook, self.cfg)
             self.arm.go("hook_clear", speed=self.arm.speed_hook)
         time.sleep(self.arm.cfg["wait"]["lid_drop_sec"])
 
         _go_pose_with_lift_offset(self.arm, "board_start", lift_delta_deg, self.arm.speed_carry, self.cfg)
-        self.arm._straight_to("board_end", speed=self.arm.speed_board)
+        _straight_to_with_lift_offset(self.arm, "board_end", lift_delta_deg, self.arm.speed_board, self.cfg)
+        self._behind_board = True
         time.sleep(self.arm.cfg["wait"]["board_drop_sec"])
 
     def _check_lid_removed(
@@ -372,12 +551,13 @@ class AdaptiveHookController:
         attempt_idx: int,
         applied_delta_deg: float,
     ) -> bool:
-        """`check_lid` 자세에서 뚜껑이 실제로 떨어졌는지 확인한다 (True = 제거 성공, False = 아직 붙어 있음)."""
+        """`check_lid` 자세 정지 후 신선한 암캠/수동 확인으로 뚜껑 제거 여부를 판정한다."""
         if "check_lid" in self.arm.cfg.get("poses", {}):
             try:
                 self.arm.go("check_lid", speed=self.arm.speed_carry)
             except Exception:  # noqa: BLE001 — check_lid 미티칭 시 board_end에서 그대로 확인
                 pass
+        _write_arm_status(False, "check_lid")
         if self.cfg.lid_check_wait_sec > 0 and getattr(self.arm.bot, "real", False):
             time.sleep(self.cfg.lid_check_wait_sec)
         return bool(lid_checker(attempt_idx, applied_delta_deg))
@@ -403,17 +583,19 @@ class AdaptiveHookController:
 
         tried: List[float] = []
         for idx, delta in enumerate(candidates):
-            if idx > 0 and "board_bypass" in self.arm.cfg.get("poses", {}):
-                try:
-                    self.arm.go("board_bypass", speed=self.arm.speed_carry)
-                except Exception:  # noqa: BLE001
-                    pass
+            if idx > 0:
+                _write_arm_status(True, "board_bypass")
+                self._safe_bypass_board()
             tried.append(delta)
             self._run_hook_and_board(delta)
             if self._check_lid_removed(lid_checker, idx, delta):
-                learned_after = self.rls.update(w, delta)
-                if save_rls and self.rls_path is not None:
-                    self.rls.save(self.rls_path)
+                if weight_reading.sensor_ok:
+                    learned_after = self.rls.update(w, delta)
+                    if save_rls and self.rls_path is not None:
+                        self.rls.save(self.rls_path)
+                else:
+                    learned_after = self.rls.predict(w)
+                    log.warning("무게 센서 읽기 실패 상태여서 RLS 학습 반영을 건너뜁니다.")
                 log.info(
                     "뚜껑 제거 성공 (시도 %d회, w=%.3f, Δθ=%+.2f° → 다음 예측 %+.2f°)",
                     idx + 1,
@@ -450,35 +632,58 @@ class AdaptiveHookController:
         weight_override: Optional[WeightReading] = None,
     ) -> Optional[HookTrialResult]:
         """잡기 → 무게 측정 → (뚜껑 있으면 적응형 제거 + 자가학습) → 붓기 → 버리기 → 대기 전체 실행."""
+        self._behind_board = False
+        _write_arm_status(True, "pick_cup")
         self.arm.pick_cup()
         wr = weight_override if weight_override is not None else measure_cup_weight(self.arm, self.cfg)
-        log.info("컵 무게 측정 완료: w=%.3f, sag=%s, load=%s", wr.weight_index, wr.sag_deg, wr.load_raw)
+        log.info(
+            "컵 무게 측정 완료: w=%.3f, ok=%s, sag=%s, load=%s",
+            wr.weight_index,
+            wr.sensor_ok,
+            wr.sag_deg,
+            wr.load_raw,
+        )
 
         trial: Optional[HookTrialResult] = None
-        if has_lid:
-            trial = self.adaptive_remove_lid(wr, lid_checker)
-            if not trial.succeeded:
-                log.error("최대 재시도(%d회) 후에도 뚜껑이 남음 — 안전을 위해 붓기 생략 후 대기 복귀", trial.attempts)
+        try:
+            if has_lid:
+                trial = self.adaptive_remove_lid(wr, lid_checker)
+                if not trial.succeeded:
+                    log.error(
+                        "최대 재시도(%d회) 후에도 뚜껑이 남음 — board_bypass 경유 후 안전 대기 복귀",
+                        trial.attempts,
+                    )
+                    self._safe_bypass_board()
+                    self.arm.home()
+                    return trial
+            else:
+                self.arm.pass_board()
+                self._behind_board = True
+
+            _write_arm_status(True, "pour_drop")
+            if not self._run_bspline_path(("pour_ready", "pour_tilt"), speed=self.arm.speed_carry):
+                self.arm.pour()
+                self.arm.drop_cup()
+                self._behind_board = False
                 self.arm.home()
                 return trial
-        else:
-            self.arm.pass_board()
-
-        if not self._run_bspline_path(("pour_ready", "pour_tilt"), speed=self.arm.speed_carry):
-            self.arm.pour()
-            self.arm.drop_cup()
+            time.sleep(self.arm.cfg["wait"]["pour_sec"])
+            if not self._run_bspline_path(("pour_ready", "paper_bin"), speed=self.arm.speed_normal):
+                self.arm.go("pour_ready")
+                self.arm.go("paper_bin")
+            self.arm.grip("release")
+            self._behind_board = False
             self.arm.home()
             return trial
-        time.sleep(self.arm.cfg["wait"]["pour_sec"])
-        if not self._run_bspline_path(("pour_ready", "paper_bin"), speed=self.arm.speed_normal):
-            self.arm.go("pour_ready")
-            self.arm.go("paper_bin")
-        self.arm.grip("release")
-        self.arm.home()
-        return trial
+        finally:
+            _write_arm_status(False, "idle")
 
 
-def make_arm_cam_lid_checker(arm_client, timeout_sec: float = 2.0) -> Callable[[int, float], bool]:
+def make_arm_cam_lid_checker(
+    arm_client,
+    timeout_sec: float = 2.5,
+    max_age_sec: float = 0.6,
+) -> Callable[[int, float], bool]:
     """암캠(`:8766` `VisionClient`)으로 뚜껑 제거 여부를 자동 판정하는 체커 (`has_lid == False`면 성공)."""
 
     def _check(_attempt: int, _delta: float) -> bool:
@@ -486,7 +691,9 @@ def make_arm_cam_lid_checker(arm_client, timeout_sec: float = 2.0) -> Callable[[
         while time.time() < t_end:
             try:
                 r = arm_client.get_cup()
-                if r.get("stable") and r.get("is_cup") and r.get("has_lid") is not None:
+                age = r.get("age_sec")
+                is_fresh = (age is None) or (float(age) <= float(max_age_sec))
+                if is_fresh and r.get("stable") and r.get("is_cup") and r.get("has_lid") is not None:
                     return not bool(r["has_lid"])
             except Exception:  # noqa: BLE001
                 pass
@@ -514,9 +721,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--slow", action="store_true", help="처음 실기 시험 시 느린 안전 속도(--slow)")
     ap.add_argument("--manual-check", action="store_true", help="암캠 대신 터미널 y/n으로 뚜껑 성공 여부 확인")
     ap.add_argument("--arm-cam", action="store_true", help="암캠(:8766 GET /cup)으로 뚜껑 제거 자동 판정")
+    ap.add_argument("--calibrate-empty", action="store_true", help="빈 컵을 든 상태에서 무게·처짐 영점을 측정해 저장")
     ap.add_argument("--rls-path", default=str(DEFAULT_HOOK_RLS_PATH))
     ap.add_argument("--reset-rls", action="store_true", help="학습된 무게 보정 RLS 초기화(스냅백)")
     args = ap.parse_args(argv)
+
+    def _handle_sigterm(_signum, _frame):
+        raise KeyboardInterrupt("SIGTERM received")
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, AttributeError):
+        pass
 
     ensure_arm_on_path()
     from cup_arm import CupArm  # noqa: E402
@@ -528,6 +744,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     with CupArm.from_config(port=args.port, slow=args.slow) as arm:
         ctrl = AdaptiveHookController(arm, rls_path=rls_path)
+        if args.calibrate_empty:
+            arm.pick_cup()
+            wr = ctrl.calibrate_empty_cup(save_rls=True)
+            arm.home()
+            print(f"빈 컵 영점 보정 완료: {wr}")
+            return 0
+
         if args.port == "fake" and not args.manual_check and not args.arm_cam:
             # 가상 팔 데모: 무거운 컵(w=0.8, 정답 보정 +3.5°)을 2회 실행해 1회차 시행착오 → 2회차 1트 성공 시연
             true_needed = 3.5

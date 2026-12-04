@@ -2,7 +2,7 @@
 
 담당: **D (승준, @5Color)**
 
-> **핵심 요약 (2026-12-03 최신):** PyTorch·GPU·서브모듈 없이 **39.3 KB 고정 망막 필터(Stage 0) + 배경 무관 Object-Centric 컵 공명**으로 CPU `~9 ms` 실시간 동작합니다. (`numpy`, `opencv-python`, `pyyaml`만 있으면 즉시 실행, `GET /cup` 평탄 12키 JSON 유지)
+> **핵심 요약 (2026-12-04 최신):** PyTorch·GPU·서브모듈 없이 **39.3 KB 고정 망막 필터(Stage 0) + 배경 무관 Object-Centric 컵 공명**으로 CPU `~10.5 ms` 실시간 동작합니다. (`numpy`, `opencv-python`, `pyyaml`만 있으면 즉시 실행, `GET /cup` 평탄 12키 JSON 유지, 15fps 드리프트 없는 녹화 및 무게 적응형 걸쇠 자가학습 [`adaptive_hook.py`](adaptive_hook.py) 포함)
 
 ---
 
@@ -37,14 +37,20 @@ cam1 = VisionClient.from_config("cam1")       # http://<host>:8765/cup
 arm_cam = VisionClient.from_config("arm_cam") # http://<host>:8766/cup
 
 last_seq = 0
-r = cam1.get_cup()  # 평탄 12키 JSON (age_sec, seq 포함)
-if r["stable"] and r["is_cup"] and r["seq"] != last_seq:
-    last_seq = r["seq"]
-    # r["has_lid"] -> True(뚜껑 제거 포함) / False(뚜껑 단계 생략)
-    # r["center_norm"] -> [cx, cy] (0~1 정규화 좌표)
+snap = cam1.poll_cup()  # 단일 GET /cup 원자적 스냅샷 (평탄 12키, TOCTOU 방지)
+if snap["is_cup"] and snap["seq"] != last_seq:
+    last_seq = snap["seq"]
+    # snap["has_lid"] -> True(뚜껑 제거 포함) / False(뚜껑 단계 생략)
+    # snap["offset"], snap["offset_ok"] -> 기준점 대비 오차 및 허용 범위 여부
 ```
 - 실시간 터미널 모니터링: `python -m vision.launch watch --role cam1`
-- 단위 테스트 검증: `python -m unittest vision/tests/test_cup_classifier.py vision/tests/test_vision_client.py vision/tests/test_cup_detector.py -v`
+- 무게 적응형 뚜껑 걸쇠 + 실패 시 시행착오 자가학습 (`arm/` 무수정):
+  ```powershell
+  python -m vision.adaptive_hook --port COM4 --slow --calibrate-empty  # 빈 컵 영점 보정
+  python -m vision.adaptive_hook --port COM4 --slow --manual-check     # 수동(y/n) 무게 학습
+  python -m vision.adaptive_hook --port COM4 --arm-cam                 # 암캠(:8766) 자동 폐루프
+  ```
+- 단위 테스트 검증 (38 tests): `python -m unittest vision/tests/test_adaptive_hook.py vision/tests/test_cup_classifier.py vision/tests/test_vision_client.py vision/tests/test_cup_detector.py -v`
 
 ---
 

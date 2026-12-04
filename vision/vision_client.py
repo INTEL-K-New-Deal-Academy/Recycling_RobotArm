@@ -55,14 +55,26 @@ CUP_KEYS = (
 
 
 def load_runtime_config(path: Path = VISION_CONFIG) -> Dict[str, Any]:
-    """`vision/config.yaml` 의 `vision_runtime` 섹션을 읽는다 (yaml 미설치 시 기본값 반환)."""
+    """`vision/config.yaml` 의 `vision_runtime` 섹션을 읽는다 (yaml 미설치 시 기본값 반환, 중첩 딕셔너리 딥머지)."""
     defaults: Dict[str, Any] = {
         "host": DEFAULT_HOST,
         "shots": 4,
-        "cam1": {"camera": 2, "port": 8765, "bank": "robot_state/memory/cup_bank.npz"},
+        "cam1": {
+            "camera": 2,
+            "port": 8765,
+            "width": 640,
+            "height": 480,
+            "fps": 30,
+            "bg_free": True,
+            "bank": "robot_state/memory/cup_bank.npz",
+        },
         "arm_cam": {
-            "camera": 1,
+            "camera": 3,
             "port": 8766,
+            "width": 320,
+            "height": 240,
+            "fps": 30,
+            "bg_free": True,
             "bank": "robot_state/memory/arm_bank.npz",
             "ref_center_norm": [0.5, 0.5],
             "max_offset_norm": 0.15,
@@ -76,8 +88,14 @@ def load_runtime_config(path: Path = VISION_CONFIG) -> Dict[str, Any]:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         rt = raw.get("vision_runtime")
         if isinstance(rt, dict):
-            merged = dict(defaults)
-            merged.update(rt)
+            merged: Dict[str, Any] = {}
+            for k, v in defaults.items():
+                merged[k] = dict(v) if isinstance(v, dict) else v
+            for k, v in rt.items():
+                if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                    merged[k].update(v)
+                else:
+                    merged[k] = v
             return merged
     except Exception:  # noqa: BLE001 — yaml 없어도 기본값으로 동작
         pass
@@ -127,19 +145,25 @@ class VisionClient:
     def _request(self, path: str, method: str = "GET", body: Optional[dict] = None) -> dict:
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"} if data is not None else {}
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                raw = r.read()
-                if not raw:
-                    return {}
-                return json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            raise VisionError(f"{self.base}{path} HTTP 오류 ({e.code}): {e.reason}") from e
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-            raise VisionError(
-                f"{self.base}{path} 연결 실패: {e}. 비전 패널(python -m vision.launch panel --role cam1)이 켜져 있는지 확인하세요."
-            ) from e
+        attempts = 2 if method == "GET" else 1
+        last_err: Optional[Exception] = None
+        for i in range(attempts):
+            req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    raw = r.read()
+                    if not raw:
+                        return {}
+                    return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raise VisionError(f"{self.base}{path} HTTP 오류 ({e.code}): {e.reason}") from e
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                last_err = e
+                if i + 1 < attempts:
+                    time.sleep(0.08)
+        raise VisionError(
+            f"{self.base}{path} 연결 실패: {last_err}. 비전 패널(python -m vision.launch panel --role cam1/arm_cam)이 켜져 있는지 확인하세요."
+        ) from last_err
 
     # ── 원시 12키 읽기 ──────────────────────────────────────────────────
     def get_cup(self) -> Dict[str, Any]:
@@ -152,31 +176,63 @@ class VisionClient:
 
     # ── 제어기용 간편 헬퍼 ──────────────────────────────────────────────
     def _is_fresh_stable(self, d: Dict[str, Any]) -> bool:
-        return bool(d.get("stable")) and float(d.get("age_sec", 99.0)) <= self.max_age_sec
+        age = d.get("age_sec")
+        if age is None:
+            return False
+        return bool(d.get("stable")) and float(age) <= self.max_age_sec
 
-    def is_registered_cup(self) -> bool:
-        """연속 3회 확정된 등록 음료 컵이면 True (CAM 1 → 벨트 정지 조건)."""
+    def poll_cup(self, ref_center_norm: Optional[Tuple[float, float]] = None) -> Dict[str, Any]:
+        """단일 `GET /cup` 스냅샷으로 컵 여부·뚜껑·위치 오차·seq를 원자적으로 파싱해 TOCTOU를 방지한다."""
         d = self.get_cup()
+        fresh = self._is_fresh_stable(d)
+        is_cup = fresh and bool(d.get("is_cup"))
+        lid_val = d.get("has_lid")
+        has_lid = None if (not is_cup or lid_val is None) else bool(lid_val)
+        c = d.get("center_norm")
+        offset: Optional[Tuple[float, float]] = None
+        offset_ok = False
+        if is_cup and isinstance(c, (list, tuple)) and len(c) == 2:
+            rx, ry = self.ref_center_norm if ref_center_norm is None else ref_center_norm
+            dx = round(float(c[0]) - float(rx), 4)
+            dy = round(float(c[1]) - float(ry), 4)
+            offset = (dx, dy)
+            offset_ok = math.hypot(dx, dy) <= self.max_offset_norm
+        return {
+            "raw": d,
+            "fresh_stable": fresh,
+            "is_cup": is_cup,
+            "is_other_trash": fresh and d.get("status") == "OTHER_TRASH",
+            "has_lid": has_lid,
+            "offset": offset,
+            "offset_ok": offset_ok,
+            "seq": int(d.get("seq", 0) or 0),
+        }
+
+    def is_registered_cup(self, data: Optional[Dict[str, Any]] = None) -> bool:
+        """연속 3회 확정된 등록 음료 컵이면 True (CAM 1 → 벨트 정지 조건)."""
+        d = self.get_cup() if data is None else data
         return self._is_fresh_stable(d) and bool(d.get("is_cup"))
 
-    def is_other_trash(self) -> bool:
+    def is_other_trash(self, data: Optional[Dict[str, Any]] = None) -> bool:
         """연속 3회 확정된 기타 쓰레기면 True (벨트 통과)."""
-        d = self.get_cup()
+        d = self.get_cup() if data is None else data
         return self._is_fresh_stable(d) and d.get("status") == "OTHER_TRASH"
 
-    def has_lid(self) -> Optional[bool]:
+    def has_lid(self, data: Optional[Dict[str, Any]] = None) -> Optional[bool]:
         """확정된 등록 컵의 뚜껑 유무(True/False). 미확정·빈 화면이면 None."""
-        d = self.get_cup()
+        d = self.get_cup() if data is None else data
         if not (self._is_fresh_stable(d) and bool(d.get("is_cup"))):
             return None
         val = d.get("has_lid")
         return None if val is None else bool(val)
 
     def cup_offset(
-        self, ref_center_norm: Optional[Tuple[float, float]] = None
+        self,
+        ref_center_norm: Optional[Tuple[float, float]] = None,
+        data: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Tuple[float, float]], bool]:
         """티칭 기준점 대비 정규화 오차 `(dx, dy)` 와 허용 범위 내 여부(`ok`)를 반환한다."""
-        d = self.get_cup()
+        d = self.get_cup() if data is None else data
         c = d.get("center_norm")
         if not (self._is_fresh_stable(d) and bool(d.get("is_cup")) and isinstance(c, (list, tuple)) and len(c) == 2):
             return None, False

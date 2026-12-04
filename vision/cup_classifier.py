@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1276,6 +1277,16 @@ class Stage0CupClassifier:
         if self.bg_side is None or self.bg_e_side is None:
             e_side, _, _, _ = self._run_stage0_pair(s128_raw, None)
             ring_res = self._local_ring_mask_and_bg(s128_raw, e_side, (4, 1, 59, 62))
+            if ring_res is not None:
+                _, box_full, _, _, _, _, rc_full = ring_res
+                bw_f = box_full[2] - box_full[0] + 1
+                bh_f = box_full[3] - box_full[1] + 1
+                # 넓은 화면(예: 암캠)에서 1클릭 등록 시 배경 전체가 한 덩어리로 붙는(56x62) 현상을 막기 위해
+                # 중앙 집중 창으로 1회 정제해 대비가 동등 이상이면 더 타이트한 물체 박스를 채택한다.
+                if bw_f >= 54 and bh_f >= 60:
+                    ring_tight = self._local_ring_mask_and_bg(s128_raw, e_side, (10, 4, 53, 60))
+                    if ring_tight is not None and ring_tight[3] >= max(self.cfg.min_fg_area_s0, 120) and ring_tight[6] >= 0.85 * rc_full:
+                        ring_res = ring_tight
             if ring_res is None:
                 return {
                     "empty": True,
@@ -1935,12 +1946,15 @@ class Stage0CupClassifier:
         # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 컵 몸통 로고 회전에 흔들리지 않고 뚜껑 O/X 확정
         lid_idx, head_dbg = self._disambiguate_lid_by_head(top1_idx, desc, cup_indices)
         if lid_idx != top1_idx:
-            top1_idx = lid_idx
-            selected_label = self.class_names[top1_idx]
-            meta = self.class_meta[selected_label]
-            if update_debug:
-                self.last_debug["top1_label"] = selected_label
-                self.last_debug["lid_fovea_flipped"] = True
+            u_geom_new = float(max(0.0, 1.0 - float(exemplar_scores[lid_idx])))
+            if u_geom_new < eff_u_thresh:
+                top1_idx = lid_idx
+                selected_label = self.class_names[top1_idx]
+                meta = self.class_meta[selected_label]
+                u_geom = u_geom_new
+                if update_debug:
+                    self.last_debug["top1_label"] = selected_label
+                    self.last_debug["lid_fovea_flipped"] = True
         if update_debug and head_dbg is not None:
             self.last_debug["lid_head_scores"] = head_dbg
 
@@ -2167,28 +2181,29 @@ class Stage0CupClassifier:
         fallback_rgb = np.median(cur64[ring_mask], axis=0).astype(np.float32)
         fallback_e = np.median(e_side[:, ring_mask], axis=1).astype(np.float32)
 
-        # 행별 좌/우 테두리 링 중앙값으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
+        # 행별 좌/우 테두리 링 중앙값(벡터화)으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
         loc_bg_rgb64 = cur64.astype(np.float32).copy()
         loc_bg_e64 = e_side.astype(np.float32).copy()
         l0, l1 = max(0, u0 - pad_x), u0
         r0, r1 = u1 + 1, min(64, u1 + 1 + pad_x)
-        for y in range(v0, v1 + 1):
-            cols_rgb: List[np.ndarray] = []
-            cols_e: List[np.ndarray] = []
-            if l1 > l0:
-                cols_rgb.append(cur64[y, l0:l1])
-                cols_e.append(e_side[:, y, l0:l1])
-            if r1 > r0:
-                cols_rgb.append(cur64[y, r0:r1])
-                cols_e.append(e_side[:, y, r0:r1])
-            if cols_rgb:
-                cat_rgb = np.concatenate(cols_rgb, axis=0)
-                cat_e = np.concatenate(cols_e, axis=1)
-                loc_bg_rgb64[y, u0 : u1 + 1] = np.median(cat_rgb, axis=0)
-                loc_bg_e64[:, y, u0 : u1 + 1] = np.median(cat_e, axis=1)[:, None]
-            else:
-                loc_bg_rgb64[y, u0 : u1 + 1] = fallback_rgb
-                loc_bg_e64[:, y, u0 : u1 + 1] = fallback_e[:, None]
+        if l1 > l0 and r1 > r0:
+            ring_rgb = np.concatenate((cur64[v0 : v1 + 1, l0:l1], cur64[v0 : v1 + 1, r0:r1]), axis=1)
+            ring_e = np.concatenate((e_side[:, v0 : v1 + 1, l0:l1], e_side[:, v0 : v1 + 1, r0:r1]), axis=2)
+        elif l1 > l0:
+            ring_rgb = cur64[v0 : v1 + 1, l0:l1]
+            ring_e = e_side[:, v0 : v1 + 1, l0:l1]
+        elif r1 > r0:
+            ring_rgb = cur64[v0 : v1 + 1, r0:r1]
+            ring_e = e_side[:, v0 : v1 + 1, r0:r1]
+        else:
+            ring_rgb = None
+            ring_e = None
+        if ring_rgb is not None:
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_rgb, axis=1, keepdims=True)
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_e, axis=2, keepdims=True)
+        else:
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = fallback_rgb
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = fallback_e[:, None, None]
 
         cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
         bg_box_u8 = np.clip(loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1], 0, 255).astype(np.uint8)
@@ -2467,13 +2482,15 @@ class Stage0CupClassifier:
         # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 몸통 로고 회전을 무시하고 뚜껑 O/X를 안정 확정
         lid_idx, head_dbg = self._disambiguate_lid_by_head(top1_idx, desc, cup_indices)
         if lid_idx != top1_idx:
-            top1_idx = lid_idx
-            selected_label = self.class_names[top1_idx]
-            meta = self.class_meta[selected_label]
-            u_geom = float(max(0.0, 1.0 - float(ex_max[top1_idx])))
-            if update_debug:
-                self.last_debug["top1_label"] = selected_label
-                self.last_debug["lid_fovea_flipped"] = True
+            u_geom_new = float(max(0.0, 1.0 - float(ex_max[lid_idx])))
+            if u_geom_new < eff_u_thresh:
+                top1_idx = lid_idx
+                selected_label = self.class_names[top1_idx]
+                meta = self.class_meta[selected_label]
+                u_geom = u_geom_new
+                if update_debug:
+                    self.last_debug["top1_label"] = selected_label
+                    self.last_debug["lid_fovea_flipped"] = True
         if update_debug and head_dbg is not None:
             self.last_debug["lid_head_scores"] = head_dbg
 
@@ -2561,7 +2578,11 @@ class Stage0CupClassifier:
                             best_neg = 0.0
                             for ni in neg_ids:
                                 sm = float((_l2_normalize_np(self.val_queries[ni][:, :272], axis=-1) @ q272).max())
-                                rq = self.rect_queries[ni] if (ni < len(self.rect_queries) and len(self.rect_queries[ni]) > 0) else self.val_queries[ni][:, :260]
+                                rq = (
+                                    self.rect_queries[ni]
+                                    if (ni < len(self.rect_queries) and len(self.rect_queries[ni]) > 0)
+                                    else _l2_normalize_np(self.val_queries[ni][:, :260], axis=-1)
+                                )
                                 sr = float((rq @ qr).max()) if qr is not None else 0.0
                                 best_neg = max(best_neg, sm, 0.96 * sr)
                             if best_neg >= 0.78:
@@ -2583,21 +2604,28 @@ class Stage0CupClassifier:
                                     )
                                 ]
             return []
-        # 같은 컵 위에서 뚜껑·빨대까지 포함한 전체 박스(has_lid=True)와 몸통만 잘라낸 부분 박스(has_lid=False)가
-        # 동시에 검증되었을 때, 부분 박스(no_lid)가 근소한 신뢰도 차로 전체 박스(with_lid)를 삼키지 않도록
-        # 실제 뚜껑·빨대가 검증된 전체 박스(has_lid=True)를 우선 보존한다.
-        def _sort_key(c: CupClassification) -> Tuple[int, float]:
-            lid_bonus = 0.12 if c.has_lid is True else 0.0
-            return (1 if c.is_cup else 0, float(c.confidence) + lid_bonus)
-
-        verified.sort(key=_sort_key, reverse=True)
+        # 신뢰도 순 정렬 후 NMS 적용. 단, 서로 겹치는 동일 컵 쌍에서 몸통만 자른 부분 박스(has_lid=False)가
+        # 위쪽 뚜껑·빨대까지 포함한 전체 박스(has_lid=True)를 근소한 차이(<=0.12)로 삼키지 않도록 쌍별 타이브레이크한다.
+        verified.sort(key=lambda c: (1 if c.is_cup else 0, float(c.confidence)), reverse=True)
         kept: List[CupClassification] = []
         for cand in verified:
-            if any(
-                _bbox_iou(cand.bbox, k.bbox) >= ior_iou_thresh
-                or _bbox_containment(cand.bbox, k.bbox) >= 0.65
-                for k in kept
-            ):
+            overlapped_idx: Optional[int] = None
+            for ki, k in enumerate(kept):
+                if (
+                    _bbox_iou(cand.bbox, k.bbox) >= ior_iou_thresh
+                    or _bbox_containment(cand.bbox, k.bbox) >= 0.65
+                ):
+                    overlapped_idx = ki
+                    break
+            if overlapped_idx is not None:
+                k = kept[overlapped_idx]
+                if (
+                    cand.has_lid is True
+                    and k.has_lid is False
+                    and cand.bbox[1] < k.bbox[1] - 4
+                    and float(cand.confidence) >= float(k.confidence) - 0.12
+                ):
+                    kept[overlapped_idx] = cand
                 continue
             kept.append(cand)
             if len(kept) >= max_objects:
@@ -2984,8 +3012,9 @@ class Stage0CupClassifier:
         )
         rect_lengths = np.array([int(rq.shape[0]) for rq in rect_list], dtype=np.int32)
         rect_concat = np.concatenate(rect_list, axis=0).astype(np.float32)
+        tmp_out = out.with_name(f"{out.stem}.{os.getpid()}.tmp.npz")
         np.savez(
-            out,
+            tmp_out,
             meta_json=np.array(meta_json),
             keys=np.stack(self.keys, axis=0).astype(np.float32),
             anchors=np.stack(self.anchors, axis=0).astype(np.float32),
@@ -2997,6 +3026,7 @@ class Stage0CupClassifier:
             rect_lengths=rect_lengths,
             rect_concat=rect_concat,
         )
+        os.replace(tmp_out, out)
         return out
 
     def load_bank(self, path: str | Path) -> None:
