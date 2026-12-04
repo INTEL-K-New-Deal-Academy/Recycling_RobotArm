@@ -2363,13 +2363,13 @@ class Stage0CupClassifier:
         best_cup_raw_score = float(scores[best_cup_raw_idx])
         best_cup_raw_ex = float(ex_max[best_cup_raw_idx])
 
-        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 크기의 이물질이 섞인 오답 슬롯에 크기 패널티 미적용)
+        # 네거티브 슬롯 우선 기각 (보로노이 경계 침범 방지를 위해 순수 1-NN 경쟁에 +0.01 진짜 컵 보호 마진 적용)
         if neg_indices:
             best_neg_idx = max(neg_indices, key=lambda i: float(ex_max[i]))
             neg_nm = self.class_names[best_neg_idx]
             req_margin = self.cfg.negative_slot_margin
             if (
-                float(ex_max[best_neg_idx]) >= best_cup_raw_ex
+                float(ex_max[best_neg_idx]) >= best_cup_raw_ex + 0.01
                 or float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
             ):
                 neg_ex_val = float(ex_max[best_neg_idx])
@@ -2485,8 +2485,11 @@ class Stage0CupClassifier:
                     u_color = 1.0
                     color_ood = True
                 else:
-                    q_col = _l2_normalize_np(q_col_raw)
-                    vq_col = _l2_normalize_np(vq_col_raw, axis=-1)
+                    # V4 색대립 대비 선명화(|x|^1.35): 선명한 빨강(R-G+)과 살색·베이지·주황(Y-B+ 혼합) 차이를 극대화
+                    q_sharp = np.sign(q_col_raw) * (np.abs(q_col_raw) ** 1.35)
+                    vq_sharp = np.sign(vq_col_raw) * (np.abs(vq_col_raw) ** 1.35)
+                    q_col = _l2_normalize_np(q_sharp)
+                    vq_col = _l2_normalize_np(vq_sharp, axis=-1)
                     u_color = float(max(0.0, 1.0 - float((vq_col @ q_col).max())))
                     color_ood = u_color >= self.cfg.bg_free_color_threshold
 
