@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-# 녹화 데이터는 팀 공유 드라이브에 (CLAUDE.md 4.5). 자세(data/poses.json)·캘리브레이션은 Git 에 올린다
+# 녹화 데이터는 팀 공유 드라이브에 (CLAUDE.md 4.5). 캘리브레이션은 Git 에 올리고,
+# 자세(data/poses.json)는 #37 티칭을 마친 뒤 올린다 (아직 없음)
 data/recordings/
