@@ -32,7 +32,7 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
         "--height",
         str(sec.get("height", rt.get("height", 480))),
         "--fps",
-        str(sec.get("fps", rt.get("fps", 15))),
+        str(sec.get("fps", rt.get("fps", 30))),
         "--bank",
         str(sec["bank"]),
     ]

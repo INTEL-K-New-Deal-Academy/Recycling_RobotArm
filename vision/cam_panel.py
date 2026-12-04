@@ -147,7 +147,7 @@ class Panel:
         height: int,
         bank: Path,
         follow: bool = False,
-        cam_fps: int = 15,
+        cam_fps: int = 30,
         bg_free: bool = False,
     ):
         self.follow = follow
@@ -1030,7 +1030,7 @@ def make_handler(panel: Panel):
                             jpg = panel.jpeg
                         if jpg:
                             self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
-                        time.sleep(0.066)
+                        time.sleep(0.033)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
             else:
@@ -1141,7 +1141,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--fps", type=int, default=15, help="카메라 캡처 FPS (기본 15 — 단일 USB 허브 2대 동시 구동용)")
+    ap.add_argument("--fps", type=int, default=30, help="카메라 캡처 FPS (기본 30)")
     ap.add_argument("--bank", default=str(CUP_BANK), help=f"컵 기억 파일 (기본 {CUP_BANK})")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 네트워크의 다른 기기에서도 보기")
     ap.add_argument("--port", type=int, default=8765)
