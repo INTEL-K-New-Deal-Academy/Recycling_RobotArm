@@ -605,9 +605,10 @@ class TestStage0CupClassifier(unittest.TestCase):
             is_cup=True,
             has_lid=True,
         )
-        # 완전히 처음 보는 빈 배경 B -> EMPTY (오탐 0)
+        # 완전히 처음 보는 빈 배경 B -> 비타깃(OTHER_TRASH, is_cup=False, 오탐 0)
         p_empty_b = clf_arm.predict(bg_b)
-        self.assertEqual(p_empty_b.status, "EMPTY", msg=f"false positive on unseen empty bg_b: {p_empty_b}")
+        self.assertFalse(p_empty_b.is_cup, msg=f"false positive on unseen empty bg_b: {p_empty_b}")
+        self.assertEqual(p_empty_b.status, "OTHER_TRASH", msg=f"expected OTHER_TRASH in bg_free: {p_empty_b}")
         # 완전히 처음 보는 배경 B + 옆으로 크게 이동(dx=+14)한 컵 -> 배경 차분 없이 공명 탐지!
         p_cup_b = clf_arm.predict(_draw_red_cup(bg_b, dx=14))
         self.assertEqual(p_cup_b.status, "paper_cup_with_lid", msg=f"missed cup on unseen bg_b: {p_cup_b}")

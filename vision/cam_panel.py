@@ -37,7 +37,7 @@ RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
-STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "기타 쓰레기 (집지 않음)"}
+STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)"}
 
 
 def _unknown_cup(seq: int = 0) -> dict:

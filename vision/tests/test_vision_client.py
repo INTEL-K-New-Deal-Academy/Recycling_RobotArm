@@ -324,14 +324,16 @@ class TestVisionClientAndLauncher(unittest.TestCase):
                 self.assertEqual(len(p.clf.rect_queries), 1)
                 self.assertEqual(p.clf.rect_queries[0].shape[1], 260)
 
-                # 완전히 다른 배경 B에서 컵 즉시 공명 탐지 & 빈 배경 B는 EMPTY
+                # 완전히 다른 배경 B에서 컵 즉시 공명 탐지 & 빈 배경 B는 비타깃(OTHER_TRASH, is_cup=False)
                 bg_b = np.full((120, 160, 3), (62, 96, 152), dtype=np.uint8)
                 bg_b[80:120, :] = (128, 98, 72)
                 cup_b = bg_b.copy()
                 cup_b[40:106, 70:118] = (205, 28, 32)
                 cup_b[30:42, 68:120] = (242, 242, 245)
                 cup_b[10:30, 92:96] = (18, 18, 22)
-                self.assertEqual(p.clf.predict_bg_free(bg_b)[0].status, "EMPTY")
+                p_bg_b = p.clf.predict_bg_free(bg_b)[0]
+                self.assertFalse(p_bg_b.is_cup)
+                self.assertEqual(p_bg_b.status, "OTHER_TRASH")
                 self.assertEqual(p.clf.predict_bg_free(cup_b)[0].status, "paper_cup_with_lid")
 
                 # 실시간 모드 토글(Option A <-> Option B)

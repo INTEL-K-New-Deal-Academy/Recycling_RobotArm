@@ -2551,58 +2551,10 @@ class Stage0CupClassifier:
                     matched_trash = pred
 
         if not verified:
-            # 컵이 공명하지 않았더라도 등록된 오답 슬롯(not_cup_*)과 강하게 일치(>=0.78)하면 OTHER_TRASH 반환
+            # 배경 무관 공명(Option A)에는 배경 예측(EMPTY) 개념을 두지 않고,
+            # 등록 컵이 공명하지 않은 모든 비타깃(빈 배경·이물질)은 일관되게 OTHER_TRASH(is_cup=False)로 통일한다.
             if matched_trash is not None:
                 return [matched_trash]
-            neg_ids = [i for i, nm in enumerate(self.class_names) if not bool(self.class_meta[nm]["is_cup"])]
-            if neg_ids:
-                ring_c = self._local_ring_mask_and_bg(s128, e_side, (4, 1, 59, 62))
-                if ring_c is not None:
-                    obj_s, ref_box, cxy, area_s, loc_bg_rgb, loc_bg_e, rc = ring_c
-                    if rc >= 2.0:
-                        t_loc = self.np_stage0.group_transient(e_side, loc_bg_e)
-                        desc_n = self._build_descriptor_from_blob(
-                            s128=s128,
-                            e_side=e_side,
-                            t_side=t_loc,
-                            obj_s=obj_s,
-                            box_s=ref_box,
-                            center_xy=cxy,
-                            area_s=area_s,
-                            bg_rgb128=loc_bg_rgb,
-                            bg_e64=loc_bg_e,
-                        )
-                        if desc_n["vec"] is not None:
-                            q272 = _l2_normalize_np(desc_n["vec"][:272])
-                            qr = desc_n.get("rect_260")
-                            best_neg = 0.0
-                            for ni in neg_ids:
-                                sm = float((_l2_normalize_np(self.val_queries[ni][:, :272], axis=-1) @ q272).max())
-                                rq = (
-                                    self.rect_queries[ni]
-                                    if (ni < len(self.rect_queries) and len(self.rect_queries[ni]) > 0)
-                                    else _l2_normalize_np(self.val_queries[ni][:, :260], axis=-1)
-                                )
-                                sr = float((rq @ qr).max()) if qr is not None else 0.0
-                                best_neg = max(best_neg, sm, 0.96 * sr)
-                            if best_neg >= 0.78:
-                                return [
-                                    CupClassification(
-                                        status="OTHER_TRASH",
-                                        cup_type="OTHER_TRASH",
-                                        is_cup=False,
-                                        is_transparent=False,
-                                        has_lid=None,
-                                        confidence=round(best_neg, 4),
-                                        u_geom=round(max(0.0, 1.0 - best_neg), 4),
-                                        margin=1.0,
-                                        center_xy=cxy,
-                                        bbox=desc_n["bbox128"],
-                                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                                        backend=f"{self.backend}+bg_free",
-                                        used_fallback=False,
-                                    )
-                                ]
             return []
         # 신뢰도 순 정렬 후 NMS 적용. 단, 서로 겹치는 동일 컵 쌍에서 몸통만 자른 부분 박스(has_lid=False)가
         # 위쪽 뚜껑·빨대까지 포함한 전체 박스(has_lid=True)를 근소한 차이(<=0.12)로 삼키지 않도록 쌍별 타이브레이크한다.
@@ -2651,8 +2603,8 @@ class Stage0CupClassifier:
         if not kept:
             return [
                 CupClassification(
-                    status="EMPTY",
-                    cup_type="EMPTY",
+                    status="OTHER_TRASH",
+                    cup_type="OTHER_TRASH",
                     is_cup=False,
                     is_transparent=False,
                     has_lid=None,
