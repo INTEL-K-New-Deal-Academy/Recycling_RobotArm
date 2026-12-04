@@ -99,6 +99,8 @@ class AdaptiveHookConfig:
     empty_load_baseline: float = 0.0
     # `check_lid` 도착 후 암캠 StableVoter(n=3) 신선 프레임 확정 대기 (초)
     lid_check_wait_sec: float = 0.65
+    # True(거름망 모드): 고정 판자 통과(`board_start`→`board_end`)를 생략하고 걸쇠 해제 후 바로 거름망 쏟기로 이동
+    skip_board: bool = False
 
 
 class WeightCompRLS:
@@ -540,10 +542,11 @@ class AdaptiveHookController:
             self.arm.go("hook_clear", speed=self.arm.speed_hook)
         time.sleep(self.arm.cfg["wait"]["lid_drop_sec"])
 
-        _go_pose_with_lift_offset(self.arm, "board_start", lift_delta_deg, self.arm.speed_carry, self.cfg)
-        _straight_to_with_lift_offset(self.arm, "board_end", lift_delta_deg, self.arm.speed_board, self.cfg)
-        self._behind_board = True
-        time.sleep(self.arm.cfg["wait"]["board_drop_sec"])
+        if not self.cfg.skip_board:
+            _go_pose_with_lift_offset(self.arm, "board_start", lift_delta_deg, self.arm.speed_carry, self.cfg)
+            _straight_to_with_lift_offset(self.arm, "board_end", lift_delta_deg, self.arm.speed_board, self.cfg)
+            self._behind_board = True
+            time.sleep(self.arm.cfg["wait"]["board_drop_sec"])
 
     def _check_lid_removed(
         self,
@@ -657,8 +660,9 @@ class AdaptiveHookController:
                     self.arm.home()
                     return trial
             else:
-                self.arm.pass_board()
-                self._behind_board = True
+                if not self.cfg.skip_board:
+                    self.arm.pass_board()
+                    self._behind_board = True
 
             _write_arm_status(True, "pour_drop")
             if not self._run_bspline_path(("pour_ready", "pour_tilt"), speed=self.arm.speed_carry):
@@ -714,6 +718,56 @@ def make_manual_lid_checker() -> Callable[[int, float], bool]:
     return _check
 
 
+def run_conveyor_loop(
+    ctrl: AdaptiveHookController,
+    cam1_client,
+    lid_checker: Callable[[int, float], bool],
+    *,
+    pi_client=None,
+    max_cycles: int = 0,
+    poll_sec: float = 0.15,
+) -> int:
+    """`cam1(:8765)` → (선택) `PiClient` 벨트 제어 → `AdaptiveHookController` 연속 통합 루프 (`main/` 무수정)."""
+    def _belt(on: bool) -> None:
+        if pi_client is not None:
+            if on:
+                pi_client.belt_on()
+            else:
+                pi_client.belt_off()
+        else:
+            log.info("[벨트 시뮬] %s", "ON (출발)" if on else "OFF (정지)")
+
+    last_seq = 0
+    done = 0
+    _belt(True)
+    log.info("컨베이어 통합 루프 시작 (cam1 감시 중, Ctrl+C 종료)")
+    try:
+        while max_cycles <= 0 or done < max_cycles:
+            try:
+                snap = cam1_client.poll_cup()
+            except Exception as e:  # noqa: BLE001
+                log.warning("cam1 조회 대기 중: %s", e)
+                time.sleep(max(0.2, poll_sec))
+                continue
+            if snap["is_cup"] and snap["seq"] != last_seq:
+                last_seq = int(snap["seq"])
+                lid = True if snap["has_lid"] is None else bool(snap["has_lid"])
+                log.info("새 컵 감지 (seq=%d, has_lid=%s) → 벨트 정지 후 처리 시작", last_seq, lid)
+                _belt(False)
+                ctrl.process_cup_adaptive(lid_checker, has_lid=lid)
+                done += 1
+                if max_cycles <= 0 or done < max_cycles:
+                    _belt(True)
+            else:
+                time.sleep(max(0.02, poll_sec))
+    finally:
+        try:
+            _belt(False)
+        except Exception:  # noqa: BLE001
+            pass
+    return done
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     ap = argparse.ArgumentParser(description="무게 대응 걸쇠 보정 + 실패 시 시행착오 자가학습 제어기")
@@ -721,6 +775,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--slow", action="store_true", help="처음 실기 시험 시 느린 안전 속도(--slow)")
     ap.add_argument("--manual-check", action="store_true", help="암캠 대신 터미널 y/n으로 뚜껑 성공 여부 확인")
     ap.add_argument("--arm-cam", action="store_true", help="암캠(:8766 GET /cup)으로 뚜껑 제거 자동 판정")
+    ap.add_argument("--no-board", action="store_true", help="거름망 모드: 판자 통과 생략, 걸쇠 해제 후 바로 쏟기")
+    ap.add_argument("--loop", action="store_true", help="cam1(:8765) 감시 + (선택 Pi 벨트) 연속 통합 루프 실행")
+    ap.add_argument("--pi-host", default="", help="실제 Pi 벨트 제어 호스트 IP (비우면 벨트 로그 시뮬)")
+    ap.add_argument("--pi-port", type=int, default=8000, help="Pi 패널 포트 (기본 8000)")
+    ap.add_argument("--max-cycles", type=int, default=0, help="--loop 최대 처리 컵 수 (0=Ctrl+C까지 계속)")
     ap.add_argument("--calibrate-empty", action="store_true", help="빈 컵을 든 상태에서 무게·처짐 영점을 측정해 저장")
     ap.add_argument("--rls-path", default=str(DEFAULT_HOOK_RLS_PATH))
     ap.add_argument("--reset-rls", action="store_true", help="학습된 무게 보정 RLS 초기화(스냅백)")
@@ -742,8 +801,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rls_path.unlink()
         print("RLS 무게 보정 기억 초기화(스냅백) 완료.")
 
+    cfg = AdaptiveHookConfig(skip_board=bool(args.no_board))
     with CupArm.from_config(port=args.port, slow=args.slow) as arm:
-        ctrl = AdaptiveHookController(arm, rls_path=rls_path)
+        ctrl = AdaptiveHookController(arm, rls_path=rls_path, cfg=cfg)
         if args.calibrate_empty:
             arm.pick_cup()
             wr = ctrl.calibrate_empty_cup(save_rls=True)
@@ -751,7 +811,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"빈 컵 영점 보정 완료: {wr}")
             return 0
 
-        if args.port == "fake" and not args.manual_check and not args.arm_cam:
+        if args.arm_cam:
+            from vision.vision_client import VisionClient
+
+            cli = VisionClient.from_config("arm_cam")
+            checker = make_arm_cam_lid_checker(cli)
+        elif args.manual_check:
+            checker = make_manual_lid_checker()
+        elif args.port == "fake" and not args.loop:
             # 가상 팔 데모: 무거운 컵(w=0.8, 정답 보정 +3.5°)을 2회 실행해 1회차 시행착오 → 2회차 1트 성공 시연
             true_needed = 3.5
 
@@ -763,14 +830,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 res = ctrl.process_cup_adaptive(_sim_checker, has_lid=True, weight_override=wr)
                 print(f"[가상 팔 에피소드 {ep}] {res}")
             return 0
-
-        if args.arm_cam:
-            from vision.vision_client import VisionClient
-
-            cli = VisionClient.from_config("arm_cam")
-            checker = make_arm_cam_lid_checker(cli)
         else:
             checker = make_manual_lid_checker()
+
+        if args.loop:
+            from vision.vision_client import VisionClient
+
+            cam1 = VisionClient.from_config("cam1")
+            pi = None
+            if args.pi_host:
+                from interfaces.pi_http import PiClient
+
+                pi = PiClient(host=args.pi_host, port=args.pi_port)
+            done = run_conveyor_loop(ctrl, cam1, checker, pi_client=pi, max_cycles=args.max_cycles)
+            print(f"통합 루프 종료 (총 처리 {done}컵)")
+            return 0
+
         res = ctrl.process_cup_adaptive(checker, has_lid=True)
         print("최종 결과:", res)
     return 0

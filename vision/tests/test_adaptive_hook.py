@@ -19,6 +19,7 @@ from vision.adaptive_hook import (
     _go_pose_with_lift_offset,
     make_arm_cam_lid_checker,
     measure_cup_weight,
+    run_conveyor_loop,
 )
 from vision.vision_client import FakeVisionClient
 
@@ -265,6 +266,37 @@ class TestAdaptiveHook(unittest.TestCase):
         j4_traj = [m[4] for m in arm.bot.moved_angles]
         self.assertGreater(max(j4_traj), 15.0)
         self.assertLessEqual(max(j4_traj), 19.0 + 1e-6)
+
+    def test_strainer_no_board_mode_and_conveyor_loop(self) -> None:
+        """거름망 모드(skip_board=True)에서 판자 통과 생략 + cam1/Pi 벨트 연속 통합 루프 검증."""
+        arm = _MockCupArm()
+        cfg = AdaptiveHookConfig(skip_board=True, settle_measure_sec=0.0, lid_check_wait_sec=0.0)
+        ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
+
+        class _FakePi:
+            def __init__(self) -> None:
+                self.events: List[str] = []
+
+            def belt_on(self) -> str:
+                self.events.append("ON")
+                return "ok"
+
+            def belt_off(self) -> str:
+                self.events.append("OFF")
+                return "ok"
+
+        cam1 = FakeVisionClient()
+        cam1.set(status="paper_cup_with_lid", is_cup=True, has_lid=True, stable=True, seq=1, age_sec=0.05)
+        pi = _FakePi()
+        done = run_conveyor_loop(ctrl, cam1, lambda _a, _d: True, pi_client=pi, max_cycles=1, poll_sec=0.01)
+        self.assertEqual(done, 1)
+        self.assertEqual(pi.events, ["ON", "OFF", "OFF"])
+        # 거름망 모드이므로 board_start / board_end / pass_board 는 절대 호출되지 않아야 함
+        self.assertNotIn("go:board_start", arm.log)
+        self.assertNotIn("straight:board_end", arm.log)
+        self.assertNotIn("pass_board", arm.log)
+        self.assertIn("go:hook_ready", arm.log)
+        self.assertIn("grip:release", arm.log)
 
 
 if __name__ == "__main__":
