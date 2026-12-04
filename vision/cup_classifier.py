@@ -103,9 +103,9 @@ class CupClassifierConfig:
     enable_bg_free_resonance: bool = True  # 배경 차분 없이 Stage 0 적분 영상 + 국소 테두리 링(Center-Surround)으로 컵 직접 공명 탐지
     detect_other_trash: bool = True  # False면 Option A(순수 컵 공명 전용, 암캠 권장), True면 Option B(하이브리드, 벨트캠 권장)
     bg_free_coarse_thresh: float = 0.56  # Coarse 260D 슬라이딩 공명 후보 채택 하한
-    bg_free_u_threshold: float = 0.28  # Fine 272D/rect_260 배경 무관 ART 경계도 상한
+    bg_free_u_threshold: float = 0.24  # Fine 272D/rect_260 배경 무관 ART 경계도 상한 (0.76 미만 저유사 오탐 차단)
     bg_free_sil_threshold: float = 0.38  # 배경 무관 국소 테두리 링 마스크 실루엣 ART 경계도 상한
-    bg_free_color_threshold: float = 0.30  # 배경 무관 52D 색대립(R-G/B-Y) OOD 상한 (다른 색 우유팩·노란 테이프 즉시 차단)
+    bg_free_color_threshold: float = 0.30  # 배경 무관 52D 색대립(R-G/B-Y) OOD 상한 (우유팩 0.35·주황컵 0.33·노란테이프 0.39~0.69 차단)
     bg_free_ring_contrast_min: float = 0.14  # 국소 테두리 링 대비 최소 전경 대비(빈 배경·대형 물체 부분 크롭 차단)
     enable_resnet_fallback: bool = False
     fallback_margin_threshold: float = 0.025
@@ -2378,7 +2378,7 @@ class Stage0CupClassifier:
                     self.last_debug["top1_label"] = neg_nm
                     self.last_debug["matched_negative"] = neg_nm
                     self.last_debug["neg_ex_sim"] = round(neg_ex_val, 4)
-                if neg_ex_val >= 0.78 and ring_contrast >= 2.0:
+                if neg_ex_val >= 0.72 and ring_contrast >= 0.30:
                     return CupClassification(
                         status="OTHER_TRASH",
                         cup_type="OTHER_TRASH",
@@ -2506,8 +2506,8 @@ class Stage0CupClassifier:
         eff_u_thresh = min(
             self.cfg.bg_free_u_threshold,
             max(
-                0.24,
-                class_self_u * self.cfg.self_sim_ood_scale + self.cfg.self_sim_ood_margin + 0.06,
+                0.20,
+                class_self_u * self.cfg.self_sim_ood_scale + self.cfg.self_sim_ood_margin + 0.04,
             ),
         )
 
@@ -2578,6 +2578,7 @@ class Stage0CupClassifier:
         """이미 계산된 Stage 0 피처맵 위에서 배경 차분 없이 공명하는 모든 등록 컵을 찾는다."""
         hits = self._scan_resonance_candidates(e_side, max_candidates=max(4, max_objects + 1))
         verified: List[CupClassification] = []
+        neg_rejections: List[CupClassification] = []
         matched_trash: Optional[CupClassification] = None
         for idx_h, (_, box_s, _) in enumerate(hits):
             ring_res = self._local_ring_mask_and_bg(s128, e_side, box_s)
@@ -2600,8 +2601,26 @@ class Stage0CupClassifier:
             if pred.is_cup:
                 verified.append(pred)
             elif pred.status == "OTHER_TRASH":
+                neg_rejections.append(pred)
                 if matched_trash is None or pred.confidence > matched_trash.confidence:
                     matched_trash = pred
+
+        # 네거티브 IOR 억제: 같은 물체 위에서 중심 후보(hit#0)가 이미 오답 슬롯(not_cup_*)과 더 강하게 일치해 기각됐는데,
+        # 옆으로 몇 px 어긋난 부분 창(hit#1..4)이 빈틈으로 컵 오탐을 내지 못하도록 겹치는 컵 후보를 억제한다.
+        if verified and neg_rejections:
+            filtered_verified: List[CupClassification] = []
+            for cand in verified:
+                suppressed_by_neg = any(
+                    (
+                        _bbox_iou(cand.bbox, nr.bbox) >= 0.30
+                        or _bbox_containment(cand.bbox, nr.bbox) >= 0.55
+                    )
+                    and float(nr.confidence) >= float(cand.confidence) - 0.02
+                    for nr in neg_rejections
+                )
+                if not suppressed_by_neg:
+                    filtered_verified.append(cand)
+            verified = filtered_verified
 
         if not verified:
             # 배경 무관 공명(Option A)에는 배경 예측(EMPTY) 개념을 두지 않고,
