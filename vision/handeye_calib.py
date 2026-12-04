@@ -327,7 +327,7 @@ class JawSilhouetteModel:
 
 
 class WiggleRig(Protocol):
-    """Robot + camera I/O used by the calibrator (sim: `vision/sim/handeye_sim.py`, real: Pi 5 driver)."""
+    """Robot + camera I/O protocol used by the calibrator (unit-test mock or real camera/arm driver)."""
 
     def move_and_settle(self, q6: np.ndarray) -> np.ndarray: ...  # returns measured q6
 

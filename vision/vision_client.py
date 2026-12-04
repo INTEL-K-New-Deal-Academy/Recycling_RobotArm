@@ -1,6 +1,6 @@
 """비전 HTTP 표준 클라이언트 (메인 프로그램 · 팀원 · 상태 확인 공용).
 
-`vision/cam_panel.py` 가 제공하는 평탄 11키 `GET /cup` API 를 외부 패키지 없이
+`vision/cam_panel.py` 가 제공하는 평탄 12키 `GET /cup` API 를 외부 패키지 없이
 표준 라이브러리(`urllib`)만으로 읽는다 (`interfaces/pi_http.py` 와 동일한 패턴).
 
 팀원(메인 프로그램) 사용 예:
@@ -107,7 +107,7 @@ class VisionError(RuntimeError):
 
 
 class VisionClient:
-    """`GET /cup` 평탄 11키 HTTP 클라이언트."""
+    """`GET /cup` 평탄 12키 HTTP 클라이언트."""
 
     def __init__(
         self,
@@ -293,7 +293,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--port", type=int, default=None, help="포트 덮어쓰기")
     ap.add_argument("--watch", action="store_true", help="0.5초마다 실시간 출력 (Ctrl+C 종료)")
     ap.add_argument("--reset-bg", action="store_true", help="패널에 빈 화면 다시 기억 요청")
-    ap.add_argument("--json", action="store_true", dest="as_json", help="원본 11키 JSON 그대로 출력")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="원본 12키 JSON 그대로 출력")
     args = ap.parse_args(argv)
 
     client = VisionClient.from_config(args.role)

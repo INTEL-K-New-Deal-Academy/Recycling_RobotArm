@@ -2,14 +2,14 @@
 
     python -m vision.cam_panel --camera 2            # 노트북에서 (브라우저가 자동으로 열림)
     python -m vision.cam_panel --camera 2 --fake-cam # 카메라 없이 화면 구성만 확인
-    python -m vision.cam_panel --camera 0 --host 0.0.0.0   # 라즈베리파이에서 띄우고 노트북 브라우저로 보기
+    python -m vision.cam_panel --camera 2 --host 0.0.0.0   # 비전 노트북에서 띄우고 같은 네트워크 기기에서도 보기
 
 - ① 카메라: MJPEG 실시간 스트림. 인식한 물체에 상자·이름을 겹쳐 그린다.
-- ② 인식: `vision.enroll_cups` 로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
-     팔이 움직이는 동안은 화면 전체가 바뀌어 배경 비교가 의미 없으므로 판별을 쉰다.
+- ② 인식: `vision.enroll_cups` 또는 웹 1클릭으로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
+     팔 부착 암캠(`--pause-on-arm-move`)은 팔이 움직이는 동안 판별을 쉰다.
 - 메인 프로그램용: GET http://<노트북>:8765/cup → {"status": "paper_cup_with_lid", "has_lid": true,
-     "confidence": 0.93, "stable": true, ...}  (stable = 같은 판별이 연속 3번, 약 1초)
-     카메라 두 대면 패널을 두 개 띄운다: 캠1 --port 8765, 암캠 --port 8766 --bank robot_state/memory/grip_bank.npz
+     "confidence": 0.93, "stable": true, "seq": 1, ...}  (평탄 12키, stable = 같은 판별 연속 3회)
+     카메라 두 대면 패널을 두 개 띄운다: 캠1 --role cam1 --port 8765, 암캠 --role arm_cam --port 8766 --bank robot_state/memory/arm_bank.npz
 - ③ 행동: `vision.run_dtra_arm` 이 남기는 robot_state/arm_status.json 을 읽어 현재 단계·자세·관절 명령을 보여 준다.
      (팔 포트는 열지 않는다 — 구동 프로그램과 포트를 다투지 않음)
 """
@@ -580,7 +580,7 @@ class Panel:
         roi_box=None,
         geom: Optional[dict] = None,
     ) -> None:
-        """메인 프로그램용 평탄 11키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
+        """메인 프로그램용 평탄 12키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
         from vision.dtra_see import map_detection_geometry
 
         conf_f = float(conf)
@@ -754,7 +754,7 @@ class Panel:
         fps: float = RECORD_FPS,
         out_dir: Path = RECORD_DIR,
     ) -> dict:
-        """10fps 로 원본(`.mp4`) + 오버레이(`_annot.mp4`) + 프레임별 11키 로그(`.jsonl`) 3종을 동시 녹화한다."""
+        """15fps 로 원본(`.mp4`) + 오버레이(`_annot.mp4`) + 프레임별 12키 로그(`.jsonl`) 3종을 동시 녹화한다."""
         with self._rec_lock:
             target_on = (not self._rec_active) if on is None else bool(on)
             if target_on:
@@ -1209,7 +1209,7 @@ def make_handler(panel: Panel):
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 카메라 실시간 패널")
     ap.add_argument("--role", default="", help="카메라 역할명 (예: cam1, arm_cam — 탭 제목·녹화 파일명 구분)")
-    ap.add_argument("--camera", type=int, default=2, help="카메라 번호 (노트북 + icspring 팔 카메라 = 2)")  # TODO: 실기 확인 필요 (장비마다 다름)
+    ap.add_argument("--camera", type=int, default=2, help="카메라 번호 (CAM 1 웹캠 기본 2, 암캠 기본 3 — config.yaml 참조)")
     ap.add_argument("--fake-cam", action="store_true", help="카메라 없이 화면 구성만 확인")
     ap.add_argument("--follow", action="store_true",
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")
