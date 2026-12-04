@@ -157,6 +157,7 @@ class TestAdaptiveHook(unittest.TestCase):
             settle_measure_sec=0.0,
             lid_check_wait_sec=0.0,
             retry_step_offsets_deg=(2.0, -2.0, 4.0),
+            skip_board=False,
         )
         with tempfile.TemporaryDirectory() as td:
             rls_path = Path(td) / "hook_rls.json"
@@ -209,7 +210,7 @@ class TestAdaptiveHook(unittest.TestCase):
     def test_retry_exhaustion_routes_via_board_bypass_before_home(self) -> None:
         """모든 재시도가 실패했을 때 판자를 뚫지 않고 반드시 board_bypass를 경유한 뒤 home으로 복귀하는지 검증."""
         arm = _MockCupArm()
-        cfg = AdaptiveHookConfig(max_retries=1, settle_measure_sec=0.0, lid_check_wait_sec=0.0)
+        cfg = AdaptiveHookConfig(max_retries=1, settle_measure_sec=0.0, lid_check_wait_sec=0.0, skip_board=False)
         ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
         wr = WeightReading(weight_index=1.0, sag_deg={2: 4.0, 3: 0.0, 4: 0.0}, load_raw={2: 400.0, 3: 0.0, 4: 0.0})
         res = ctrl.process_cup_adaptive(lambda _a, _d: False, has_lid=True, weight_override=wr)
@@ -268,9 +269,10 @@ class TestAdaptiveHook(unittest.TestCase):
         self.assertLessEqual(max(j4_traj), 19.0 + 1e-6)
 
     def test_strainer_no_board_mode_and_conveyor_loop(self) -> None:
-        """거름망 모드(skip_board=True)에서 판자 통과 생략 + cam1/Pi 벨트 연속 통합 루프 검증."""
+        """기본 거름망 모드(skip_board=True 기본값)에서 판자 통과 생략 + cam1/Pi 벨트 연속 통합 루프 검증."""
         arm = _MockCupArm()
-        cfg = AdaptiveHookConfig(skip_board=True, settle_measure_sec=0.0, lid_check_wait_sec=0.0)
+        cfg = AdaptiveHookConfig(settle_measure_sec=0.0, lid_check_wait_sec=0.0)
+        self.assertTrue(cfg.skip_board)
         ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
 
         class _FakePi:

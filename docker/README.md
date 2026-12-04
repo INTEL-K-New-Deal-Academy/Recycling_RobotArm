@@ -1,9 +1,9 @@
-# docker — 컨테이너 설정
+# docker — 컨테이너 설정 (미사용)
 
 담당: **D (승준, @5Color)**
 
-`robot-delivery`의 로봇팔 이미지(`ros:humble-ros-base` 바탕)를 이어서 씁니다. 규칙은 CLAUDE.md 5절을 따릅니다.
+> **2026-12-03 결정 (#54): 이 프로젝트에서는 Docker를 사용하지 않습니다.**
+> - **비전·카메라 2대 (`CAM 1`, `로봇팔 카메라`)**: 노트북 Python 3.12 가상환경에서 `vision.launch` / `vision.cam_panel`로 직접 실행합니다.
+> - **컨베이어 벨트·로봇팔**: 라즈베리파이 5에서 `panel/panel.py`가 단독으로 포트를 열고 HTTP(`:8000`)로 제어합니다.
 
-## 할 일 (TBD)
-- 이 프로젝트용 이미지 이름·버전, docker-compose 서비스 구성
-- 장치 연결: 로봇팔 USB 시리얼, 카메라 3대, 아두이노
+기존 `ros:humble-ros-base` · 카메라 3대 · 아두이노 기반 Docker 구성 계획은 폐기되었으며, 본 폴더는 레포 기록 보존용으로만 유지합니다.

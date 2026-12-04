@@ -96,15 +96,20 @@ class CupClassifierConfig:
     enroll_hflip_aug: bool = True  # 등록 시 배경 정렬을 유지한 채 물체 특징만 좌우 반전 프로토타입 자동 추가
     color_weight: float = 0.95  # Stage 0 색상 채널(12:16) 가중치 (빨간 컵·은색 캔·흰 뚜껑 색대립 강화)
     max_exemplars_per_class: int = 96
-    max_negative_exemplars: int = 256  # 다양한 이물질·오답(is_cup=False)을 넉넉히 수용하는 전용 상한
+    max_negative_exemplars: int = 48  # 오답 정예 보초(Bounded Coreset) 상한: 96+장 포화·보로노이 침범 원천 방지
+    neg_encroachment_ceiling: float = 0.90  # 오답 입장 심사(No-Encroachment Gate): 등록 컵과 이 이상 닮은 오염 샷은 저장 거부
+    neg_dedup_cos: float = 0.96  # 오답 온라인 중복 억제 임계값 (동일 각도 연사 시 병합)
     self_mask_dilate_px: int = 2
     bg_alpha: float = 0.05
     fg_dilate_px: int = 3
     enable_bg_free_resonance: bool = True  # 배경 차분 없이 Stage 0 적분 영상 + 국소 테두리 링(Center-Surround)으로 컵 직접 공명 탐지
     detect_other_trash: bool = True  # False면 Option A(순수 컵 공명 전용, 암캠 권장), True면 Option B(하이브리드, 벨트캠 권장)
     bg_free_coarse_thresh: float = 0.56  # Coarse 260D 슬라이딩 공명 후보 채택 하한
-    bg_free_u_threshold: float = 0.28  # Fine 272D/rect_260 배경 무관 ART 경계도 상한
+    bg_free_u_threshold: float = 0.24  # Fine 272D/rect_260 배경 무관 ART 경계도 상한 (0.76 미만 저유사 오탐 차단)
     bg_free_sil_threshold: float = 0.38  # 배경 무관 국소 테두리 링 마스크 실루엣 ART 경계도 상한
+    bg_free_color_threshold: float = 0.30  # 배경 무관 진짜 (20,4,3) 52D 색대립 OOD 상한 (미등록 투명컵 0.31·손+캔 0.32+ 차단, 흰 보드 컵 0.27 보존)
+    bg_free_body_color_threshold: float = 0.38  # V4 부위 결속(Part-Binding): 컵 몸통(row 2..3)+전역 색프로파일 28D OOD 상한
+    bg_free_top_color_threshold: float = 0.45  # V4 부위 결속(Part-Binding): 상단 입구/뚜껑(row 0..1) 24D 색대립 OOD 상한 (손+캔 융합 차단)
     bg_free_ring_contrast_min: float = 0.14  # 국소 테두리 링 대비 최소 전경 대비(빈 배경·대형 물체 부분 크롭 차단)
     enable_resnet_fallback: bool = False
     fallback_margin_threshold: float = 0.025
@@ -113,6 +118,91 @@ class CupClassifierConfig:
 def _l2_normalize_np(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
     norm = np.linalg.norm(x, axis=axis, keepdims=True)
     return (x / np.maximum(norm, eps)).astype(np.float32, copy=False)
+
+
+def _extract_color_opponent_parts(
+    mat260: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Stage 0 260D 특징에서 올바른 (20, 4, 3) 색대립(12:16) 전체 52D + 상단(row 0..1) 24D + 하단 몸통(row 2..3) 24D를 추출한다."""
+    a = np.atleast_2d(np.asarray(mat260, dtype=np.float32))
+    g = a[:, :240].reshape(a.shape[0], 20, 4, 3)[:, 12:16, :, :]  # (N, 4, 4, 3)
+    prof = a[:, 240:260][:, 12:16]  # (N, 4)
+    # V4 색대립 대비 선명화(|x|^1.35): 선명한 빨강(R-G+)과 살색·베이지·주황(Y-B+ 혼합) 차이를 극대화
+    gs = np.sign(g) * (np.abs(g) ** 1.35)
+    ps = np.sign(prof) * (np.abs(prof) ** 1.35)
+    full_raw = np.concatenate([gs.reshape(a.shape[0], -1), ps * 2.0], axis=1)  # (N, 52)
+    top_raw = gs[:, :, 0:2, :].reshape(a.shape[0], -1)  # (N, 24) 입구/뚜껑 상단 (로고 회전 무관, 손+캔 합체 차단)
+    body_raw = np.concatenate([gs[:, :, 2:4, :].reshape(a.shape[0], -1), ps * 2.0], axis=1)  # (N, 28) 몸통+전역 색프로파일
+    full_norm = np.linalg.norm(full_raw, axis=1)
+    top_norm = np.linalg.norm(top_raw, axis=1)
+    body_norm = np.linalg.norm(body_raw, axis=1)
+    return (
+        _l2_normalize_np(full_raw, axis=-1),
+        _l2_normalize_np(top_raw, axis=-1),
+        _l2_normalize_np(body_raw, axis=-1),
+        full_norm,
+        top_norm,
+        body_norm,
+    )
+
+
+def _condense_negative_coreset(
+    old_vq: Optional[np.ndarray],
+    old_rq: Optional[np.ndarray],
+    new_vq: np.ndarray,
+    new_rq: np.ndarray,
+    max_cap: int = 48,
+    dedup_cos: float = 0.96,
+    merge_cos: float = 0.88,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """오답(is_cup=False) 슬롯용 온라인 중복 억제 + 다양성 보존 Bounded Coreset 압축.
+
+    - 1단계(중복 억제): 기존 프로토타입과 `cos >= dedup_cos`인 반복 클릭은 개수를 늘리지 않고 이동평균 병합.
+    - 2단계(정예 보초 압축): `max_cap`(기본 48)을 초과하면 서로 가장 중복되는 최근접 쌍`(i, j)`을 찾아
+      유사하면(`>= merge_cos`) 중점 병합하고, 다르면 오래된 중복(`i`)을 제거해 최대 다양성을 유지한다.
+    """
+    cap = max(1, int(max_cap))
+    vq_list: List[np.ndarray] = [] if (old_vq is None or len(old_vq) == 0) else [v.astype(np.float32, copy=True) for v in old_vq]
+    rq_list: List[np.ndarray] = [] if (old_rq is None or len(old_rq) == 0) else [r.astype(np.float32, copy=True) for r in old_rq]
+
+    for v_in, r_in in zip(new_vq, new_rq):
+        vn = _l2_normalize_np(v_in.astype(np.float32, copy=False))
+        rn = _l2_normalize_np(r_in.astype(np.float32, copy=False))
+        if vq_list:
+            mat = np.stack(vq_list, axis=0)
+            sims = mat @ vn
+            best_j = int(np.argmax(sims))
+            if float(sims[best_j]) >= dedup_cos:
+                vq_list[best_j] = _l2_normalize_np(0.75 * vq_list[best_j] + 0.25 * vn)
+                rq_list[best_j] = _l2_normalize_np(0.75 * rq_list[best_j] + 0.25 * rn)
+                continue
+        vq_list.append(vn)
+        rq_list.append(rn)
+
+    vq_arr = np.stack(vq_list, axis=0)
+    rq_arr = np.stack(rq_list, axis=0)
+
+    while len(vq_arr) > cap:
+        gram = vq_arr @ vq_arr.T
+        np.fill_diagonal(gram, -2.0)
+        flat_idx = int(np.argmax(gram))
+        i, j = divmod(flat_idx, gram.shape[1])
+        if i > j:
+            i, j = j, i
+        pair_sim = float(gram[i, j])
+        if pair_sim >= merge_cos:
+            vq_arr[i] = _l2_normalize_np(0.5 * (vq_arr[i] + vq_arr[j]))
+            rq_arr[i] = _l2_normalize_np(0.5 * (rq_arr[i] + rq_arr[j]))
+            keep_mask = np.ones(len(vq_arr), dtype=bool)
+            keep_mask[j] = False
+        else:
+            # 서로 다른 물체끼리 가까울 때는 뭉개지 않고 오래된 쪽(i)을 정리해 최신 경계를 선명하게 유지
+            keep_mask = np.ones(len(vq_arr), dtype=bool)
+            keep_mask[i] = False
+        vq_arr = vq_arr[keep_mask]
+        rq_arr = rq_arr[keep_mask]
+
+    return vq_arr.astype(np.float32, copy=False), rq_arr.astype(np.float32, copy=False)
 
 
 def _estimate_bg_gain(rgb128: np.ndarray, bg128: np.ndarray) -> Optional[np.ndarray]:
@@ -586,6 +676,7 @@ class Stage0CupClassifier:
         self.episodic_trace: np.ndarray = np.zeros(0, dtype=np.float32)
         self.prev_selected: Optional[int] = None
         self.last_debug: Dict[str, Any] = {}
+        self.last_stage0_e: Optional[np.ndarray] = None
 
         # 선택적 ResNet ONNX 보조 라우터 (기본 비활성)
         self._fallback_router: Any = None
@@ -633,12 +724,14 @@ class Stage0CupClassifier:
                     "alpha_scale": self._zero_alpha,
                 },
             )
+            self.last_stage0_e = e_side[0]
             return e_side[0], e_top[0], s1_eih[0, 20:24], s1_av[0, 20:24]
 
         e_s = self.np_stage0.retina_response(side_rgb128)
         e_t = e_s if top_rgb128 is None else self.np_stage0.retina_response(top_in)
         t_s = self.np_stage0.group_transient(e_s, tr_side[0])
         t_t = self.np_stage0.group_transient(e_t, tr_top[0])
+        self.last_stage0_e = e_s
         return e_s, e_t, t_s, t_t
 
     def _normalize_frame_burst(
@@ -1474,36 +1567,109 @@ class Stage0CupClassifier:
 
         for idx, s_rgb in enumerate(side_frames_rgb):
             t_rgb = None if top_frames_rgb is None else top_frames_rgb[idx]
+            harvested_descs: List[Dict[str, Any]] = []
+            # 비컵(오답) 1클릭 학습 시 현재 화면에서 컵으로 오탐(is_cup=True) 중인 부분 윈도우(예: 나란히 놓인 콜라캔·우유팩)를
+            # 정확히 수확해 not_cup 슬롯에 직접 등록하면 다음 프레임부터 1-NN으로 즉시 차단된다.
+            if (not is_cup) and (self.bg_side is None or self.bg_e_side is None) and self.keys:
+                s128_hn = self._prep_rgb128(s_rgb)
+                e_hn, _, _, _ = self._run_stage0_pair(s128_hn, None)
+                hits_hn = self._scan_resonance_candidates(e_hn, max_candidates=4)
+                for _, box_hn, _ in hits_hn:
+                    ring_hn = self._local_ring_mask_and_bg(s128_hn, e_hn, box_hn)
+                    if ring_hn is None:
+                        continue
+                    obj_hn, ref_hn, cxy_hn, area_hn, lbg_hn, lbe_hn, rc_hn = ring_hn
+                    t_hn = self.np_stage0.group_transient(e_hn, lbe_hn)
+                    d_hn = self._build_descriptor_from_blob(
+                        s128=s128_hn,
+                        e_side=e_hn,
+                        t_side=t_hn,
+                        obj_s=obj_hn,
+                        box_s=ref_hn,
+                        center_xy=cxy_hn,
+                        area_s=area_hn,
+                        bg_rgb128=lbg_hn,
+                        bg_e64=lbe_hn,
+                    )
+                    if d_hn.get("vec") is not None:
+                        p_hn = self._classify_descriptor_bg_free(d_hn, t0=0.0, ring_contrast=rc_hn, update_debug=False)
+                        if p_hn.is_cup:
+                            harvested_descs.append(d_hn)
+
             desc = self.extract_descriptor(s_rgb, t_rgb, update_background=False)
-            if desc["empty"] or desc["vec"] is None:
-                continue
-            v = desc["vec"]
-            r260 = desc.get("rect_260")
-            if r260 is None:
-                r260 = _l2_normalize_np(v[:260])
-            vecs_orig.append(v)
-            vecs.append(v)
-            rects.append(r260)
-            if self.cfg.enroll_hflip_aug and desc.get("vec_hflip") is not None:
-                vf = desc["vec_hflip"]
-                if float(np.dot(v, vf)) < 0.995:
-                    vecs.append(vf)
-                    rf = desc.get("rect_260_hflip")
-                    rects.append(_l2_normalize_np(vf[:260]) if rf is None else rf)
-            areas_s.append(int(desc["area_side"]))
-            widths_s.append(int(desc["width_side"]))
-            heights_s.append(int(desc["height_side"]))
-            areas_t.append(int(desc["area_top"]))
-            glosses.append(float(desc.get("gloss_score", 0.0)))
+            if not desc["empty"] and desc["vec"] is not None:
+                harvested_descs.append(desc)
+
+            for d_cur in harvested_descs:
+                v = d_cur["vec"]
+                r260 = d_cur.get("rect_260")
+                if r260 is None:
+                    r260 = _l2_normalize_np(v[:260])
+                vecs_orig.append(v)
+                vecs.append(v)
+                rects.append(r260)
+                if self.cfg.enroll_hflip_aug and d_cur.get("vec_hflip") is not None:
+                    vf = d_cur["vec_hflip"]
+                    if float(np.dot(v, vf)) < 0.995:
+                        vecs.append(vf)
+                        rf = d_cur.get("rect_260_hflip")
+                        rects.append(_l2_normalize_np(vf[:260]) if rf is None else rf)
+                areas_s.append(int(d_cur["area_side"]))
+                widths_s.append(int(d_cur["width_side"]))
+                heights_s.append(int(d_cur["height_side"]))
+                areas_t.append(int(d_cur["area_top"]))
+                glosses.append(float(d_cur.get("gloss_score", 0.0)))
 
         if not vecs:
             raise RuntimeError(f"'{label}' 예시들에서 전경 물체를 찾지 못했습니다. 배경 설정을 확인하세요.")
+
+        # 오답(is_cup=False) 입장 심사 (No-Encroachment Admission Guard):
+        # 이미 등록된 진짜 컵 프로토타입과 지나치게 가까운(손 오염·실수 클릭 등) 샷은 컵 영역 침범을 막기 위해 자동 차단한다.
+        skipped_encroaching = 0
+        if (not is_cup) and self.cfg.neg_encroachment_ceiling < 1.0:
+            pos_vqs = [
+                self.val_queries[i]
+                for i, nm in enumerate(self.class_names)
+                if self.class_meta.get(nm, {}).get("is_cup", False) and len(self.val_queries[i]) > 0
+            ]
+            if pos_vqs:
+                pos_mat = np.concatenate(pos_vqs, axis=0)
+                ceil = float(self.cfg.neg_encroachment_ceiling)
+                kept_vecs: List[np.ndarray] = []
+                kept_rects: List[np.ndarray] = []
+                max_blocked_sim = 0.0
+                for v_c, r_c in zip(vecs, rects):
+                    s_pos = float((pos_mat @ v_c).max())
+                    if s_pos >= ceil:
+                        skipped_encroaching += 1
+                        if s_pos > max_blocked_sim:
+                            max_blocked_sim = s_pos
+                    else:
+                        kept_vecs.append(v_c)
+                        kept_rects.append(r_c)
+                if not kept_vecs:
+                    raise RuntimeError(
+                        f"현재 물체가 등록된 컵과 너무 유사해(유사도 {max_blocked_sim:.2f} >= {ceil:.2f}) "
+                        "오답 등록이 차단되었습니다 (컵 영역 침범 보호)."
+                    )
+                vecs = kept_vecs
+                rects = kept_rects
+                kept_orig = [v_o for v_o in vecs_orig if float((pos_mat @ v_o).max()) < ceil]
+                if kept_orig:
+                    vecs_orig = kept_orig
 
         q_orig = np.stack(vecs_orig, axis=0).astype(np.float32)
         q_arr = np.stack(vecs, axis=0).astype(np.float32)
         r_arr = np.stack(rects, axis=0).astype(np.float32)
         slot_cap = self.cfg.max_exemplars_per_class if is_cup else self.cfg.max_negative_exemplars
-        if len(q_arr) > slot_cap:
+        if not is_cup:
+            q_arr, r_arr = _condense_negative_coreset(
+                None, None, q_arr, r_arr, max_cap=slot_cap, dedup_cos=self.cfg.neg_dedup_cos
+            )
+            q_orig, _ = _condense_negative_coreset(
+                None, None, q_orig, q_orig[:, :260], max_cap=slot_cap, dedup_cos=self.cfg.neg_dedup_cos
+            )
+        elif len(q_arr) > slot_cap:
             sel = np.linspace(0, len(q_arr) - 1, slot_cap, dtype=int)
             q_arr = q_arr[sel]
             r_arr = r_arr[sel]
@@ -1540,15 +1706,33 @@ class Stage0CupClassifier:
                     sel_old = np.linspace(0, len(old_arr) - 1, rem, dtype=int)
                     return np.concatenate([old_arr[sel_old], keep_new], axis=0)
 
-                target_vq = _merge_preserve_new(self.val_queries[slot_idx], q_arr, slot_cap)
                 prev_rq = (
                     self.rect_queries[slot_idx]
                     if slot_idx < len(self.rect_queries)
                     else _l2_normalize_np(self.val_queries[slot_idx][:, :260], axis=-1)
                 )
-                target_rq = _merge_preserve_new(prev_rq, r_arr, slot_cap)
                 prev_orig = self.orig_queries[slot_idx] if slot_idx < len(self.orig_queries) else self.val_queries[slot_idx]
-                target_orig = _merge_preserve_new(prev_orig, q_orig, slot_cap)
+                if not is_cup:
+                    target_vq, target_rq = _condense_negative_coreset(
+                        self.val_queries[slot_idx],
+                        prev_rq,
+                        q_arr,
+                        r_arr,
+                        max_cap=slot_cap,
+                        dedup_cos=self.cfg.neg_dedup_cos,
+                    )
+                    target_orig, _ = _condense_negative_coreset(
+                        prev_orig,
+                        _l2_normalize_np(prev_orig[:, :260], axis=-1),
+                        q_orig,
+                        _l2_normalize_np(q_orig[:, :260], axis=-1),
+                        max_cap=slot_cap,
+                        dedup_cos=self.cfg.neg_dedup_cos,
+                    )
+                else:
+                    target_vq = _merge_preserve_new(self.val_queries[slot_idx], q_arr, slot_cap)
+                    target_rq = _merge_preserve_new(prev_rq, r_arr, slot_cap)
+                    target_orig = _merge_preserve_new(prev_orig, q_orig, slot_cap)
                 prev_st = self.slot_size_stats.get(label)
                 if prev_st is None or len(prev_st) < 7:
                     self.slot_size_stats[label] = cur_stats
@@ -1632,6 +1816,7 @@ class Stage0CupClassifier:
             "is_cup": bool(is_cup),
             "max_area_side": max(areas_s),
             "max_width_side": max(widths_s),
+            "skipped_encroaching": int(skipped_encroaching),
         }
 
     @staticmethod
@@ -2181,38 +2366,58 @@ class Stage0CupClassifier:
         fallback_rgb = np.median(cur64[ring_mask], axis=0).astype(np.float32)
         fallback_e = np.median(e_side[:, ring_mask], axis=1).astype(np.float32)
 
-        # 행별 좌/우 테두리 링 중앙값(벡터화)으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
-        loc_bg_rgb64 = cur64.astype(np.float32).copy()
-        loc_bg_e64 = e_side.astype(np.float32).copy()
+        cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
+        e_box = e_side[:, v0 : v1 + 1, u0 : u1 + 1]
         l0, l1 = max(0, u0 - pad_x), u0
         r0, r1 = u1 + 1, min(64, u1 + 1 + pad_x)
-        if l1 > l0 and r1 > r0:
-            ring_rgb = np.concatenate((cur64[v0 : v1 + 1, l0:l1], cur64[v0 : v1 + 1, r0:r1]), axis=1)
-            ring_e = np.concatenate((e_side[:, v0 : v1 + 1, l0:l1], e_side[:, v0 : v1 + 1, r0:r1]), axis=2)
-        elif l1 > l0:
-            ring_rgb = cur64[v0 : v1 + 1, l0:l1]
-            ring_e = e_side[:, v0 : v1 + 1, l0:l1]
-        elif r1 > r0:
-            ring_rgb = cur64[v0 : v1 + 1, r0:r1]
-            ring_e = e_side[:, v0 : v1 + 1, r0:r1]
+
+        def _side_diff(bg_rgb_row: np.ndarray, bg_e_row: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            bg_u8 = np.broadcast_to(np.clip(bg_rgb_row, 0, 255).astype(np.uint8), cur_box.shape)
+            dr = shadow_free_diff(cur_box, bg_u8)
+            ds = (np.abs(e_box - bg_e_row) / self.np_stage0.sigma_ch).mean(axis=0)
+            return dr, ds
+
+        # 양측 최근접 배경 억제(Bilateral Surround Inhibition):
+        # 좌(회색 책상)·우(파란 장비)가 서로 다른 이질 배경일 때 단일 중앙값으로 뭉개면 양쪽 배경이 마스크에 침입하므로,
+        # 각 픽셀을 좌측 링과 우측 링 각각에 비교해 더 가까운 쪽(min)을 즉석 배경으로 삼아 이질 배경 침입을 원천 차단한다.
+        candidates_d: List[Tuple[np.ndarray, np.ndarray]] = []
+        bg_rgb_list: List[np.ndarray] = []
+        bg_e_list: List[np.ndarray] = []
+        if l1 > l0:
+            lr = np.median(cur64[v0 : v1 + 1, l0:l1], axis=1, keepdims=True).astype(np.float32)
+            le = np.median(e_side[:, v0 : v1 + 1, l0:l1], axis=2, keepdims=True).astype(np.float32)
+            candidates_d.append(_side_diff(lr, le))
+            bg_rgb_list.append(lr)
+            bg_e_list.append(le)
+        if r1 > r0:
+            rr = np.median(cur64[v0 : v1 + 1, r0:r1], axis=1, keepdims=True).astype(np.float32)
+            re = np.median(e_side[:, v0 : v1 + 1, r0:r1], axis=2, keepdims=True).astype(np.float32)
+            candidates_d.append(_side_diff(rr, re))
+            bg_rgb_list.append(rr)
+            bg_e_list.append(re)
+
+        loc_bg_rgb64 = cur64.astype(np.float32).copy()
+        loc_bg_e64 = e_side.astype(np.float32).copy()
+        if len(candidates_d) == 2:
+            (dr0, ds0), (dr1, ds1) = candidates_d
+            sc0 = 0.55 * ds0 + 0.45 * (dr0 / 20.0)
+            sc1 = 0.55 * ds1 + 0.45 * (dr1 / 20.0)
+            use1 = sc1 < sc0
+            score_map = np.where(use1, sc1, sc0).astype(np.float32)
+            d_rgb = np.where(use1, dr1, dr0).astype(np.float32)
+            d_s0 = np.where(use1, ds1, ds0).astype(np.float32)
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.where(use1[..., None], bg_rgb_list[1], bg_rgb_list[0])
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.where(use1[None, ...], bg_e_list[1], bg_e_list[0])
+        elif len(candidates_d) == 1:
+            d_rgb, d_s0 = candidates_d[0]
+            score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = bg_rgb_list[0]
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = bg_e_list[0]
         else:
-            ring_rgb = None
-            ring_e = None
-        if ring_rgb is not None:
-            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_rgb, axis=1, keepdims=True)
-            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_e, axis=2, keepdims=True)
-        else:
+            d_rgb, d_s0 = _side_diff(fallback_rgb[None, None, :], fallback_e[:, None, None])
+            score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
             loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = fallback_rgb
             loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = fallback_e[:, None, None]
-
-        cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
-        bg_box_u8 = np.clip(loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1], 0, 255).astype(np.uint8)
-        d_rgb = shadow_free_diff(cur_box, bg_box_u8)
-        d_s0 = (
-            np.abs(e_side[:, v0 : v1 + 1, u0 : u1 + 1] - loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1])
-            / self.np_stage0.sigma_ch
-        ).mean(axis=0)
-        score_map = (0.55 * d_s0 + 0.45 * (d_rgb / 20.0)).astype(np.float32)
 
         box_p75 = float(np.percentile(score_map, 75))
         # 하단 몸통 중앙부 vs 좌/우 링 대비: 팝콘통 등 대형 물체 내부 부분 크롭 차단
@@ -2224,9 +2429,9 @@ class Stage0CupClassifier:
         peak = float(np.percentile(score_map, 95))
         if peak < 0.12:
             return None
-        # 상한(2.2)을 두어 고대비 빨간 컵 몸통 때문에 흰 뚜껑이 잘리는 현상과 과도한 배경 침입을 동시 방지
-        thr = min(2.2, max(0.12, 0.25 * peak))
-        m_box = (score_map >= thr) & ((d_s0 >= 0.18) | (d_rgb >= 6.0))
+        # 상한(2.0)을 두어 고대비 빨간 컵 몸통 때문에 흰 뚜껑이 잘리는 현상과 과도한 배경 침입을 동시 방지
+        thr = min(2.0, max(0.12, 0.22 * peak))
+        m_box = (score_map >= thr) & ((d_s0 >= 0.16) | (d_rgb >= 6.0))
         m_open = cv2.morphologyEx(m_box.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
         if not m_open.any():
             m_open = m_box.astype(np.uint8)
@@ -2237,13 +2442,22 @@ class Stage0CupClassifier:
         if int(stats_cc[best_j, cv2.CC_STAT_AREA]) < self.cfg.min_fg_area_s0:
             return None
         blob_box = lab_cc == best_j
-        # 상단 빨대/뚜껑 등 얇은 돌출부 복원
+        # 흰 배경 위 흰 로고·뚜껑 때문에 수직 분리된 동일 컵 조각(주 몸통과 수평 정렬된 경우만) 통합
+        _, bx = np.nonzero(blob_box)
+        bx0, bx1 = max(0, int(bx.min()) - 4), min(w - 1, int(bx.max()) + 4)
+        for j in range(1, n_cc):
+            if j == best_j or int(stats_cc[j, cv2.CC_STAT_AREA]) < 12:
+                continue
+            jx = int(stats_cc[j, cv2.CC_STAT_LEFT]) + int(stats_cc[j, cv2.CC_STAT_WIDTH]) // 2
+            if bx0 <= jx <= bx1:
+                blob_box |= lab_cc == j
+        # 몸통 내부 구멍 수평 채움(흰 배경 위 컵 내부 흰 캐릭터 구멍 방지) 후 상단 얇은 빨대·돌출부 복원
         near_box = cv2.dilate(blob_box.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-        full_box = blob_box | (m_box & near_box)
+        full_box = _fill_row_spans(blob_box) | (m_box & near_box)
         obj_s = np.zeros((64, 64), dtype=bool)
         obj_s[v0 : v1 + 1, u0 : u1 + 1] = full_box
 
-        filled_area = int(_fill_row_spans(obj_s).sum())
+        filled_area = int(obj_s.sum())
         ys, xs = np.nonzero(obj_s)
         if ys.size == 0:
             return None
@@ -2331,19 +2545,14 @@ class Stage0CupClassifier:
         best_cup_raw_score = float(scores[best_cup_raw_idx])
         best_cup_raw_ex = float(ex_max[best_cup_raw_idx])
 
-        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 이물질이 섞인 슬롯의 평균 key 희석 방지용 순수 1-NN 비교)
+        # 네거티브 슬롯 우선 기각 (보로노이 경계 침범 방지를 위해 순수 1-NN 경쟁에 +0.01 진짜 컵 보호 마진 적용)
         if neg_indices:
             best_neg_idx = max(neg_indices, key=lambda i: float(ex_max[i]))
             neg_nm = self.class_names[best_neg_idx]
-            neg_st = self.slot_size_stats.get(neg_nm)
-            neg_size_ok = True
-            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
-                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
-                    neg_size_ok = False
-            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
+            req_margin = self.cfg.negative_slot_margin
             if (
-                float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
-                or float(ex_max[best_neg_idx]) >= best_cup_raw_ex + req_margin
+                float(ex_max[best_neg_idx]) >= best_cup_raw_ex + 0.01
+                or float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
             ):
                 neg_ex_val = float(ex_max[best_neg_idx])
                 if update_debug:
@@ -2351,7 +2560,7 @@ class Stage0CupClassifier:
                     self.last_debug["top1_label"] = neg_nm
                     self.last_debug["matched_negative"] = neg_nm
                     self.last_debug["neg_ex_sim"] = round(neg_ex_val, 4)
-                if neg_ex_val >= 0.78 and ring_contrast >= 2.0:
+                if neg_ex_val >= 0.72 and ring_contrast >= 0.30:
                     return CupClassification(
                         status="OTHER_TRASH",
                         cup_type="OTHER_TRASH",
@@ -2439,6 +2648,40 @@ class Stage0CupClassifier:
         u_sil = float(max(0.0, 1.0 - float((vq_sil @ q_sil).max())))
         shape_ood = u_sil >= self.cfg.bg_free_sil_threshold
 
+        # 진짜 (20, 4, 3) 52D 색대립 + V4 부위 결속(상단 입구/하단 몸통) OOD 게이트:
+        # 전체 색뿐 아니라 상단(손+캔 합체 차단)과 몸통(주황컵·파란플라이어·우유팩 차단) 색대립 일관성을 각각 검증한다.
+        color_ood = False
+        u_color = 0.0
+        u_color_top = 0.0
+        u_color_body = 0.0
+        if not bool(meta.get("is_transparent", False)):
+            b_full, b_top, b_body, bf_n, bt_n, bb_n = _extract_color_opponent_parts(self.val_queries[top1_idx])
+            q_full, q_top, q_body, qf_n, qt_n, qb_n = _extract_color_opponent_parts(desc["vec"])
+            if float(bf_n.mean()) >= 0.04:
+                if float(qf_n[0]) < 0.02:
+                    u_color = 1.0
+                    color_ood = True
+                else:
+                    u_color = float(max(0.0, 1.0 - float((b_full @ q_full[0]).max())))
+                    if u_color >= self.cfg.bg_free_color_threshold:
+                        color_ood = True
+            if float(bb_n.mean()) >= 0.03:
+                if float(qb_n[0]) < 0.015:
+                    u_color_body = 1.0
+                    color_ood = True
+                else:
+                    u_color_body = float(max(0.0, 1.0 - float((b_body @ q_body[0]).max())))
+                    if u_color_body >= self.cfg.bg_free_body_color_threshold:
+                        color_ood = True
+            if float(bt_n.mean()) >= 0.03:
+                if float(qt_n[0]) < 0.015:
+                    u_color_top = 1.0
+                    color_ood = True
+                else:
+                    u_color_top = float(max(0.0, 1.0 - float((b_top @ q_top[0]).max())))
+                    if u_color_top >= self.cfg.bg_free_top_color_threshold:
+                        color_ood = True
+
         # V4 금속 광택 게이트 (단일 이상치에 강한 mean_gl 기반 상한으로 금속 캔·텀블러 차단)
         gloss_ood = False
         gloss_val = float(desc.get("gloss_score", 0.0))
@@ -2455,8 +2698,8 @@ class Stage0CupClassifier:
         eff_u_thresh = min(
             self.cfg.bg_free_u_threshold,
             max(
-                0.24,
-                class_self_u * self.cfg.self_sim_ood_scale + self.cfg.self_sim_ood_margin + 0.06,
+                0.20,
+                class_self_u * self.cfg.self_sim_ood_scale + self.cfg.self_sim_ood_margin + 0.04,
             ),
         )
 
@@ -2468,15 +2711,19 @@ class Stage0CupClassifier:
                     "top1_label": selected_label,
                     "u_geom": round(u_geom, 4),
                     "u_sil": round(u_sil, 4),
+                    "u_color": round(u_color, 4),
+                    "u_color_top": round(u_color_top, 4),
+                    "u_color_body": round(u_color_body, 4),
                     "ring_contrast": round(ring_contrast, 4),
                     "eff_u_thresh": round(eff_u_thresh, 4),
                     "size_ood": bool(size_ood),
                     "shape_ood": bool(shape_ood),
+                    "color_ood": bool(color_ood),
                     "gloss_ood": bool(gloss_ood),
                 }
             )
 
-        if size_ood or shape_ood or gloss_ood or u_geom >= eff_u_thresh:
+        if size_ood or shape_ood or color_ood or gloss_ood or u_geom >= eff_u_thresh:
             return empty_res()
 
         # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 몸통 로고 회전을 무시하고 뚜껑 O/X를 안정 확정
@@ -2525,6 +2772,7 @@ class Stage0CupClassifier:
         """이미 계산된 Stage 0 피처맵 위에서 배경 차분 없이 공명하는 모든 등록 컵을 찾는다."""
         hits = self._scan_resonance_candidates(e_side, max_candidates=max(4, max_objects + 1))
         verified: List[CupClassification] = []
+        neg_rejections: List[CupClassification] = []
         matched_trash: Optional[CupClassification] = None
         for idx_h, (_, box_s, _) in enumerate(hits):
             ring_res = self._local_ring_mask_and_bg(s128, e_side, box_s)
@@ -2547,8 +2795,26 @@ class Stage0CupClassifier:
             if pred.is_cup:
                 verified.append(pred)
             elif pred.status == "OTHER_TRASH":
+                neg_rejections.append(pred)
                 if matched_trash is None or pred.confidence > matched_trash.confidence:
                     matched_trash = pred
+
+        # 네거티브 IOR 억제: 같은 물체 위에서 중심 후보(hit#0)가 이미 오답 슬롯(not_cup_*)과 더 강하게 일치해 기각됐는데,
+        # 옆으로 몇 px 어긋난 부분 창(hit#1..4)이 빈틈으로 컵 오탐을 내지 못하도록 겹치는 컵 후보를 억제한다.
+        if verified and neg_rejections:
+            filtered_verified: List[CupClassification] = []
+            for cand in verified:
+                suppressed_by_neg = any(
+                    (
+                        _bbox_iou(cand.bbox, nr.bbox) >= 0.30
+                        or _bbox_containment(cand.bbox, nr.bbox) >= 0.55
+                    )
+                    and float(nr.confidence) >= float(cand.confidence) - 0.02
+                    for nr in neg_rejections
+                )
+                if not suppressed_by_neg:
+                    filtered_verified.append(cand)
+            verified = filtered_verified
 
         if not verified:
             # 배경 무관 공명(Option A)에는 배경 예측(EMPTY) 개념을 두지 않고,
@@ -3035,3 +3301,53 @@ class Stage0CupClassifier:
             self.rect_queries = [_l2_normalize_np(vq[:, :260], axis=-1) for vq in self.val_queries]
         self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
         self.prev_selected = None
+
+
+def render_retina_quad(e_side: np.ndarray, tile_size: int = 180) -> np.ndarray:
+    """Stage 0 20채널(64×64) 인공 망막 응답을 2×2 실시간 모니터링 BGR 이미지로 렌더링한다.
+
+    - 좌상: 1. DoG ON/OFF (ch 0..3, 4ch) — 망막 명암 대비
+    - 우상: 2. V1 Gabor Edge (ch 4..11, 8ch) — 4방향×2스케일 윤곽선
+    - 좌하: 3. Color R-G / B-Y (ch 12..15, 4ch) — 생물학적 색대립(빨강·초록·파랑·노랑)
+    - 우하: 4. Gloss / Trans (ch 16..19, 4ch) — 투명·정반사·광택 에지
+    """
+    arr = np.asarray(e_side, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 20:
+        raise ValueError(f"Expected (20, H, W) Stage 0 map, got {arr.shape}")
+    ts = max(64, int(tile_size))
+
+    def _norm_u8(m: np.ndarray, floor: float = 1e-4) -> np.ndarray:
+        hi = max(float(np.percentile(m, 99)), floor)
+        return np.clip(m / hi * 255.0, 0.0, 255.0).astype(np.uint8)
+
+    def _make_cm_tile(m: np.ndarray, cmap: int, title: str) -> np.ndarray:
+        cm = cv2.applyColorMap(_norm_u8(m), cmap)
+        tile = cv2.resize(cm, (ts, ts), interpolation=cv2.INTER_LINEAR)
+        cv2.rectangle(tile, (0, 0), (ts, 22), (18, 22, 28), -1)
+        cv2.putText(tile, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 248), 1, cv2.LINE_AA)
+        return tile
+
+    # 1) DoG 4ch (명암 대비)
+    t_dog = _make_cm_tile(arr[0:4].mean(axis=0), cv2.COLORMAP_INFERNO, "1. DoG ON/OFF (4ch)")
+    # 2) V1 Gabor 8ch (윤곽선)
+    t_gab = _make_cm_tile(arr[4:12].max(axis=0), cv2.COLORMAP_VIRIDIS, "2. V1 Gabor Edge (8ch)")
+
+    # 3) Color Opponent 4ch (R-G+, G-R+, B-Y+, Y-B+ -> 직관적 RGB 색상 매핑)
+    rg_p, gr_p, by_p, yb_p = arr[12], arr[13], arr[14], arr[15]
+    c_scale = max(float(np.percentile(arr[12:16], 99)), 0.15)
+    r_ch = np.clip((rg_p + 0.85 * yb_p) / c_scale, 0.0, 1.0)
+    g_ch = np.clip((gr_p + 0.85 * yb_p) / c_scale, 0.0, 1.0)
+    b_ch = np.clip(by_p / c_scale, 0.0, 1.0)
+    col_bgr = (np.stack([b_ch, g_ch, r_ch], axis=-1) * 255.0).astype(np.uint8)
+    t_col = cv2.resize(col_bgr, (ts, ts), interpolation=cv2.INTER_LINEAR)
+    cv2.rectangle(t_col, (0, 0), (ts, 22), (18, 22, 28), -1)
+    cv2.putText(t_col, "3. Color R-G/B-Y (4ch)", (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 248), 1, cv2.LINE_AA)
+
+    # 4) Gloss / Transparent 4ch (투명·정반사 광택)
+    t_trs = _make_cm_tile(arr[16:20].mean(axis=0), cv2.COLORMAP_TURBO, "4. Gloss/Trans (4ch)")
+
+    quad = np.vstack([np.hstack([t_dog, t_gab]), np.hstack([t_col, t_trs])])
+    # 타일 구분선
+    cv2.line(quad, (ts, 0), (ts, 2 * ts), (45, 52, 64), 2)
+    cv2.line(quad, (0, ts), (2 * ts, ts), (45, 52, 64), 2)
+    return quad

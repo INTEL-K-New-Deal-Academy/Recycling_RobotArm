@@ -2,14 +2,14 @@
 
     python -m vision.cam_panel --camera 2            # 노트북에서 (브라우저가 자동으로 열림)
     python -m vision.cam_panel --camera 2 --fake-cam # 카메라 없이 화면 구성만 확인
-    python -m vision.cam_panel --camera 0 --host 0.0.0.0   # 라즈베리파이에서 띄우고 노트북 브라우저로 보기
+    python -m vision.cam_panel --camera 2 --host 0.0.0.0   # 비전 노트북에서 띄우고 같은 네트워크 기기에서도 보기
 
 - ① 카메라: MJPEG 실시간 스트림. 인식한 물체에 상자·이름을 겹쳐 그린다.
-- ② 인식: `vision.enroll_cups` 로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
-     팔이 움직이는 동안은 화면 전체가 바뀌어 배경 비교가 의미 없으므로 판별을 쉰다.
+- ② 인식: `vision.enroll_cups` 또는 웹 1클릭으로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
+     팔 부착 암캠(`--pause-on-arm-move`)은 팔이 움직이는 동안 판별을 쉰다.
 - 메인 프로그램용: GET http://<노트북>:8765/cup → {"status": "paper_cup_with_lid", "has_lid": true,
-     "confidence": 0.93, "stable": true, ...}  (stable = 같은 판별이 연속 3번, 약 1초)
-     카메라 두 대면 패널을 두 개 띄운다: 캠1 --port 8765, 암캠 --port 8766 --bank robot_state/memory/grip_bank.npz
+     "confidence": 0.93, "stable": true, "seq": 1, ...}  (평탄 12키, stable = 같은 판별 연속 3회)
+     카메라 두 대면 패널을 두 개 띄운다: 캠1 --role cam1 --port 8765, 암캠 --role arm_cam --port 8766 --bank robot_state/memory/arm_bank.npz
 - ③ 행동: `vision.run_dtra_arm` 이 남기는 robot_state/arm_status.json 을 읽어 현재 단계·자세·관절 명령을 보여 준다.
      (팔 포트는 열지 않는다 — 구동 프로그램과 포트를 다투지 않음)
 """
@@ -37,7 +37,11 @@ RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
-STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)"}
+STATUS_KO = {
+    "EMPTY": "비어 있음",
+    "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)",
+    "cup_present": "컵 있음 (파지 확인)",
+}
 
 
 def _unknown_cup(seq: int = 0) -> dict:
@@ -576,7 +580,7 @@ class Panel:
         roi_box=None,
         geom: Optional[dict] = None,
     ) -> None:
-        """메인 프로그램용 평탄 11키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
+        """메인 프로그램용 평탄 12키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
         from vision.dtra_see import map_detection_geometry
 
         conf_f = float(conf)
@@ -685,6 +689,7 @@ class Panel:
         presets = {
             "paper_cup_with_lid": ("paper_cup_with_lid", "paper_cup", True, False, True),
             "paper_cup_no_lid": ("paper_cup_no_lid", "paper_cup", True, False, False),
+            "cup_present": ("cup_present", "paper_cup", True, False, None),
             "clear_pet_with_lid": ("clear_pet_with_lid", "clear_pet", True, True, True),
             "clear_pet_no_lid": ("clear_pet_no_lid", "clear_pet", True, True, False),
             "not_cup": ("not_cup_live", "OTHER_TRASH", False, False, None),
@@ -741,6 +746,7 @@ class Panel:
             "is_cup": bool(info["is_cup"]),
             "replace": bool(replace),
             "saved": str(saved_path),
+            "skipped_encroaching": int(info.get("skipped_encroaching", 0)),
         }
 
     def set_recording(
@@ -749,7 +755,7 @@ class Panel:
         fps: float = RECORD_FPS,
         out_dir: Path = RECORD_DIR,
     ) -> dict:
-        """10fps 로 원본(`.mp4`) + 오버레이(`_annot.mp4`) + 프레임별 11키 로그(`.jsonl`) 3종을 동시 녹화한다."""
+        """15fps 로 원본(`.mp4`) + 오버레이(`_annot.mp4`) + 프레임별 12키 로그(`.jsonl`) 3종을 동시 녹화한다."""
         with self._rec_lock:
             target_on = (not self._rec_active) if on is None else bool(on)
             if target_on:
@@ -948,6 +954,11 @@ class Panel:
         with self._clf_lock:
             has_keys = bool(self.clf and self.clf.keys)
             slots = list(self.clf.class_names) if has_keys else []
+            slot_counts = (
+                {n: int(len(self.clf.val_queries[i])) for i, n in enumerate(self.clf.class_names)}
+                if has_keys
+                else {}
+            )
             bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
         return {
             "fps": round(self.fps, 1),
@@ -967,117 +978,166 @@ class Panel:
             "bank": str(self.bank) if has_keys else None,
             "bank_path": str(self.bank),
             "slots": slots,
+            "slot_counts": slot_counts,
             "bg_modes": bg_modes,
             "bg_free": bool(self.bg_free),
         }
+
+    def retina_jpeg_bytes(self, tile_size: int = 180) -> Optional[bytes]:
+        """가장 최근 Stage 0 20채널 망막 응답을 2×2 JPEG로 인코딩한다 (미요청 시 연산 0ms)."""
+        with self._clf_lock:
+            e_map = None if (self.clf is None or self.clf.last_stage0_e is None) else self.clf.last_stage0_e.copy()
+        if e_map is None:
+            return None
+        from vision.cup_classifier import render_retina_quad
+
+        quad = render_retina_quad(e_map, tile_size=tile_size)
+        ok, enc = cv2.imencode(".jpg", quad, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        return enc.tobytes() if ok else None
 
 
 PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>비전 실시간 패널</title><style>
 :root{--bg:#111418;--card:#1b2027;--fg:#e8ecf1;--dim:#8b95a3;--ok:#3ccf6e;--warn:#f0b429;--bad:#ef5350}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,'Malgun Gothic',sans-serif}
-main{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px;padding:16px}
-@media(max-width:800px){main{grid-template-columns:1fr}}
+main{display:grid;grid-template-columns:minmax(0,2fr) minmax(270px,1fr);gap:14px;padding:14px;max-width:1440px;margin:0 auto}
+@media(max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border-radius:12px;padding:14px 16px}
-h2{font-size:15px;margin:0 0 10px;color:var(--dim);font-weight:600}
+h2{font-size:14px;margin:0 0 10px;color:var(--dim);font-weight:600}
 img{width:100%;border-radius:8px;display:block;background:#000}
-.big{font-size:26px;font-weight:700;margin:4px 0}.row{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #262c35}
-.dim{color:var(--dim);font-size:13px}button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:8px 12px;cursor:pointer;margin-top:10px}
+.big{font-size:20px;font-weight:700;margin:2px 0 6px;height:28px;line-height:28px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #262c35;font-size:13px;font-variant-numeric:tabular-nums}
+.dim{color:var(--dim);font-size:12px}
+.msg{min-height:18px;line-height:18px;margin-top:4px}
+button{background:#2b3440;color:var(--fg);border:0;border-radius:8px;padding:7px 11px;cursor:pointer;font-size:12px}
 button.active{background:var(--ok);color:#09110c;font-weight:700}
-.cam-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
-.cam-bar button{margin-top:0;padding:5px 10px;font-size:13px}
-.cam-bar input{width:54px;background:#111418;color:var(--fg);border:1px solid #354050;border-radius:6px;padding:5px 6px;font-size:13px}
-.err{color:var(--bad);font-size:13px;margin-top:6px}
-.oktxt{color:var(--ok);font-size:13px;margin-top:6px}
-.learn-box{margin-top:12px;padding-top:10px;border-top:1px solid #262c35}
-.learn-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.learn-bar button{margin-top:0;padding:6px 10px;font-size:12px;font-weight:600}
-.btn-lid{background:#1f5e3b}.btn-nolid{background:#1f4b6e}.btn-neg{background:#6e2424}
-pre.json{background:#111418;border:1px solid #262c35;border-radius:8px;padding:8px 10px;font-size:12px;color:#b8c7dc;overflow-x:auto;margin:8px 0 0;line-height:1.4}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
+.bar input{width:48px;background:#111418;color:var(--fg);border:1px solid #354050;border-radius:6px;padding:5px 6px;font-size:12px}
+.err{color:var(--bad);font-size:12px;margin-top:6px}
+.oktxt{color:var(--ok);font-size:12px;margin-top:6px}
+.sec{margin-top:12px;padding-top:10px;border-top:1px solid #262c35}
+.btn-lid{background:#1f5e3b;font-weight:600}.btn-nolid{background:#1f4b6e;font-weight:600}.btn-neg{background:#6e2424;font-weight:600}
+details{margin-top:10px;border-top:1px solid #262c35;padding-top:8px}
+summary{cursor:pointer;color:var(--dim);font-size:12px;user-select:none}
+pre.json{background:#111418;border:1px solid #262c35;border-radius:8px;padding:8px 10px;font-size:11px;color:#b8c7dc;overflow-x:auto;margin:6px 0 0;line-height:1.35}
 a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
-.side{display:flex;flex-direction:column;gap:16px}.pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px}
+.side{display:flex;flex-direction:column;gap:14px}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:700}
 </style></head><body><main>
-<section class="card"><h2>① 카메라가 보는 것</h2><img id="cam_img" src="/stream" alt="비전 카메라 실시간 화면" style="cursor:crosshair"><div class="dim" id="cam" style="margin-top:6px"></div>
-<div class="cam-bar"><span class="dim">카메라 번호:</span>
-<button class="cbtn" data-idx="0" onclick="switchCam(0)">0</button>
-<button class="cbtn" data-idx="1" onclick="switchCam(1)">1</button>
-<button class="cbtn" data-idx="2" onclick="switchCam(2)">2</button>
-<button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
-<button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
-<input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
-<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (15fps)</button></div>
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+<h2 style="margin:0">① 실시간 카메라</h2><span class="dim" id="cam"></span></div>
+<img id="cam_img" src="/stream" alt="비전 카메라 실시간 화면" style="cursor:crosshair">
+<div class="bar">
+<span class="dim">카메라 #</span><input id="camNum" type="number" min="0" max="15" value="0">
+<button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
+<button id="retBtn" onclick="toggleRetina()" style="margin-left:auto">👁 AI 망막 뷰: OFF</button>
+<button id="recBtn" onclick="toggleRec()">● 녹화</button></div>
 <div class="dim" id="recInfo" style="margin-top:4px"></div>
-<div class="err" id="camErr"></div></section>
+<div class="err" id="camErr"></div>
+<div id="retBox" class="sec" style="display:none">
+<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">
+<span style="font-size:13px;font-weight:600">👁 AI 인공 망막 시점 (Stage 0 · 20ch)</span>
+<span class="dim">DoG 4 · V1 Gabor 8 · 색대립 4 · 광택/투명 4</span></div>
+<img id="retImg" alt="AI 인공 망막 20채널 실시간 뷰" style="max-width:420px;margin:0 auto;border:1px solid #262c35"></div></section>
 <div class="side">
-<section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
-<div><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: OFF</button> <button onclick="fetch('/bg',{method:'POST'})">빈 화면 새로 기억 (24장)</button> <button onclick="addBgMode()">+ 이 화면도 빈 화면 추가</button></div>
-<div class="dim" id="bgInfo"></div>
-<div><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button> <button onclick="setRoi(null)">구역 해제</button></div>
-<div class="dim" id="roiInfo"></div>
-<div class="learn-box"><div class="dim">실시간 1클릭 학습 (패널 끄지 않고 즉시 반영)</div>
-<div class="learn-bar">
-<button class="btn-lid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
-<button class="btn-nolid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
-<button class="btn-neg" onclick="enrollLive('not_cup')">✕ 컵 아님 (오답)</button></div>
-<label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기 (체크 안 하면 추가 학습)</label>
-<div id="learnInfo" class="dim"></div></div></section>
-<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
-<div id="cupBadge" style="margin-bottom:6px"></div><div id="cupRows"></div><pre class="json" id="cupJson">{}</pre></section>
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+<h2 style="margin:0">② 인식 · 실시간 학습</h2><span id="cupBadge"></span></div>
+<div class="big" id="label">-</div>
+<div id="recog">
+<div class="row"><span class="dim">뚜껑</span><span id="rLid">-</span></div>
+<div class="row"><span class="dim">확신</span><span id="rConf">-</span></div>
+<div class="row"><span class="dim">지연</span><span id="rLat">-</span></div></div>
+<div class="sec">
+<div class="bar" style="margin-top:0">
+<button class="btn-lid" id="btnLid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
+<button class="btn-nolid" id="btnNoLid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
+<button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (파지 O)</button>
+<button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님</button></div>
+<div id="slotInfo" class="dim msg"></div>
+<div id="learnInfo" class="dim msg"></div></div>
+<div class="bar"><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button><button onclick="setRoi(null)">구역 해제</button></div>
+<div class="dim msg" id="roiInfo"></div>
+<div class="dim msg" id="rHint"></div>
+<details><summary>⚙ 고급 설정 (덮어쓰기 · 배경 모드)</summary>
+<label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:8px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기</label>
+<div class="bar"><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: ON</button>
+<button onclick="fetch('/bg',{method:'POST'})">빈 화면 기억</button></div>
+<div class="dim" id="bgInfo" style="margin-top:4px"></div></details></section>
+<section class="card">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+<h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
+<div id="cupRows"></div>
+<details><summary>원본 JSON 보기</summary><pre class="json" id="cupJson">{}</pre></details></section>
 </div></main><script>
 function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function row(k,v){return `<div class="row"><span class="dim">${escHtml(k)}</span><span>${escHtml(v)}</span></div>`}
-let lastCamIdx=null;
-let isRec=false;
-let isBgFree=false;
-let enrollBusy=false;
+let lastCamIdx=null,isRec=false,isBgFree=false,enrollBusy=false;
+let showRetina=false,retTimer=null,retLoading=false;
+function refreshRetina(){if(!showRetina||retLoading)return;retLoading=true;
+const img=document.getElementById('retImg'),tmp=new Image();
+tmp.onload=()=>{if(showRetina)img.src=tmp.src;retLoading=false;};
+tmp.onerror=()=>{retLoading=false;};
+tmp.src='/retina.jpg?t='+Date.now();}
+function toggleRetina(){showRetina=!showRetina;
+const btn=document.getElementById('retBtn'),box=document.getElementById('retBox');
+btn.textContent=showRetina?'👁 AI 망막 뷰: ON':'👁 AI 망막 뷰: OFF';
+btn.classList.toggle('active',showRetina);box.style.display=showRetina?'block':'none';
+if(showRetina){refreshRetina();if(!retTimer)retTimer=setInterval(refreshRetina,120);}
+else if(retTimer){clearInterval(retTimer);retTimer=null;retLoading=false;}}
 async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:!isRec})});}catch(e){}}
 async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
 const d=await res.json();
-el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A) 전환됨 — 빈 화면 없이 즉시 컵 탐지·학습':'✓ 하이브리드(Option B) 전환됨 — 배경 차분 + 드리프트 자동 공명 구제'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
-async function addBgMode(){const el=document.getElementById('bgInfo');
-try{const res=await fetch('/bg-add',{method:'POST'});const d=await res.json();
-el.textContent=res.ok?`✓ 빈 화면 배경 상태 추가됨 (${d.bg_modes}/${d.max_bg_modes}개 기억 중)`:(d.error||'배경 추가 실패');}catch(e){el.textContent='배경 추가 요청 실패';}}
+el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A)':'✓ 하이브리드(Option B)'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
 async function enrollLive(slot){if(enrollBusy)return;enrollBusy=true;const el=document.getElementById('learnInfo');const rep=!!document.getElementById('repChk').checked;
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';el.textContent=`✓ 학습 완료: ${d.label} (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}) → 즉시 반영됨`;}
+if(res.ok){el.className='oktxt';const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
 const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 실패');}catch(e){el.textContent='카메라 전환 요청 실패';}}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{};
-if(s.role)document.title=`[${s.role}] 비전 실시간 패널`;
-document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
-if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;
-document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
+if(s.role){document.title=`[${s.role}] 비전 실시간 패널`;
+const isArm=s.role==='arm_cam';
+document.getElementById('btnLid').style.display=isArm?'none':'';
+document.getElementById('btnNoLid').style.display=isArm?'none':'';
+document.getElementById('btnCupOnly').style.display=isArm?'':'none';
+document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';}
+document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · ROI':'');
+if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
-isRec=!!s.recording;
-isBgFree=!!s.bg_free;
+isRec=!!s.recording;isBgFree=!!s.bg_free;
 const bfb=document.getElementById('bgFreeBtn');
-if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON (Option A)':'배경 무관 공명: OFF (하이브리드)';bfb.classList.toggle('active',isBgFree);}
+if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON':'배경 무관 공명: OFF';bfb.classList.toggle('active',isBgFree);}
 const rb=document.getElementById('recBtn');
-rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · ${Math.round(s.rec_fps||15)}fps)`:'● 녹화 시작 (15fps)';
+rb.textContent=isRec?`■ 중지 (${s.rec_frames}f)`:'● 녹화';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
-document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`마지막 저장: ${s.rec_path}`:'');
+document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`저장됨: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
-document.getElementById('label').textContent=r.label||r.state;
-let h='';if(r.label){h+=row('상태',r.state)+row('종류',r.cup_type)+(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('판별 시간',r.latency_ms+' ms')}
-if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${escHtml(r.hint)}</div>`;document.getElementById('recog').innerHTML=h;
+document.getElementById('label').textContent=r.label||r.state||'-';
+document.getElementById('rLid').textContent=r.lid||'-';
+document.getElementById('rConf').textContent=(r.confidence!=null&&r.label)?String(r.confidence):'-';
+document.getElementById('rLat').textContent=(r.latency_ms!=null&&r.label)?(r.latency_ms+' ms'):'-';
+document.getElementById('rHint').textContent=r.hint||'';
+const sc=s.slot_counts||{};const ks=Object.keys(sc);
+document.getElementById('slotInfo').textContent=ks.length?('기억: '+ks.map(k=>k==='not_cup_live'?`오답 ${sc[k]}/48`:`${k} ${sc[k]}`).join(' · ')):'등록된 기억 없음';
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
-const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기 (3연속 미확정)';
-document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg};font-weight:700">${escHtml(stTxt)}</span>`;
+const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기';
+document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg}">${escHtml(stTxt)}</span>`;
 const cn=c.center_norm?`[${c.center_norm[0]}, ${c.center_norm[1]}]`:'null';
 document.getElementById('cupRows').innerHTML=row('is_cup',String(c.is_cup))+row('has_lid',String(c.has_lid))+row('stable',String(c.stable))+row('seq',String(c.seq))+row('center_norm',cn);
 document.getElementById('cupJson').textContent=JSON.stringify(c,null,2);}catch(e){}}
 let roiPts=null;
-function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 픽업 자리의 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
+function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
 async function setRoi(r){try{const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
 let d={};try{d=await res.json();}catch(_){}
-document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨 (화면 전체)'):(d.error||'구역이 너무 작습니다. 다시 지정하세요');}
-catch(e){document.getElementById('roiInfo').textContent='구역 저장 요청 실패';}finally{roiPts=null;}}
+document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨'):(d.error||'구역이 너무 작습니다');}
+catch(e){document.getElementById('roiInfo').textContent='구역 저장 실패';}finally{roiPts=null;}}
 document.getElementById('cam_img').addEventListener('click',e=>{if(roiPts===null)return;const b=e.target.getBoundingClientRect();
 roiPts.push([(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height]);
 if(roiPts.length===1){document.getElementById('roiInfo').textContent='이제 오른쪽 아래를 클릭하세요';}
@@ -1101,18 +1161,34 @@ def make_handler(panel: Panel):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path == "/":
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/":
                 body = PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/cup":
+            elif path_only == "/cup":
                 self._send_json(200, panel.cup_state())
-            elif self.path == "/state":
+            elif path_only == "/state":
                 self._send_json(200, panel.state())
-            elif self.path == "/stream":
+            elif path_only == "/retina.jpg":
+                jpg = panel.retina_jpeg_bytes()
+                if jpg is None:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpg)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(jpg)
+            elif path_only == "/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
@@ -1198,7 +1274,7 @@ def make_handler(panel: Panel):
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 카메라 실시간 패널")
     ap.add_argument("--role", default="", help="카메라 역할명 (예: cam1, arm_cam — 탭 제목·녹화 파일명 구분)")
-    ap.add_argument("--camera", type=int, default=2, help="카메라 번호 (노트북 + icspring 팔 카메라 = 2)")  # TODO: 실기 확인 필요 (장비마다 다름)
+    ap.add_argument("--camera", type=int, default=2, help="카메라 번호 (CAM 1 웹캠 기본 2, 암캠 기본 3 — config.yaml 참조)")
     ap.add_argument("--fake-cam", action="store_true", help="카메라 없이 화면 구성만 확인")
     ap.add_argument("--follow", action="store_true",
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")

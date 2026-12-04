@@ -418,6 +418,48 @@ class TestVisionClientAndLauncher(unittest.TestCase):
         fc.set(age_sec=None)
         self.assertFalse(fc.is_registered_cup())
 
+    def test_retina_quad_and_http_endpoint(self) -> None:
+        import urllib.request
+        import numpy as np
+        from vision.cam_panel import Panel, make_handler
+        from vision.cup_classifier import render_retina_quad
+
+        p = Panel(cam_index=2, fake=True, width=160, height=120, bank=Path("robot_state/memory/nonexistent.npz"))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(p))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1) 추론 전에는 204 No Content
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/retina.jpg?t=1", timeout=2.0) as resp:
+                self.assertEqual(resp.status, 204)
+
+            # 2) Stage 0 1회 실행 후 last_stage0_e 캐시 -> render_retina_quad 360x360x3 & HTTP 200 JPEG
+            frame_rgb = np.full((128, 128, 3), (40, 120, 60), dtype=np.uint8)
+            frame_rgb[30:100, 40:88] = (220, 30, 30)  # 빨간 물체 -> R-G+ 활성화
+            p.clf._run_stage0_pair(frame_rgb)
+            self.assertIsNotNone(p.clf.last_stage0_e)
+            self.assertEqual(p.clf.last_stage0_e.shape, (20, 64, 64))
+
+            quad = render_retina_quad(p.clf.last_stage0_e, tile_size=180)
+            self.assertEqual(quad.shape, (360, 360, 3))
+            self.assertEqual(quad.dtype, np.uint8)
+            # 좌하단 색대립 타일의 빨간 물체 영역이 실제로 빨강(R > B)으로 렌더링됨
+            col_tile = quad[180:, :180]
+            self.assertGreater(float(col_tile[..., 2].mean()), float(col_tile[..., 0].mean()))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/retina.jpg?t=2", timeout=2.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/jpeg")
+                data = resp.read()
+                self.assertTrue(data.startswith(b"\xff\xd8\xff"))
+                self.assertGreater(len(data), 1000)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if p.cam is not None:
+                p.cam.release()
+
 
 if __name__ == "__main__":
     unittest.main()

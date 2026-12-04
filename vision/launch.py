@@ -1,6 +1,6 @@
 """비전 표준 런처 — `vision/config.yaml` 의 `vision_runtime` 값을 읽어 패널·등록·상태확인을 실행한다.
 
-`.bat` 파일들은 이 모듈만 호출하므로, 카메라 번호·포트·뱅크 경로가 바뀌어도
+실행 스크립트나 터미널에서 이 모듈만 호출하므로, 카메라 번호·포트·뱅크 경로가 바뀌어도
 `vision/config.yaml` 한 곳만 수정하면 모든 실행 파일에 자동 반영된다.
 """
 from __future__ import annotations

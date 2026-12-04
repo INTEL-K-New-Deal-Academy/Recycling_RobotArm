@@ -695,7 +695,8 @@ class TestStage0CupClassifier(unittest.TestCase):
             diverse_negs.append(img)
         clf.enroll_class("not_cup_live", diverse_negs, is_cup=False)
         neg_idx = clf.class_names.index("not_cup_live")
-        self.assertGreater(len(clf.val_queries[neg_idx]), 96)
+        # 온라인 중복 억제 + Bounded Coreset 압축으로 120장 이질적 오답이 정예 보초로 압축되면서도 1클릭 오답 차단이 유지됨
+        self.assertGreaterEqual(len(clf.val_queries[neg_idx]), 10)
         self.assertLessEqual(len(clf.val_queries[neg_idx]), 256)
 
         # 헷갈리는 물체를 1클릭(1장) 추가 등록 -> 상한 도달/이질적 군집 상태에서도 즉시 차단, 진짜 컵은 유지
@@ -749,6 +750,126 @@ class TestStage0CupClassifier(unittest.TestCase):
         mask64[18:57, 22:42] = True
         gl = _compute_wall_gloss(tumbler, mask64, 22, 18, 41, 56)
         self.assertGreater(gl, 0.18, msg=f"metallic tumbler gloss too low: {gl}")
+
+    def test_bg_free_color_ood_gate_and_hard_negative_subwindow_harvesting(self) -> None:
+        """52D 순수 색대립 OOD 게이트(베이지 우유팩 차단) + 비컵 1클릭 오탐 부분 윈도우 자동 수확 검증."""
+        bg = np.full((128, 128, 3), (150, 154, 158), dtype=np.uint8)
+        bg[92:128, :] = (40, 74, 62)
+
+        red_cup = bg.copy()
+        red_cup[36:112, 42:86] = (205, 26, 30)
+        red_cup[54:74, 52:76] = (242, 240, 238)
+
+        # 같은 크기·윤곽이지만 베이지색 우유팩 -> 색대립 게이트로 즉시 OTHER_TRASH 차단
+        beige_carton = bg.copy()
+        beige_carton[36:112, 42:86] = (205, 186, 152)
+        beige_carton[54:74, 52:76] = (55, 45, 38)
+
+        clf = Stage0CupClassifier()
+        clf.enroll_class("paper_cup_no_lid", [red_cup], cup_type="paper_cup", is_cup=True, has_lid=False)
+        self.assertEqual(clf.predict_bg_free(red_cup)[0].status, "paper_cup_no_lid")
+        self.assertFalse(clf.predict_bg_free(beige_carton)[0].is_cup)
+
+        # 비슷한 빨간 코카콜라 캔 1클릭 오답 학습 -> 오탐 부분 윈도우까지 수확해 즉시 차단, 원본 컵 유지
+        red_can = bg.copy()
+        red_can[42:112, 46:82] = (195, 24, 28)
+        red_can[36:43, 46:82] = (178, 182, 186)
+        red_can[52:96, 62:68] = (246, 246, 248)
+        clf.enroll_class("not_cup_live", [red_can], cup_type="OTHER_TRASH", is_cup=False)
+        self.assertFalse(clf.predict_bg_free(red_can)[0].is_cup)
+        self.assertEqual(clf.predict_bg_free(red_cup)[0].status, "paper_cup_no_lid")
+
+    def test_negative_bounded_coreset_and_no_encroachment_guard(self) -> None:
+        """과제 1: 오답 슬롯 Bounded Coreset(상한 48장 자동 압축 + 중복 억제) 및 컵 영역 침범 차단 검증."""
+        from vision.cup_classifier import _condense_negative_coreset, _l2_normalize_np
+
+        rng = np.random.default_rng(42)
+        # 1) 80개의 서로 다른 오답 벡터를 누적해도 Coreset 상한(48)을 절대 넘지 않음
+        vq_all = _l2_normalize_np(rng.standard_normal((80, 308)).astype(np.float32), axis=-1)
+        rq_all = _l2_normalize_np(vq_all[:, :260], axis=-1)
+        out_vq, out_rq = _condense_negative_coreset(None, None, vq_all, rq_all, max_cap=48)
+        self.assertEqual(len(out_vq), 48)
+        self.assertEqual(len(out_rq), 48)
+
+        # 2) 거의 동일한 벡터 30회 연사(cos >= 0.96) -> 중복 억제로 1개로 유지
+        base = vq_all[0]
+        dups = _l2_normalize_np(
+            base[None, :] + 0.01 * rng.standard_normal((30, 308)).astype(np.float32), axis=-1
+        )
+        dup_rq = _l2_normalize_np(dups[:, :260], axis=-1)
+        d_vq, _ = _condense_negative_coreset(None, None, dups, dup_rq, max_cap=48, dedup_cos=0.96)
+        self.assertEqual(len(d_vq), 1)
+
+        # 3) 실수로 등록된 진짜 컵을 [✕ 컵 아님]으로 등록 시도 -> No-Encroachment Gate가 차단
+        bg = np.full((128, 128, 3), (150, 154, 158), dtype=np.uint8)
+        bg[92:128, :] = (40, 74, 62)
+        red_cup = bg.copy()
+        red_cup[36:112, 42:86] = (205, 26, 30)
+        red_cup[28:38, 40:88] = (242, 242, 244)
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.enroll_class("paper_cup_with_lid", [red_cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+        with self.assertRaises(RuntimeError) as ctx:
+            clf.enroll_class("not_cup_live", [red_cup], cup_type="OTHER_TRASH", is_cup=False)
+        self.assertIn("침범 보호", str(ctx.exception))
+
+    def test_part_binding_color_gate_blocks_hand_can_fusion(self) -> None:
+        """과제 2: 진짜 (20,4,3) V4 부위 결속 색대립 게이트 — 흰 뚜껑 빨간 컵 통과, 상단 살색(손)+하단 빨간 캔 합체 차단."""
+        bg = np.full((128, 128, 3), (145, 148, 152), dtype=np.uint8)
+        bg[92:128, :] = (38, 72, 60)
+
+        # 진짜 컵: 흰 뚜껑(상단) + 빨간 몸통(중~하단) + 흰 로고
+        real_cup = bg.copy()
+        real_cup[46:112, 42:86] = (205, 28, 30)
+        real_cup[64:84, 54:74] = (240, 240, 242)
+        real_cup[28:46, 40:88] = (238, 240, 244)
+
+        # 손+빨간 캔 합체: 상단이 따뜻한 살색(Y-B+ 강함) + 하단이 빨간 캔
+        hand_can = bg.copy()
+        hand_can[54:112, 46:82] = (198, 26, 28)
+        hand_can[24:56, 38:92] = (212, 162, 120)
+
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.enroll_class("paper_cup_with_lid", [real_cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_cup = clf.predict_bg_free(real_cup)[0]
+        self.assertTrue(p_cup.is_cup, msg=f"real cup missed: {p_cup}, dbg={clf.last_debug}")
+
+        p_hc = clf.predict_bg_free(hand_can)[0]
+        self.assertFalse(p_hc.is_cup, msg=f"hand+can fusion falsely accepted as cup: {p_hc}, dbg={clf.last_debug}")
+
+    def test_cross_background_bilateral_ring_and_interior_fill_invariance(self) -> None:
+        """흰 폼보드 등록 컵이 좌(어두운 책상)·우(파란 파워서플라이) 이질 배경으로 바뀌어도 재등록 없이 판별됨을 검증."""
+        # 배경 1: 균일 흰 폼보드 + 녹색 벨트
+        bg_white = np.full((128, 128, 3), (235, 236, 238), dtype=np.uint8)
+        bg_white[102:128, :] = (38, 74, 60)
+
+        # 배경 2: 좌측 어두운 회색 책상 + 우측 선명한 파란 파워서플라이 (극단적 좌/우 이질 배경)
+        bg_split = np.full((128, 128, 3), (62, 66, 70), dtype=np.uint8)
+        bg_split[:102, 64:] = (28, 86, 195)
+        bg_split[102:128, :] = (32, 58, 48)
+
+        def _draw_logo_cup(canvas: np.ndarray) -> np.ndarray:
+            img = canvas.copy()
+            img[44:112, 42:86] = (205, 26, 30)      # 빨간 몸통
+            img[62:86, 52:76] = (238, 238, 240)     # 가운데 흰 캐릭터 로고 (흰 배경과 동일 색!)
+            img[30:44, 40:88] = (238, 240, 242)     # 흰 뚜껑
+            img[10:30, 62:66] = (22, 22, 26)        # 검은 빨대
+            return img
+
+        # 1) 흰 폼보드에서만 등록 -> 이질 배경(어두운 책상+파란 장비)에서 재등록 없이 즉시 판별!
+        clf_w2d = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_w2d.enroll_class("paper_cup_with_lid", [_draw_logo_cup(bg_white)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_d = clf_w2d.predict(_draw_logo_cup(bg_split))
+        self.assertTrue(p_d.is_cup, msg=f"white->split transfer failed: {p_d}, dbg={clf_w2d.last_debug}")
+        self.assertEqual(p_d.status, "paper_cup_with_lid")
+        self.assertFalse(clf_w2d.predict(bg_split).is_cup)
+
+        # 2) 반대로 이질 배경에서만 등록 -> 흰 폼보드에서 재등록 없이 즉시 판별!
+        clf_d2w = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_d2w.enroll_class("paper_cup_with_lid", [_draw_logo_cup(bg_split)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_w = clf_d2w.predict(_draw_logo_cup(bg_white))
+        self.assertTrue(p_w.is_cup, msg=f"split->white transfer failed: {p_w}, dbg={clf_d2w.last_debug}")
+        self.assertEqual(p_w.status, "paper_cup_with_lid")
+        self.assertFalse(clf_d2w.predict(bg_white).is_cup)
 
 
 if __name__ == "__main__":
