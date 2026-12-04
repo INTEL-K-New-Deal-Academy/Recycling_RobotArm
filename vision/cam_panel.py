@@ -746,6 +746,7 @@ class Panel:
             "is_cup": bool(info["is_cup"]),
             "replace": bool(replace),
             "saved": str(saved_path),
+            "skipped_encroaching": int(info.get("skipped_encroaching", 0)),
         }
 
     def set_recording(
@@ -1078,7 +1079,7 @@ async function enrollLive(slot){if(enrollBusy)return;enrollBusy=true;const el=do
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';el.textContent=`✓ 학습 완료: ${d.label} (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}) → 즉시 반영됨`;}
+if(res.ok){el.className='oktxt';const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ 학습 완료: ${d.label} (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk}) → 즉시 반영됨`;}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});

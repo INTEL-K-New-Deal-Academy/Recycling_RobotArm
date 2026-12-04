@@ -695,7 +695,8 @@ class TestStage0CupClassifier(unittest.TestCase):
             diverse_negs.append(img)
         clf.enroll_class("not_cup_live", diverse_negs, is_cup=False)
         neg_idx = clf.class_names.index("not_cup_live")
-        self.assertGreater(len(clf.val_queries[neg_idx]), 96)
+        # 온라인 중복 억제 + Bounded Coreset 압축으로 120장 이질적 오답이 정예 보초로 압축되면서도 1클릭 오답 차단이 유지됨
+        self.assertGreaterEqual(len(clf.val_queries[neg_idx]), 10)
         self.assertLessEqual(len(clf.val_queries[neg_idx]), 256)
 
         # 헷갈리는 물체를 1클릭(1장) 추가 등록 -> 상한 도달/이질적 군집 상태에서도 즉시 차단, 진짜 컵은 유지
@@ -777,6 +778,63 @@ class TestStage0CupClassifier(unittest.TestCase):
         clf.enroll_class("not_cup_live", [red_can], cup_type="OTHER_TRASH", is_cup=False)
         self.assertFalse(clf.predict_bg_free(red_can)[0].is_cup)
         self.assertEqual(clf.predict_bg_free(red_cup)[0].status, "paper_cup_no_lid")
+
+    def test_negative_bounded_coreset_and_no_encroachment_guard(self) -> None:
+        """과제 1: 오답 슬롯 Bounded Coreset(상한 48장 자동 압축 + 중복 억제) 및 컵 영역 침범 차단 검증."""
+        from vision.cup_classifier import _condense_negative_coreset, _l2_normalize_np
+
+        rng = np.random.default_rng(42)
+        # 1) 80개의 서로 다른 오답 벡터를 누적해도 Coreset 상한(48)을 절대 넘지 않음
+        vq_all = _l2_normalize_np(rng.standard_normal((80, 308)).astype(np.float32), axis=-1)
+        rq_all = _l2_normalize_np(vq_all[:, :260], axis=-1)
+        out_vq, out_rq = _condense_negative_coreset(None, None, vq_all, rq_all, max_cap=48)
+        self.assertEqual(len(out_vq), 48)
+        self.assertEqual(len(out_rq), 48)
+
+        # 2) 거의 동일한 벡터 30회 연사(cos >= 0.96) -> 중복 억제로 1개로 유지
+        base = vq_all[0]
+        dups = _l2_normalize_np(
+            base[None, :] + 0.01 * rng.standard_normal((30, 308)).astype(np.float32), axis=-1
+        )
+        dup_rq = _l2_normalize_np(dups[:, :260], axis=-1)
+        d_vq, _ = _condense_negative_coreset(None, None, dups, dup_rq, max_cap=48, dedup_cos=0.96)
+        self.assertEqual(len(d_vq), 1)
+
+        # 3) 실수로 등록된 진짜 컵을 [✕ 컵 아님]으로 등록 시도 -> No-Encroachment Gate가 차단
+        bg = np.full((128, 128, 3), (150, 154, 158), dtype=np.uint8)
+        bg[92:128, :] = (40, 74, 62)
+        red_cup = bg.copy()
+        red_cup[36:112, 42:86] = (205, 26, 30)
+        red_cup[28:38, 40:88] = (242, 242, 244)
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.enroll_class("paper_cup_with_lid", [red_cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+        with self.assertRaises(RuntimeError) as ctx:
+            clf.enroll_class("not_cup_live", [red_cup], cup_type="OTHER_TRASH", is_cup=False)
+        self.assertIn("침범 보호", str(ctx.exception))
+
+    def test_part_binding_color_gate_blocks_hand_can_fusion(self) -> None:
+        """과제 2: 진짜 (20,4,3) V4 부위 결속 색대립 게이트 — 흰 뚜껑 빨간 컵 통과, 상단 살색(손)+하단 빨간 캔 합체 차단."""
+        bg = np.full((128, 128, 3), (145, 148, 152), dtype=np.uint8)
+        bg[92:128, :] = (38, 72, 60)
+
+        # 진짜 컵: 흰 뚜껑(상단) + 빨간 몸통(중~하단) + 흰 로고
+        real_cup = bg.copy()
+        real_cup[46:112, 42:86] = (205, 28, 30)
+        real_cup[64:84, 54:74] = (240, 240, 242)
+        real_cup[28:46, 40:88] = (238, 240, 244)
+
+        # 손+빨간 캔 합체: 상단이 따뜻한 살색(Y-B+ 강함) + 하단이 빨간 캔
+        hand_can = bg.copy()
+        hand_can[54:112, 46:82] = (198, 26, 28)
+        hand_can[24:56, 38:92] = (212, 162, 120)
+
+        clf = Stage0CupClassifier(stage0_onnx_path=None)
+        clf.enroll_class("paper_cup_with_lid", [real_cup], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_cup = clf.predict_bg_free(real_cup)[0]
+        self.assertTrue(p_cup.is_cup, msg=f"real cup missed: {p_cup}, dbg={clf.last_debug}")
+
+        p_hc = clf.predict_bg_free(hand_can)[0]
+        self.assertFalse(p_hc.is_cup, msg=f"hand+can fusion falsely accepted as cup: {p_hc}, dbg={clf.last_debug}")
 
 
 if __name__ == "__main__":
