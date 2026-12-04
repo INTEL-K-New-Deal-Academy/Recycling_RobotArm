@@ -480,28 +480,71 @@ class Panel:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
 
     def _draw(self, bgr: np.ndarray, res, arm: dict, box=None, roi=None) -> None:
-        h, w = bgr.shape[:2]
-        ox, oy, cw, ch = box if box is not None else (0, 0, w, h)
+        h0, w0 = bgr.shape[:2]
+        ox, oy, cw, ch = box if box is not None else (0, 0, w0, h0)
+        # 저해상도(예: 320x240 암캠) 입력이라도 디스플레이 오버레이 글씨가 뭉개지지 않도록 640폭 기준으로 선명하게 렌더링
+        disp = bgr
+        scale_d = 1.0
+        if w0 < 640 and w0 > 0:
+            scale_d = 640.0 / float(w0)
+            disp = cv2.resize(bgr, (int(round(w0 * scale_d)), int(round(h0 * scale_d))), interpolation=cv2.INTER_LINEAR)
+        h, w = disp.shape[:2]
+        d_ox = int(round(ox * scale_d))
+        d_oy = int(round(oy * scale_d))
+        d_cw = max(1, int(round(cw * scale_d)))
+        d_ch = max(1, int(round(ch * scale_d)))
+
         if roi is not None:                              # 판별 구역 (노란 테두리)
-            cv2.rectangle(bgr, (ox, oy), (ox + cw - 1, oy + ch - 1), (0, 215, 255), 2)
-            cv2.putText(bgr, "ROI", (ox + 4, oy + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
+            cv2.rectangle(disp, (d_ox, d_oy), (d_ox + d_cw - 1, d_oy + d_ch - 1), (0, 215, 255), 2)
+            # "ROI" 배지는 우측 하단 안쪽에 배치해 상단 컵 라벨과 절대 겹치지 않게 분리
+            roi_lbl = "ROI"
+            (rw, rh), rbase = cv2.getTextSize(roi_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            rx1 = min(w - 2, d_ox + d_cw - 3)
+            ry1 = min(h - 2, d_oy + d_ch - 3)
+            rx0 = max(2, rx1 - rw - 8)
+            ry0 = max(2, ry1 - rh - rbase - 4)
+            cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
+            cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
+
         items = res if isinstance(res, list) else ([res] if res is not None else [])
-        sx, sy = cw / 128.0, ch / 128.0
+        sx, sy = d_cw / 128.0, d_ch / 128.0
         for item in items:
             # 화면 오버레이(어노테이션)는 등록 컵(is_cup=True)만 깔끔하게 표시하고,
             # 비컵/오답(OTHER_TRASH)은 박스 없이 우측 상태창·GET /cup·.jsonl 로그에만 기록한다.
             if item is None or (not item.is_cup) or not any(item.bbox):
                 continue
             u0, v0, u1, v1 = item.bbox
-            p0 = (ox + int(u0 * sx), oy + int(v0 * sy))
-            p1 = (ox + int(u1 * sx), oy + int(v1 * sy))
-            color = (60, 200, 60)
-            cv2.rectangle(bgr, p0, p1, color, 2)
-            cv2.putText(bgr, f"{item.status} {item.confidence:.2f}", (p0[0], max(18, p0[1] - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            p0 = (d_ox + int(u0 * sx), d_oy + int(v0 * sy))
+            p1 = (d_ox + int(u1 * sx), d_oy + int(v1 * sy))
+            color = (60, 210, 80)
+            cv2.rectangle(disp, p0, p1, color, 2)
+
+            lbl = f"{item.status} {item.confidence:.2f}"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            fscale = 0.58
+            (tw, th), tbase = cv2.getTextSize(lbl, font, fscale, 2)
+            pad_x, pad_y = 6, 4
+            pill_w = tw + 2 * pad_x
+            pill_h = th + tbase + 2 * pad_y
+            # 박스 바로 위 여백이 충분하면 바깥 위쪽에, 화면 상단에 딱 붙었으면 박스 안쪽 상단(테두리 아래 4px)에 배치
+            lx0 = max(2, min(p0[0], w - pill_w - 2))
+            if p0[1] - pill_h - 4 >= 2:
+                ly1 = p0[1] - 4
+                ly0 = ly1 - pill_h
+            else:
+                ly0 = min(h - pill_h - 2, p0[1] + 4)
+                ly1 = ly0 + pill_h
+            cv2.rectangle(disp, (lx0, ly0), (lx0 + pill_w, ly1), (22, 130, 52), -1)
+            cv2.putText(disp, lbl, (lx0 + pad_x, ly1 - pad_y - tbase + 1), font, fscale, (255, 255, 255), 2, cv2.LINE_AA)
+
         tag = f"{arm.get('skill', '-')} {'MOVING' if arm.get('moving') else 'idle'}  {self.fps:.0f} fps"
-        cv2.putText(bgr, tag, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        (fw, fh), fbase = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        cv2.rectangle(disp, (4, h - fh - fbase - 10), (14 + fw, h - 4), (20, 24, 30), -1)
+        cv2.putText(disp, tag, (9, h - fbase - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 240, 245), 1, cv2.LINE_AA)
+        if disp is not bgr:
+            # _annot.mp4 녹화가 원본 해상도를 기대할 수 있으므로 원본 bgr에도 리사이즈 반영
+            bgr[:] = cv2.resize(disp, (w0, h0), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, 88])
         if ok:
             with self.lock:
                 self.jpeg = buf.tobytes()
