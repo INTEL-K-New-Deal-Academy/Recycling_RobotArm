@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -95,6 +96,7 @@ class CupClassifierConfig:
     enroll_hflip_aug: bool = True  # 등록 시 배경 정렬을 유지한 채 물체 특징만 좌우 반전 프로토타입 자동 추가
     color_weight: float = 0.95  # Stage 0 색상 채널(12:16) 가중치 (빨간 컵·은색 캔·흰 뚜껑 색대립 강화)
     max_exemplars_per_class: int = 96
+    max_negative_exemplars: int = 256  # 다양한 이물질·오답(is_cup=False)을 넉넉히 수용하는 전용 상한
     self_mask_dilate_px: int = 2
     bg_alpha: float = 0.05
     fg_dilate_px: int = 3
@@ -194,8 +196,9 @@ def _compute_wall_gloss(
     p50_v = float(np.percentile(v_vals, 50))
     p95_v = float(np.percentile(v_vals, 95))
     p75_s = float(np.percentile(s_vals, 75))
-    # 몸통 자체가 흰 무광 종이컵(p75_s < 45)이면 정반사가 아니라 본래 흰색이므로 광택 페널티 제외
-    if p75_s < 45.0:
+    # 몸통 자체가 밝은 흰 무광 종이컵(p75_s < 45 AND p50_v >= 165)이면 본래 흰색이므로 광택 페널티 제외.
+    # 반면 어두운/은색 스테인리스 금속 텀블러(p75_s < 45 이지만 p50_v < 165 + 강한 세로 정반사 띠)는 정상 검출한다.
+    if p75_s < 45.0 and p50_v >= 165.0:
         return 0.0
     spec_mask = (v_vals >= max(185.0, p50_v + 48.0)) & (s_vals <= 72.0)
     spec_frac = float(spec_mask.mean())
@@ -1274,6 +1277,16 @@ class Stage0CupClassifier:
         if self.bg_side is None or self.bg_e_side is None:
             e_side, _, _, _ = self._run_stage0_pair(s128_raw, None)
             ring_res = self._local_ring_mask_and_bg(s128_raw, e_side, (4, 1, 59, 62))
+            if ring_res is not None:
+                _, box_full, _, _, _, _, rc_full = ring_res
+                bw_f = box_full[2] - box_full[0] + 1
+                bh_f = box_full[3] - box_full[1] + 1
+                # 넓은 화면(예: 암캠)에서 1클릭 등록 시 배경 전체가 한 덩어리로 붙는(56x62) 현상을 막기 위해
+                # 중앙 집중 창으로 1회 정제해 대비가 동등 이상이면 더 타이트한 물체 박스를 채택한다.
+                if bw_f >= 54 and bh_f >= 60:
+                    ring_tight = self._local_ring_mask_and_bg(s128_raw, e_side, (10, 4, 53, 60))
+                    if ring_tight is not None and ring_tight[3] >= max(self.cfg.min_fg_area_s0, 120) and ring_tight[6] >= 0.85 * rc_full:
+                        ring_res = ring_tight
             if ring_res is None:
                 return {
                     "empty": True,
@@ -1489,8 +1502,9 @@ class Stage0CupClassifier:
         q_orig = np.stack(vecs_orig, axis=0).astype(np.float32)
         q_arr = np.stack(vecs, axis=0).astype(np.float32)
         r_arr = np.stack(rects, axis=0).astype(np.float32)
-        if len(q_arr) > self.cfg.max_exemplars_per_class:
-            sel = np.linspace(0, len(q_arr) - 1, self.cfg.max_exemplars_per_class, dtype=int)
+        slot_cap = self.cfg.max_exemplars_per_class if is_cup else self.cfg.max_negative_exemplars
+        if len(q_arr) > slot_cap:
+            sel = np.linspace(0, len(q_arr) - 1, slot_cap, dtype=int)
             q_arr = q_arr[sel]
             r_arr = r_arr[sel]
 
@@ -1515,24 +1529,26 @@ class Stage0CupClassifier:
                 self.slot_size_stats[label] = cur_stats
                 self.slot_gloss_stats[label] = cur_gloss
             else:
-                target_vq = np.concatenate([self.val_queries[slot_idx], q_arr], axis=0)
+                def _merge_preserve_new(old_arr: np.ndarray, new_arr: np.ndarray, cap: int) -> np.ndarray:
+                    """상한 초과 시 방금 등록한 최신 예시(new_arr)를 100% 보존하고 기존 구간만 균일 압축한다."""
+                    if len(old_arr) + len(new_arr) <= cap:
+                        return np.concatenate([old_arr, new_arr], axis=0)
+                    keep_new = new_arr[-cap:]
+                    rem = cap - len(keep_new)
+                    if rem <= 0 or len(old_arr) == 0:
+                        return keep_new
+                    sel_old = np.linspace(0, len(old_arr) - 1, rem, dtype=int)
+                    return np.concatenate([old_arr[sel_old], keep_new], axis=0)
+
+                target_vq = _merge_preserve_new(self.val_queries[slot_idx], q_arr, slot_cap)
                 prev_rq = (
                     self.rect_queries[slot_idx]
                     if slot_idx < len(self.rect_queries)
                     else _l2_normalize_np(self.val_queries[slot_idx][:, :260], axis=-1)
                 )
-                target_rq = np.concatenate([prev_rq, r_arr], axis=0)
-                if len(target_vq) > self.cfg.max_exemplars_per_class:
-                    sel = np.linspace(0, len(target_vq) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                    target_vq = target_vq[sel]
-                    if len(target_rq) >= len(sel):
-                        sel_r = np.linspace(0, len(target_rq) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                        target_rq = target_rq[sel_r]
+                target_rq = _merge_preserve_new(prev_rq, r_arr, slot_cap)
                 prev_orig = self.orig_queries[slot_idx] if slot_idx < len(self.orig_queries) else self.val_queries[slot_idx]
-                target_orig = np.concatenate([prev_orig, q_orig], axis=0)
-                if len(target_orig) > self.cfg.max_exemplars_per_class:
-                    sel_o = np.linspace(0, len(target_orig) - 1, self.cfg.max_exemplars_per_class, dtype=int)
-                    target_orig = target_orig[sel_o]
+                target_orig = _merge_preserve_new(prev_orig, q_orig, slot_cap)
                 prev_st = self.slot_size_stats.get(label)
                 if prev_st is None or len(prev_st) < 7:
                     self.slot_size_stats[label] = cur_stats
@@ -1618,6 +1634,79 @@ class Stage0CupClassifier:
             "max_width_side": max(widths_s),
         }
 
+    @staticmethod
+    def _extract_head_grid_vec(mat240: np.ndarray) -> np.ndarray:
+        """4x3 Stage 0 공간 격자(`[:240]`)에서 하단 몸통(로고 회전 노이즈, 2~3행)을 배제하고
+        상단 뚜껑·빨대 구역(0행 x1.0 + 1행 x0.25)만 추출하는 중심와(Foveated Head) 특징."""
+        arr = np.asarray(mat240, dtype=np.float32)
+        single = arr.ndim == 1
+        if single:
+            arr = arr[None, :]
+        g = arr[:, :240].reshape(arr.shape[0], 20, 4, 3)
+        head = np.concatenate(
+            [
+                g[:, :, 0, :].reshape(arr.shape[0], -1),
+                0.25 * g[:, :, 1, :].reshape(arr.shape[0], -1),
+            ],
+            axis=1,
+        )
+        out = _l2_normalize_np(head, axis=-1)
+        return out[0] if single else out
+
+    def _disambiguate_lid_by_head(
+        self,
+        top1_idx: int,
+        desc: Dict[str, Any],
+        cup_indices: Sequence[int],
+    ) -> Tuple[int, Optional[Dict[str, float]]]:
+        """이미 컵으로 판정된 후보에 대해 같은 `cup_type`의 뚜껑O/X 쌍이 존재하면,
+        몸통 인쇄 로고 회전의 영향을 배제하고 상단 뚜껑·빨대 구역(row 0~1) 중심와 매칭으로 `has_lid`를 최종 확정한다."""
+        meta = self.class_meta[self.class_names[top1_idx]]
+        if not bool(meta.get("is_cup", False)) or meta.get("has_lid") is None:
+            return top1_idx, None
+        ctype = str(meta.get("cup_type", ""))
+        cur_lid = bool(meta["has_lid"])
+        pair_ids = [
+            i
+            for i in cup_indices
+            if i != top1_idx
+            and str(self.class_meta[self.class_names[i]].get("cup_type", "")) == ctype
+            and self.class_meta[self.class_names[i]].get("has_lid") is not None
+            and bool(self.class_meta[self.class_names[i]]["has_lid"]) != cur_lid
+        ]
+        if not pair_ids:
+            return top1_idx, None
+
+        q_vec = desc.get("vec")
+        q_rect = desc.get("rect_260")
+        if q_vec is None:
+            return top1_idx, None
+        qh_mask = self._extract_head_grid_vec(q_vec[:240])
+        qh_rect = self._extract_head_grid_vec(q_rect[:240]) if q_rect is not None else qh_mask
+
+        cand_ids = [top1_idx] + pair_ids
+        head_scores: Dict[int, float] = {}
+        for idx in cand_ids:
+            vh_m = self._extract_head_grid_vec(self.val_queries[idx][:, :240])
+            sm = vh_m @ qh_mask
+            s_m = float(0.75 * np.partition(sm, -2)[-2:].max() + 0.25 * np.partition(sm, -2)[-2:].min()) if sm.size >= 2 else float(sm.max())
+
+            rq = (
+                self.rect_queries[idx]
+                if (idx < len(self.rect_queries) and len(self.rect_queries[idx]) > 0)
+                else self.val_queries[idx][:, :260]
+            )
+            vh_r = self._extract_head_grid_vec(rq[:, :240])
+            sr = vh_r @ qh_rect
+            s_r = float(0.75 * np.partition(sr, -2)[-2:].max() + 0.25 * np.partition(sr, -2)[-2:].min()) if sr.size >= 2 else float(sr.max())
+            head_scores[idx] = 0.65 * s_r + 0.35 * s_m
+
+        best_idx = max(cand_ids, key=lambda i: head_scores[i])
+        dbg_scores = {self.class_names[i]: round(head_scores[i], 4) for i in cand_ids}
+        if best_idx != top1_idx and head_scores[best_idx] >= head_scores[top1_idx] + 0.015:
+            return best_idx, dbg_scores
+        return top1_idx, dbg_scores
+
     def _classify_descriptor(
         self,
         desc: Dict[str, Any],
@@ -1696,11 +1785,14 @@ class Stage0CupClassifier:
         neg_indices = [i for i, nm in enumerate(self.class_names) if not bool(self.class_meta[nm]["is_cup"])]
 
         # 2) 네거티브 슬롯(is_cup=False) 우선 판정
+        # 다양한 이물질이 한 슬롯(not_cup_live 등)에 섞이면 평균 key 점수가 희석되므로
+        # 통합 점수(scores)와 순수 1-NN 예시 점수(exemplar_scores)를 함께 비교해 1클릭 오답 차단을 보장한다.
         if neg_indices:
-            best_neg_idx = max(neg_indices, key=lambda i: float(scores[i]))
+            best_neg_idx = max(neg_indices, key=lambda i: float(exemplar_scores[i]))
             best_neg_score = float(scores[best_neg_idx])
+            best_neg_ex = float(exemplar_scores[best_neg_idx])
             if not cup_indices:
-                neg_u = float(max(0.0, 1.0 - float(exemplar_scores[best_neg_idx])))
+                neg_u = float(max(0.0, 1.0 - best_neg_ex))
                 if update_debug:
                     self.last_debug["top1_label"] = self.class_names[best_neg_idx]
                     self.last_debug["matched_negative"] = self.class_names[best_neg_idx]
@@ -1711,7 +1803,7 @@ class Stage0CupClassifier:
                     is_cup=False,
                     is_transparent=False,
                     has_lid=None,
-                    confidence=round(float(exemplar_scores[best_neg_idx]), 4),
+                    confidence=round(best_neg_ex, 4),
                     u_geom=round(neg_u, 4),
                     margin=1.0,
                     center_xy=desc["center_xy"],
@@ -1722,16 +1814,20 @@ class Stage0CupClassifier:
                 )
             best_cup_raw_idx = max(cup_indices, key=lambda i: float(scores[i]))
             best_cup_raw_score = float(scores[best_cup_raw_idx])
-            best_cup_raw_u = float(max(0.0, 1.0 - float(exemplar_scores[best_cup_raw_idx])))
-            if best_neg_score > best_cup_raw_score:
+            best_cup_raw_ex = float(exemplar_scores[best_cup_raw_idx])
+            best_cup_raw_u = float(max(0.0, 1.0 - best_cup_raw_ex))
+            neg_beats_score = best_neg_score > best_cup_raw_score
+            neg_beats_ex = best_neg_ex >= best_cup_raw_ex + self.cfg.negative_slot_margin
+            if neg_beats_score or neg_beats_ex:
                 clear_neg_win = (
                     size_ood
+                    or neg_beats_ex
                     or best_neg_score >= best_cup_raw_score + self.cfg.negative_slot_margin
                     or best_cup_raw_u >= _eff_u_thresh(best_cup_raw_idx)
                 )
                 if clear_neg_win:
-                    neg_u = float(max(0.0, 1.0 - float(exemplar_scores[best_neg_idx])))
-                    neg_margin = max(0.0, best_neg_score - best_cup_raw_score)
+                    neg_u = float(max(0.0, 1.0 - best_neg_ex))
+                    neg_margin = max(0.0, max(best_neg_score - best_cup_raw_score, best_neg_ex - best_cup_raw_ex))
                     if update_debug:
                         self.last_debug["top1_label"] = self.class_names[best_neg_idx]
                         self.last_debug["matched_negative"] = self.class_names[best_neg_idx]
@@ -1744,7 +1840,7 @@ class Stage0CupClassifier:
                         is_cup=False,
                         is_transparent=False,
                         has_lid=None,
-                        confidence=round(float(exemplar_scores[best_neg_idx]), 4),
+                        confidence=round(best_neg_ex, 4),
                         u_geom=round(neg_u, 4),
                         margin=round(neg_margin, 4),
                         center_xy=desc["center_xy"],
@@ -1807,12 +1903,14 @@ class Stage0CupClassifier:
         u_shape = float(max(0.0, 1.0 - float((vq_shape @ q_shape).max())))
         shape_ood = u_shape >= self.cfg.shape_u_threshold
 
-        # 4c) V4 표면 광택(Specular Gloss) 게이트: 무광 종이컵 슬롯에 유광 금속 캔 차단
+        # 4c) V4 표면 광택(Specular Gloss) 게이트: 무광 종이컵 슬롯에 유광 금속 캔·텀블러 차단
+        # 단일 오염 프레임의 max_gl 이상치에 흔들리지 않도록 mean_gl 기반 견고 상한을 함께 적용한다.
         gloss_ood = False
         gloss_val = float(desc.get("gloss_score", 0.0))
         if not bool(meta.get("is_transparent", False)) and selected_label in self.slot_gloss_stats:
-            _, max_gl = self.slot_gloss_stats[selected_label]
-            gl_limit = max(max_gl + self.cfg.gloss_ood_delta, max_gl * self.cfg.gloss_ood_scale)
+            mean_gl, max_gl = self.slot_gloss_stats[selected_label]
+            robust_gl = min(max_gl, mean_gl * 2.5 + 0.03)
+            gl_limit = max(robust_gl + self.cfg.gloss_ood_delta, robust_gl * self.cfg.gloss_ood_scale)
             if gloss_val > gl_limit:
                 gloss_ood = True
 
@@ -1844,6 +1942,21 @@ class Stage0CupClassifier:
                 backend=self.backend,
                 used_fallback=False,
             )
+
+        # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 컵 몸통 로고 회전에 흔들리지 않고 뚜껑 O/X 확정
+        lid_idx, head_dbg = self._disambiguate_lid_by_head(top1_idx, desc, cup_indices)
+        if lid_idx != top1_idx:
+            u_geom_new = float(max(0.0, 1.0 - float(exemplar_scores[lid_idx])))
+            if u_geom_new < eff_u_thresh:
+                top1_idx = lid_idx
+                selected_label = self.class_names[top1_idx]
+                meta = self.class_meta[selected_label]
+                u_geom = u_geom_new
+                if update_debug:
+                    self.last_debug["top1_label"] = selected_label
+                    self.last_debug["lid_fovea_flipped"] = True
+        if update_debug and head_dbg is not None:
+            self.last_debug["lid_head_scores"] = head_dbg
 
         used_fallback = False
         if (
@@ -1917,9 +2030,9 @@ class Stage0CupClassifier:
                 rq260 = self.rect_queries[idx]
             else:
                 rq260 = _l2_normalize_np(self.val_queries[idx][:, :260], axis=-1)
-            # 속도 절감을 위해 슬롯당 최대 8개 대표 프로토타입만 Coarse 스캔에 사용
-            if len(rq260) > 8:
-                sel = np.linspace(0, len(rq260) - 1, 8, dtype=int)
+            # 속도 절감을 위해 슬롯당 최대 6개 대표 프로토타입만 Coarse 스캔에 사용
+            if len(rq260) > 6:
+                sel = np.linspace(0, len(rq260) - 1, 6, dtype=int)
                 rq260 = rq260[sel]
             t_rows.append(rq260)
             t_slot_ids.extend([idx] * len(rq260))
@@ -2068,28 +2181,29 @@ class Stage0CupClassifier:
         fallback_rgb = np.median(cur64[ring_mask], axis=0).astype(np.float32)
         fallback_e = np.median(e_side[:, ring_mask], axis=1).astype(np.float32)
 
-        # 행별 좌/우 테두리 링 중앙값으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
+        # 행별 좌/우 테두리 링 중앙값(벡터화)으로 수직 배경 그라데이션(벽/모니터/벨트) 정밀 모델링
         loc_bg_rgb64 = cur64.astype(np.float32).copy()
         loc_bg_e64 = e_side.astype(np.float32).copy()
         l0, l1 = max(0, u0 - pad_x), u0
         r0, r1 = u1 + 1, min(64, u1 + 1 + pad_x)
-        for y in range(v0, v1 + 1):
-            cols_rgb: List[np.ndarray] = []
-            cols_e: List[np.ndarray] = []
-            if l1 > l0:
-                cols_rgb.append(cur64[y, l0:l1])
-                cols_e.append(e_side[:, y, l0:l1])
-            if r1 > r0:
-                cols_rgb.append(cur64[y, r0:r1])
-                cols_e.append(e_side[:, y, r0:r1])
-            if cols_rgb:
-                cat_rgb = np.concatenate(cols_rgb, axis=0)
-                cat_e = np.concatenate(cols_e, axis=1)
-                loc_bg_rgb64[y, u0 : u1 + 1] = np.median(cat_rgb, axis=0)
-                loc_bg_e64[:, y, u0 : u1 + 1] = np.median(cat_e, axis=1)[:, None]
-            else:
-                loc_bg_rgb64[y, u0 : u1 + 1] = fallback_rgb
-                loc_bg_e64[:, y, u0 : u1 + 1] = fallback_e[:, None]
+        if l1 > l0 and r1 > r0:
+            ring_rgb = np.concatenate((cur64[v0 : v1 + 1, l0:l1], cur64[v0 : v1 + 1, r0:r1]), axis=1)
+            ring_e = np.concatenate((e_side[:, v0 : v1 + 1, l0:l1], e_side[:, v0 : v1 + 1, r0:r1]), axis=2)
+        elif l1 > l0:
+            ring_rgb = cur64[v0 : v1 + 1, l0:l1]
+            ring_e = e_side[:, v0 : v1 + 1, l0:l1]
+        elif r1 > r0:
+            ring_rgb = cur64[v0 : v1 + 1, r0:r1]
+            ring_e = e_side[:, v0 : v1 + 1, r0:r1]
+        else:
+            ring_rgb = None
+            ring_e = None
+        if ring_rgb is not None:
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_rgb, axis=1, keepdims=True)
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = np.median(ring_e, axis=2, keepdims=True)
+        else:
+            loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1] = fallback_rgb
+            loc_bg_e64[:, v0 : v1 + 1, u0 : u1 + 1] = fallback_e[:, None, None]
 
         cur_box = cur64[v0 : v1 + 1, u0 : u1 + 1]
         bg_box_u8 = np.clip(loc_bg_rgb64[v0 : v1 + 1, u0 : u1 + 1], 0, 255).astype(np.uint8)
@@ -2213,6 +2327,48 @@ class Stage0CupClassifier:
 
         cup_order = sorted(cup_indices, key=lambda i: float(scores[i]), reverse=True)
         cup_scores = {i: float(scores[i]) for i in cup_order}
+        best_cup_raw_idx = cup_order[0]
+        best_cup_raw_score = float(scores[best_cup_raw_idx])
+        best_cup_raw_ex = float(ex_max[best_cup_raw_idx])
+
+        # 네거티브 슬롯 우선 기각 (CMC 가산 전 원본 컵 점수와 비교 + 다양한 이물질이 섞인 슬롯의 평균 key 희석 방지용 순수 1-NN 비교)
+        if neg_indices:
+            best_neg_idx = max(neg_indices, key=lambda i: float(ex_max[i]))
+            neg_nm = self.class_names[best_neg_idx]
+            neg_st = self.slot_size_stats.get(neg_nm)
+            neg_size_ok = True
+            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
+                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
+                    neg_size_ok = False
+            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
+            if (
+                float(scores[best_neg_idx]) >= best_cup_raw_score + req_margin
+                or float(ex_max[best_neg_idx]) >= best_cup_raw_ex + req_margin
+            ):
+                neg_ex_val = float(ex_max[best_neg_idx])
+                if update_debug:
+                    self.last_debug = {k: v for k, v in desc.items() if k != "vec"}
+                    self.last_debug["top1_label"] = neg_nm
+                    self.last_debug["matched_negative"] = neg_nm
+                    self.last_debug["neg_ex_sim"] = round(neg_ex_val, 4)
+                if neg_ex_val >= 0.78 and ring_contrast >= 2.0:
+                    return CupClassification(
+                        status="OTHER_TRASH",
+                        cup_type="OTHER_TRASH",
+                        is_cup=False,
+                        is_transparent=False,
+                        has_lid=None,
+                        confidence=round(neg_ex_val, 4),
+                        u_geom=round(max(0.0, 1.0 - neg_ex_val), 4),
+                        margin=round(max(0.0, neg_ex_val - best_cup_raw_ex), 4),
+                        center_xy=desc["center_xy"],
+                        bbox=desc["bbox128"],
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                        backend=f"{self.backend}+bg_free",
+                        used_fallback=False,
+                    )
+                return empty_res()
+
         # CMC (Common-Mode Cancellation): 빨간 몸통을 공유하는 뚜껑O vs 뚜껑X 컵이 근소차(<=0.10)일 때
         # 공통 몸통 성분을 소거하고 상단 뚜껑·빨대 차이 축을 증폭해 깜빡임(헷갈림)을 해소한다.
         if len(cup_order) >= 2 and (cup_scores[cup_order[0]] - cup_scores[cup_order[1]]) < 0.10:
@@ -2254,19 +2410,6 @@ class Stage0CupClassifier:
         margin = max(0.0, top1_score - top2_score) if len(cup_order) >= 2 else 1.0
         u_geom = float(max(0.0, 1.0 - float(ex_max[top1_idx])))
 
-        # 네거티브 슬롯이 272D/rect_260에서 이기면 기각 (단, 크기 포락선이 완전히 다른 네거티브 슬롯은 엄격 마진 적용)
-        if neg_indices:
-            best_neg_idx = max(neg_indices, key=lambda i: float(scores[i]))
-            neg_nm = self.class_names[best_neg_idx]
-            neg_st = self.slot_size_stats.get(neg_nm)
-            neg_size_ok = True
-            if neg_st is not None and len(neg_st) >= 2 and neg_st[1] > 0.0:
-                if desc["area_side"] > 1.45 * neg_st[1] or desc["area_side"] < 0.55 * neg_st[0]:
-                    neg_size_ok = False
-            req_margin = self.cfg.negative_slot_margin if neg_size_ok else max(0.08, self.cfg.negative_slot_margin + 0.06)
-            if float(scores[best_neg_idx]) >= top1_score + req_margin:
-                return empty_res()
-
         selected_label = self.class_names[top1_idx]
         meta = self.class_meta[selected_label]
 
@@ -2296,12 +2439,13 @@ class Stage0CupClassifier:
         u_sil = float(max(0.0, 1.0 - float((vq_sil @ q_sil).max())))
         shape_ood = u_sil >= self.cfg.bg_free_sil_threshold
 
-        # V4 금속 광택 게이트
+        # V4 금속 광택 게이트 (단일 이상치에 강한 mean_gl 기반 상한으로 금속 캔·텀블러 차단)
         gloss_ood = False
         gloss_val = float(desc.get("gloss_score", 0.0))
         if not bool(meta.get("is_transparent", False)) and selected_label in self.slot_gloss_stats:
-            _, max_gl = self.slot_gloss_stats[selected_label]
-            gl_limit = max(max_gl + self.cfg.gloss_ood_delta, max_gl * self.cfg.gloss_ood_scale)
+            mean_gl, max_gl = self.slot_gloss_stats[selected_label]
+            robust_gl = min(max_gl, mean_gl * 2.5 + 0.03)
+            gl_limit = max(robust_gl + self.cfg.gloss_ood_delta, robust_gl * self.cfg.gloss_ood_scale)
             if gloss_val > gl_limit:
                 gloss_ood = True
 
@@ -2335,6 +2479,21 @@ class Stage0CupClassifier:
         if size_ood or shape_ood or gloss_ood or u_geom >= eff_u_thresh:
             return empty_res()
 
+        # 중심와 상단 뚜껑·빨대 구역(row 0~1) 재판정: 몸통 로고 회전을 무시하고 뚜껑 O/X를 안정 확정
+        lid_idx, head_dbg = self._disambiguate_lid_by_head(top1_idx, desc, cup_indices)
+        if lid_idx != top1_idx:
+            u_geom_new = float(max(0.0, 1.0 - float(ex_max[lid_idx])))
+            if u_geom_new < eff_u_thresh:
+                top1_idx = lid_idx
+                selected_label = self.class_names[top1_idx]
+                meta = self.class_meta[selected_label]
+                u_geom = u_geom_new
+                if update_debug:
+                    self.last_debug["top1_label"] = selected_label
+                    self.last_debug["lid_fovea_flipped"] = True
+        if update_debug and head_dbg is not None:
+            self.last_debug["lid_head_scores"] = head_dbg
+
         if len(self.episodic_trace) == len(self.class_names):
             self.episodic_trace[top1_idx] = 1.0
         self.prev_selected = top1_idx
@@ -2364,8 +2523,9 @@ class Stage0CupClassifier:
         ior_iou_thresh: float = 0.35,
     ) -> List[CupClassification]:
         """이미 계산된 Stage 0 피처맵 위에서 배경 차분 없이 공명하는 모든 등록 컵을 찾는다."""
-        hits = self._scan_resonance_candidates(e_side, max_candidates=max(6, max_objects + 2))
+        hits = self._scan_resonance_candidates(e_side, max_candidates=max(4, max_objects + 1))
         verified: List[CupClassification] = []
+        matched_trash: Optional[CupClassification] = None
         for idx_h, (_, box_s, _) in enumerate(hits):
             ring_res = self._local_ring_mask_and_bg(s128, e_side, box_s)
             if ring_res is None:
@@ -2386,17 +2546,38 @@ class Stage0CupClassifier:
             pred = self._classify_descriptor_bg_free(desc, t0=t0, ring_contrast=ring_contrast, update_debug=(idx_h == 0))
             if pred.is_cup:
                 verified.append(pred)
+            elif pred.status == "OTHER_TRASH":
+                if matched_trash is None or pred.confidence > matched_trash.confidence:
+                    matched_trash = pred
 
         if not verified:
+            # 배경 무관 공명(Option A)에는 배경 예측(EMPTY) 개념을 두지 않고,
+            # 등록 컵이 공명하지 않은 모든 비타깃(빈 배경·이물질)은 일관되게 OTHER_TRASH(is_cup=False)로 통일한다.
+            if matched_trash is not None:
+                return [matched_trash]
             return []
-        verified.sort(key=lambda c: c.confidence, reverse=True)
+        # 신뢰도 순 정렬 후 NMS 적용. 단, 서로 겹치는 동일 컵 쌍에서 몸통만 자른 부분 박스(has_lid=False)가
+        # 위쪽 뚜껑·빨대까지 포함한 전체 박스(has_lid=True)를 근소한 차이(<=0.12)로 삼키지 않도록 쌍별 타이브레이크한다.
+        verified.sort(key=lambda c: (1 if c.is_cup else 0, float(c.confidence)), reverse=True)
         kept: List[CupClassification] = []
         for cand in verified:
-            if any(
-                _bbox_iou(cand.bbox, k.bbox) >= ior_iou_thresh
-                or _bbox_containment(cand.bbox, k.bbox) >= 0.65
-                for k in kept
-            ):
+            overlapped_idx: Optional[int] = None
+            for ki, k in enumerate(kept):
+                if (
+                    _bbox_iou(cand.bbox, k.bbox) >= ior_iou_thresh
+                    or _bbox_containment(cand.bbox, k.bbox) >= 0.65
+                ):
+                    overlapped_idx = ki
+                    break
+            if overlapped_idx is not None:
+                k = kept[overlapped_idx]
+                if (
+                    cand.has_lid is True
+                    and k.has_lid is False
+                    and cand.bbox[1] < k.bbox[1] - 4
+                    and float(cand.confidence) >= float(k.confidence) - 0.12
+                ):
+                    kept[overlapped_idx] = cand
                 continue
             kept.append(cand)
             if len(kept) >= max_objects:
@@ -2422,8 +2603,8 @@ class Stage0CupClassifier:
         if not kept:
             return [
                 CupClassification(
-                    status="EMPTY",
-                    cup_type="EMPTY",
+                    status="OTHER_TRASH",
+                    cup_type="OTHER_TRASH",
                     is_cup=False,
                     is_transparent=False,
                     has_lid=None,
@@ -2783,8 +2964,9 @@ class Stage0CupClassifier:
         )
         rect_lengths = np.array([int(rq.shape[0]) for rq in rect_list], dtype=np.int32)
         rect_concat = np.concatenate(rect_list, axis=0).astype(np.float32)
+        tmp_out = out.with_name(f"{out.stem}.{os.getpid()}.tmp.npz")
         np.savez(
-            out,
+            tmp_out,
             meta_json=np.array(meta_json),
             keys=np.stack(self.keys, axis=0).astype(np.float32),
             anchors=np.stack(self.anchors, axis=0).astype(np.float32),
@@ -2796,6 +2978,7 @@ class Stage0CupClassifier:
             rect_lengths=rect_lengths,
             rect_concat=rect_concat,
         )
+        os.replace(tmp_out, out)
         return out
 
     def load_bank(self, path: str | Path) -> None:

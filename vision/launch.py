@@ -21,6 +21,8 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
         sys.executable,
         "-m",
         "vision.cam_panel",
+        "--role",
+        str(role),
         "--camera",
         str(sec["camera"]),
         "--host",
@@ -32,12 +34,14 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
         "--height",
         str(sec.get("height", rt.get("height", 480))),
         "--fps",
-        str(sec.get("fps", rt.get("fps", 15))),
+        str(sec.get("fps", rt.get("fps", 30))),
         "--bank",
         str(sec["bank"]),
     ]
     if bool(sec.get("bg_free", False)):
         cmd.append("--bg-free")
+    if bool(sec.get("pause_on_arm_move", role == "arm_cam")):
+        cmd.append("--pause-on-arm-move")
     return cmd
 
 
@@ -106,7 +110,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if rc != 0:
                 return rc
         return 0
-    print(f"[{label}] HTTP GET /cup (평탄 11키) 실시간 상태 확인 (끝내려면 Ctrl+C)\n")
+    print(f"[{label}] HTTP GET /cup (평탄 12키) 실시간 상태 확인 (끝내려면 Ctrl+C)\n")
     cmd = [sys.executable, "-m", "vision.vision_client", "--role", args.role, "--watch"]
     print("실행:", " ".join(cmd))
     return subprocess.call(cmd)

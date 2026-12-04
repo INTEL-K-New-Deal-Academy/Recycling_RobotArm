@@ -101,14 +101,14 @@ vision_runtime:
   shots: 4                  # 등록 시 컵 회전 촬영 횟수 (정면·90°·180°·270°)
   width: 640                # 단일 USB 허브 2대 동시 구동 시 부족하면 320x240 으로 축소 가능
   height: 480
-  fps: 15                   # 15fps + MJPG = USB 2.0 대역폭 대폭 절감 (인식 3Hz·녹화 10fps에 충분)
+  fps: 15                   # 15fps + MJPG = USB 허브 대역폭 50% 절감 (DTRA 10Hz 추론·15fps 녹화 손실 0%)
   cam1:
     camera: 2               # CAM 1 (웹캠 1) OpenCV 인덱스 — 장비 재연결 시 확인
     port: 8765
     width: 640
     height: 480
     fps: 15
-    bg_free: false          # Option B 하이브리드 (정상 배경 308D OOD + 드리프트 시 배경 무관 공명 자동 구제)
+    bg_free: true           # Option A 순수 배경 무관 공명 기본 통일 (보드 이동·조명 변화 면역, 빈 화면 대기 불필요)
     bank: "robot_state/memory/cup_bank.npz"
   arm_cam:
     camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
@@ -118,6 +118,6 @@ vision_runtime:
     fps: 15
     bg_free: true           # Option A 순수 배경 무관 공명 (로봇팔 이동 대응, 빈 화면 기억 불필요)
     bank: "robot_state/memory/arm_bank.npz"
-    ref_center_norm: [0.5, 0.5]   # 티칭 위치 컵 중심 (정규화 0~1)  # TODO: 실기 확인 필요
+    ref_center_norm: [0.675, 0.196]  # 2026-12-04 실기 암캠 ROI([0.36, 0.00, 0.99, 0.39]) 중심 실측 반영
     max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
 

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -53,9 +54,9 @@ def save_roi(cam_index: int, roi) -> Optional[Roi]:
         p.unlink(missing_ok=True)
         return None
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(p) + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"roi": list(r)}), encoding="utf-8")
-    tmp.replace(p)
+    os.replace(tmp, p)
     return r
 
 

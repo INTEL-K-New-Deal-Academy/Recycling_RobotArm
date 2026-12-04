@@ -173,19 +173,19 @@ class TestVisionClientAndLauncher(unittest.TestCase):
                 r_start = p.set_recording(True, fps=10.0, out_dir=Path(td))
                 self.assertTrue(r_start["recording"])
                 frame = np.full((120, 160, 3), 120, dtype=np.uint8)
-                # 30fps(0.033s 간격)으로 0.5초 동안 15프레임 공급 -> 10fps(0.1s) 간격으로 ~5프레임만 기록돼야 함
+                # 30fps(0.033s 간격)으로 0.5초 동안 15프레임 공급 -> 드리프트 없이 정확히 10fps(5프레임) 기록
                 for i in range(15):
                     p._maybe_record_frame(frame, now=100.0 + i * 0.033)
                 r_stop = p.set_recording(False)
                 self.assertFalse(r_stop["recording"])
-                self.assertEqual(r_stop["frames"], 4)
+                self.assertEqual(r_stop["frames"], 5)
                 saved = Path(r_stop["path"])
                 annot = Path(r_stop["annot_path"])
                 jsonl = Path(r_stop["jsonl_path"])
                 self.assertTrue(saved.exists() and saved.stat().st_size > 0)
                 self.assertTrue(annot.exists() and annot.stat().st_size > 0)
                 lines = [json.loads(x) for x in jsonl.read_text(encoding="utf-8").splitlines() if x.strip()]
-                self.assertEqual(len(lines), 4)
+                self.assertEqual(len(lines), 5)
                 self.assertEqual(set(lines[0]["cup"].keys()), set(CUP_KEYS))
         finally:
             if p.cam is not None:
@@ -291,11 +291,15 @@ class TestVisionClientAndLauncher(unittest.TestCase):
         import numpy as np
         from vision.cam_panel import Panel
 
-        # 1) config.yaml 기반 런처: cam1은 하이브리드(기본), arm_cam은 --bg-free 자동 부여
+        # 1) config.yaml 기반 런처: cam1·arm_cam 모두 배경 무관 공명(--bg-free) + role 분리 + arm_cam만 팔 이동 정지
         cam1_cmd = build_panel_cmd("cam1")
         arm_cmd = build_panel_cmd("arm_cam")
-        self.assertNotIn("--bg-free", cam1_cmd)
+        self.assertIn("--bg-free", cam1_cmd)
         self.assertIn("--bg-free", arm_cmd)
+        self.assertIn("--role", cam1_cmd)
+        self.assertIn("cam1", cam1_cmd)
+        self.assertNotIn("--pause-on-arm-move", cam1_cmd)
+        self.assertIn("--pause-on-arm-move", arm_cmd)
 
         # 2) bg_free=True 패널: reset_background() 없이 1클릭 등록 -> rect_260 저장 -> 이질적 배경에서 바로 판별
         with tempfile.TemporaryDirectory() as td:
@@ -320,14 +324,16 @@ class TestVisionClientAndLauncher(unittest.TestCase):
                 self.assertEqual(len(p.clf.rect_queries), 1)
                 self.assertEqual(p.clf.rect_queries[0].shape[1], 260)
 
-                # 완전히 다른 배경 B에서 컵 즉시 공명 탐지 & 빈 배경 B는 EMPTY
+                # 완전히 다른 배경 B에서 컵 즉시 공명 탐지 & 빈 배경 B는 비타깃(OTHER_TRASH, is_cup=False)
                 bg_b = np.full((120, 160, 3), (62, 96, 152), dtype=np.uint8)
                 bg_b[80:120, :] = (128, 98, 72)
                 cup_b = bg_b.copy()
                 cup_b[40:106, 70:118] = (205, 28, 32)
                 cup_b[30:42, 68:120] = (242, 242, 245)
                 cup_b[10:30, 92:96] = (18, 18, 22)
-                self.assertEqual(p.clf.predict_bg_free(bg_b)[0].status, "EMPTY")
+                p_bg_b = p.clf.predict_bg_free(bg_b)[0]
+                self.assertFalse(p_bg_b.is_cup)
+                self.assertEqual(p_bg_b.status, "OTHER_TRASH")
                 self.assertEqual(p.clf.predict_bg_free(cup_b)[0].status, "paper_cup_with_lid")
 
                 # 실시간 모드 토글(Option A <-> Option B)
@@ -340,6 +346,77 @@ class TestVisionClientAndLauncher(unittest.TestCase):
             finally:
                 if p.cam is not None:
                     p.cam.release()
+
+    def test_audit_regressions_roi_400_utf8_narrow_roi_seq_15fps_and_poll_cup(self) -> None:
+        """감사 회귀 검증: POST /roi 한글 400 JSON, 좁은 ROI 내 seq 점프, 15fps 드리프트 무결성, poll_cup 원자성."""
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        import numpy as np
+        from vision.cam_panel import Panel, make_handler
+
+        # 1) 좁은 ROI(폭 0.28) 안에서 컵 A -> 컵 B 이동 시 seq 정상 증가 + 역할명 녹화 15fps 정확도
+        p = Panel(cam_index=2, fake=True, width=640, height=480, bank=Path("nonexistent.npz"), follow=True, role="cam1")
+        p.roi = (0.0, 0.0, 0.28, 0.72)
+        for _ in range(3):
+            p._update_cup(
+                "paper_cup_with_lid", True, 0.90, True,
+                bbox128=(10, 20, 45, 95), center128=(28.0, 60.0),
+                frame_wh=(640, 480), roi_box=(0, 0, 180, 345),
+            )
+        self.assertEqual(p.cup_state()["seq"], 1)
+        # ROI 폭(0.28) 내에서 좌->우 50% 이동(전체화면 거리는 0.14 < 0.30이지만 ROI 상대 거리는 0.50 >= 0.30)
+        for _ in range(3):
+            p._update_cup(
+                "paper_cup_with_lid", True, 0.91, True,
+                bbox128=(75, 20, 110, 95), center128=(92.0, 60.0),
+                frame_wh=(640, 480), roi_box=(0, 0, 180, 345),
+            )
+        self.assertEqual(p.cup_state()["seq"], 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            r_start = p.set_recording(True, fps=15.0, out_dir=Path(td))
+            self.assertIn("cam1_", Path(r_start["path"]).name)
+            frame = np.full((120, 160, 3), 100, dtype=np.uint8)
+            for i in range(30):
+                p._maybe_record_frame(frame, now=200.0 + i * (1.0 / 30.0))
+            r_stop = p.set_recording(False)
+            self.assertEqual(r_stop["frames"], 15)
+
+        # 2) POST /roi 너무 작은 구역 -> latin-1 크래시 없이 HTTP 400 UTF-8 JSON 반환
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(p))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/roi",
+                data=json.dumps({"roi": [0.1, 0.1, 0.12, 0.12]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=2.0)
+            self.assertEqual(ctx.exception.code, 400)
+            err_body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertFalse(err_body["ok"])
+            self.assertIn("작습니다", err_body["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3) VisionClient.poll_cup() 단일 스냅샷 & age_sec=None 방어
+        fc = FakeVisionClient()
+        fc.set(status="paper_cup_with_lid", is_cup=True, has_lid=True, stable=True, center_norm=[0.52, 0.48], seq=7, age_sec=0.05)
+        snap = fc.poll_cup()
+        self.assertTrue(snap["is_cup"])
+        self.assertTrue(snap["has_lid"])
+        self.assertEqual(snap["seq"], 7)
+        self.assertTrue(snap["offset_ok"])
+        fc.set(age_sec=None)
+        self.assertFalse(fc.is_registered_cup())
 
 
 if __name__ == "__main__":

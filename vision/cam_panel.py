@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
@@ -32,11 +33,11 @@ import numpy as np
 STATUS = Path("robot_state/arm_status.json")
 CUP_BANK = Path("robot_state/memory/cup_bank.npz")
 RECORD_DIR = Path("raw_data/recordings")
-RECORD_FPS = 10.0
+RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
-STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "기타 쓰레기 (집지 않음)"}
+STATUS_KO = {"EMPTY": "비어 있음", "OTHER_TRASH": "컵 없음 / 비타깃 (집지 않음)"}
 
 
 def _unknown_cup(seq: int = 0) -> dict:
@@ -147,11 +148,15 @@ class Panel:
         height: int,
         bank: Path,
         follow: bool = False,
-        cam_fps: int = 15,
+        cam_fps: int = 30,
         bg_free: bool = False,
+        role: str = "",
+        pause_on_arm_move: bool = False,
     ):
         self.follow = follow
         self.bg_free = bool(bg_free)
+        self.role = str(role or "").strip()
+        self.pause_on_arm_move = bool(pause_on_arm_move)
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._cam_lock = threading.Lock()
@@ -169,7 +174,10 @@ class Panel:
         self._rec_frames = 0
         self._rec_fps = RECORD_FPS
         self._rec_last_ts = 0.0
+        self._rec_next_ts = 0.0
         self._rec_size: Optional[tuple[int, int]] = None
+        self._arm_cache_mtime: float = -1.0
+        self._arm_cache_raw: Optional[dict] = None
         self.width = width
         self.height = height
         self.cam_fps = int(cam_fps)
@@ -274,15 +282,22 @@ class Panel:
             self.voter.reset()
         return {"ok": True, "bg_modes": n_modes, "max_bg_modes": max_modes}
 
-    # ── 팔 상태 (run_dtra_arm 이 쓰는 파일) ──────────────────────────────
-    @staticmethod
-    def arm_state() -> dict:
+    # ── 팔 상태 (run_dtra_arm / adaptive_hook 이 쓰는 파일, mtime 캐시) ───
+    def arm_state(self) -> dict:
         try:
-            d = json.loads(STATUS.read_text(encoding="utf-8"))
+            st = STATUS.stat()
+            if st.st_mtime != self._arm_cache_mtime or self._arm_cache_raw is None:
+                self._arm_cache_raw = json.loads(STATUS.read_text(encoding="utf-8"))
+                self._arm_cache_mtime = st.st_mtime
+            d = dict(self._arm_cache_raw)
         except (OSError, ValueError):
+            self._arm_cache_mtime = -1.0
+            self._arm_cache_raw = None
             return {"state": "구동 프로그램 꺼짐", "moving": False}
-        age = time.time() - float(d.get("time", 0))
-        d["moving"] = age < MOVING_SEC
+        ts = float(d.get("time", d.get("ts", 0.0)) or 0.0)
+        age = max(0.0, time.time() - ts)
+        explicit_moving = d.get("moving")
+        d["moving"] = (False if explicit_moving is False else (age < MOVING_SEC))
         d["skill_ko"] = SKILL_KO.get(d.get("skill", ""), d.get("skill", ""))
         d["state"] = "움직이는 중" if d["moving"] else f"멈춤 (마지막 동작 {age:.0f}초 전)"
         return d
@@ -407,13 +422,13 @@ class Panel:
                         self.recog = {"state": "구형 기억 파일 — 아래 1클릭 학습 필요", "hint": self.bank_error}
                     else:
                         self.recog = {"state": "컵 미등록 — 컵을 올려두고 아래 [+ 뚜껑O/X] 버튼을 누르세요"}
-            elif arm["moving"]:
+            elif self.pause_on_arm_move and arm["moving"]:
                 res = None
                 dets = []
                 prev_was_empty = False
                 self.auto_bg.reset()
                 with self._state_lock:
-                    self._invalidate_cup_locked()
+                    self._invalidate_cup_locked(clear_active=True)
                     self.recog = {"state": "팔이 움직이는 중 — 판별 쉼"}
             elif time.time() - last_rec > 0.1:
                 last_rec = time.time()
@@ -480,28 +495,71 @@ class Panel:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
 
     def _draw(self, bgr: np.ndarray, res, arm: dict, box=None, roi=None) -> None:
-        h, w = bgr.shape[:2]
-        ox, oy, cw, ch = box if box is not None else (0, 0, w, h)
+        h0, w0 = bgr.shape[:2]
+        ox, oy, cw, ch = box if box is not None else (0, 0, w0, h0)
+        # 저해상도(예: 320x240 암캠) 입력이라도 디스플레이 오버레이 글씨가 뭉개지지 않도록 640폭 기준으로 선명하게 렌더링
+        disp = bgr
+        scale_d = 1.0
+        if w0 < 640 and w0 > 0:
+            scale_d = 640.0 / float(w0)
+            disp = cv2.resize(bgr, (int(round(w0 * scale_d)), int(round(h0 * scale_d))), interpolation=cv2.INTER_LINEAR)
+        h, w = disp.shape[:2]
+        d_ox = int(round(ox * scale_d))
+        d_oy = int(round(oy * scale_d))
+        d_cw = max(1, int(round(cw * scale_d)))
+        d_ch = max(1, int(round(ch * scale_d)))
+
         if roi is not None:                              # 판별 구역 (노란 테두리)
-            cv2.rectangle(bgr, (ox, oy), (ox + cw - 1, oy + ch - 1), (0, 215, 255), 2)
-            cv2.putText(bgr, "ROI", (ox + 4, oy + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
+            cv2.rectangle(disp, (d_ox, d_oy), (d_ox + d_cw - 1, d_oy + d_ch - 1), (0, 215, 255), 2)
+            # "ROI" 배지는 우측 하단 안쪽에 배치해 상단 컵 라벨과 절대 겹치지 않게 분리
+            roi_lbl = "ROI"
+            (rw, rh), rbase = cv2.getTextSize(roi_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            rx1 = min(w - 2, d_ox + d_cw - 3)
+            ry1 = min(h - 2, d_oy + d_ch - 3)
+            rx0 = max(2, rx1 - rw - 8)
+            ry0 = max(2, ry1 - rh - rbase - 4)
+            cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
+            cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
+
         items = res if isinstance(res, list) else ([res] if res is not None else [])
-        sx, sy = cw / 128.0, ch / 128.0
+        sx, sy = d_cw / 128.0, d_ch / 128.0
         for item in items:
             # 화면 오버레이(어노테이션)는 등록 컵(is_cup=True)만 깔끔하게 표시하고,
             # 비컵/오답(OTHER_TRASH)은 박스 없이 우측 상태창·GET /cup·.jsonl 로그에만 기록한다.
             if item is None or (not item.is_cup) or not any(item.bbox):
                 continue
             u0, v0, u1, v1 = item.bbox
-            p0 = (ox + int(u0 * sx), oy + int(v0 * sy))
-            p1 = (ox + int(u1 * sx), oy + int(v1 * sy))
-            color = (60, 200, 60)
-            cv2.rectangle(bgr, p0, p1, color, 2)
-            cv2.putText(bgr, f"{item.status} {item.confidence:.2f}", (p0[0], max(18, p0[1] - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            p0 = (d_ox + int(u0 * sx), d_oy + int(v0 * sy))
+            p1 = (d_ox + int(u1 * sx), d_oy + int(v1 * sy))
+            color = (60, 210, 80)
+            cv2.rectangle(disp, p0, p1, color, 2)
+
+            lbl = f"{item.status} {item.confidence:.2f}"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            fscale = 0.58
+            (tw, th), tbase = cv2.getTextSize(lbl, font, fscale, 2)
+            pad_x, pad_y = 6, 4
+            pill_w = tw + 2 * pad_x
+            pill_h = th + tbase + 2 * pad_y
+            # 박스 바로 위 여백이 충분하면 바깥 위쪽에, 화면 상단에 딱 붙었으면 박스 안쪽 상단(테두리 아래 4px)에 배치
+            lx0 = max(2, min(p0[0], w - pill_w - 2))
+            if p0[1] - pill_h - 4 >= 2:
+                ly1 = p0[1] - 4
+                ly0 = ly1 - pill_h
+            else:
+                ly0 = min(h - pill_h - 2, p0[1] + 4)
+                ly1 = ly0 + pill_h
+            cv2.rectangle(disp, (lx0, ly0), (lx0 + pill_w, ly1), (22, 130, 52), -1)
+            cv2.putText(disp, lbl, (lx0 + pad_x, ly1 - pad_y - tbase + 1), font, fscale, (255, 255, 255), 2, cv2.LINE_AA)
+
         tag = f"{arm.get('skill', '-')} {'MOVING' if arm.get('moving') else 'idle'}  {self.fps:.0f} fps"
-        cv2.putText(bgr, tag, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        (fw, fh), fbase = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        cv2.rectangle(disp, (4, h - fh - fbase - 10), (14 + fw, h - 4), (20, 24, 30), -1)
+        cv2.putText(disp, tag, (9, h - fbase - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 240, 245), 1, cv2.LINE_AA)
+        if disp is not bgr:
+            # _annot.mp4 녹화가 원본 해상도를 기대할 수 있으므로 원본 bgr에도 리사이즈 반영
+            bgr[:] = cv2.resize(disp, (w0, h0), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, 88])
         if ok:
             with self.lock:
                 self.jpeg = buf.tobytes()
@@ -542,10 +600,21 @@ class Panel:
             geom = {"bbox": None, "center_px": None, "center_norm": None, "width": 0, "height": 0}
 
         with self._state_lock:
-            stable_label = self.voter.feed(eff_status, conf_f)
-            is_stable = stable_label is not None
             cn = geom.get("center_norm")
             cn_xy = (float(cn[0]), float(cn[1])) if isinstance(cn, (list, tuple)) and len(cn) == 2 else None
+            # ROI가 좁을 때(예: 폭 0.286)도 연속 컵 위치 점프를 감지하도록 ROI 크기 대비 상대 거리로 계산
+            roi_w = max(0.08, float(self.roi[2] - self.roi[0])) if self.roi is not None else 1.0
+            roi_h = max(0.08, float(self.roi[3] - self.roi[1])) if self.roi is not None else 1.0
+            jumped = False
+            if self._active_center_norm is not None and cn_xy is not None:
+                dx = (cn_xy[0] - self._active_center_norm[0]) / roi_w
+                dy = (cn_xy[1] - self._active_center_norm[1]) / roi_h
+                if math.hypot(dx, dy) >= 0.30:
+                    jumped = True
+            # 두 컵이 번갈아 잡힐 때 seq가 폭주하지 않도록, 큰 위치 점프가 생기면 투표기도 1프레임 초기화하지 않고
+            # 3연속 새 위치가 확정된 시점에만 seq를 올린다.
+            stable_label = self.voter.feed(eff_status, conf_f)
+            is_stable = stable_label is not None
 
             if is_stable:
                 if eff_status == "EMPTY":
@@ -553,12 +622,6 @@ class Panel:
                     self._active_is_cup = False
                     self._active_center_norm = None
                 elif eff_status != "UNKNOWN":
-                    jumped = False
-                    if self._active_center_norm is not None and cn_xy is not None:
-                        dx = cn_xy[0] - self._active_center_norm[0]
-                        dy = cn_xy[1] - self._active_center_norm[1]
-                        if (dx * dx + dy * dy) ** 0.5 >= 0.30:
-                            jumped = True
                     trash_to_cup = (not self._active_is_cup) and eff_is_cup
                     if (not self._active_obj) or jumped or trash_to_cup:
                         self._seq += 1
@@ -605,11 +668,14 @@ class Panel:
             self.bg_gen += 1
             self.want_bg = not self.bg_free
             self._invalidate_cup_locked(clear_active=True)
-            self.roi_note = (
-                "구역 저장됨 (배경 무관 공명 모드로 즉시 판별합니다)"
-                if self.bg_free
-                else "구역 저장됨 (빈 화면을 다시 기억합니다 — 필요하면 아래 1클릭 학습으로 보강하세요)"
-            )
+            if saved is None:
+                self.roi_note = "구역 해제됨 (화면 전체 판별)"
+            else:
+                self.roi_note = (
+                    "구역 저장됨 (배경 무관 공명 모드로 즉시 판별합니다)"
+                    if self.bg_free
+                    else "구역 저장됨 (빈 화면을 다시 기억합니다 — 필요하면 아래 1클릭 학습으로 보강하세요)"
+                )
         return {"roi": saved}
 
     def enroll_live(self, slot: str, replace: bool = False) -> dict:
@@ -699,13 +765,19 @@ class Panel:
                 out_dir = Path(out_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
-                stem = f"cam{self.cam_index}_{stamp}"
+                prefix = self.role if self.role else f"cam{self.cam_index}"
+                stem = f"{prefix}_{stamp}"
+                suffix = 1
+                while (out_dir / f"{stem}.mp4").exists():
+                    stem = f"{prefix}_{stamp}_{suffix}"
+                    suffix += 1
                 self._rec_path = out_dir / f"{stem}.mp4"
                 self._rec_annot_path = out_dir / f"{stem}_annot.mp4"
                 self._rec_jsonl_path = out_dir / f"{stem}.jsonl"
                 self._rec_fps = max(1.0, float(fps))
                 self._rec_frames = 0
                 self._rec_last_ts = 0.0
+                self._rec_next_ts = 0.0
                 self._rec_size = None
                 self._rec_writer = None
                 self._rec_annot_writer = None
@@ -767,7 +839,8 @@ class Panel:
             if not self._rec_active or self._rec_path is None:
                 return
             interval = 1.0 / max(1.0, self._rec_fps)
-            if self._rec_frames > 0 and (t - self._rec_last_ts) < interval:
+            # 드리프트 없는 데드라인 스케줄링: 30fps 카메라에서 15fps 녹화 시 66.6ms < 66.7ms 누락(1.5배속) 방지
+            if self._rec_frames > 0 and (t + 0.002) < self._rec_next_ts:
                 return
             h, w = bgr.shape[:2]
             if self._rec_writer is None:
@@ -776,6 +849,8 @@ class Panel:
                 if not writer.isOpened():
                     self._rec_active = False
                     self._rec_path = None
+                    self._rec_annot_path = None
+                    self._rec_jsonl_path = None
                     return
                 self._rec_writer = writer
                 if self._rec_annot_path is not None:
@@ -811,6 +886,12 @@ class Panel:
                 }
                 self._rec_jsonl_fh.write(json.dumps(rec_line, ensure_ascii=False) + "\n")
                 self._rec_jsonl_fh.flush()
+            if self._rec_frames == 0:
+                self._rec_next_ts = t + interval
+            else:
+                self._rec_next_ts += interval
+                if t - self._rec_next_ts > 2.0 * interval:
+                    self._rec_next_ts = t + interval
             self._rec_frames += 1
             self._rec_last_ts = t
 
@@ -849,7 +930,7 @@ class Panel:
                 self.roi_note = ""
                 self.bg_gen += 1
                 self.want_bg = not self.bg_free
-                self._invalidate_cup_locked()
+                self._invalidate_cup_locked(clear_active=True)
         return {"ok": True, "camera": idx, "roi": new_roi}
 
     def state(self) -> dict:
@@ -864,8 +945,13 @@ class Panel:
             rec_path = str(self._rec_path) if self._rec_active and self._rec_path else self._rec_last_saved
             rec_frames = self._rec_frames
             rec_fps = self._rec_fps
+        with self._clf_lock:
+            has_keys = bool(self.clf and self.clf.keys)
+            slots = list(self.clf.class_names) if has_keys else []
+            bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
         return {
             "fps": round(self.fps, 1),
+            "role": self.role,
             "recog": recog,
             "cup": self.cup_state(),
             "arm": self.arm_state(),
@@ -878,9 +964,10 @@ class Panel:
             "rec_frames": rec_frames,
             "rec_fps": rec_fps,
             "camera": "구동 프로그램 카메라" if self.follow else ("가짜 카메라" if self.fake else f"실제 카메라 #{cam_index}"),
-            "bank": str(self.bank) if (self.clf and self.clf.keys) else None,
-            "slots": list(self.clf.class_names) if (self.clf and self.clf.keys) else [],
-            "bg_modes": len(self.clf.bg_modes_side) if self.clf else 0,
+            "bank": str(self.bank) if has_keys else None,
+            "bank_path": str(self.bank),
+            "slots": slots,
+            "bg_modes": bg_modes,
             "bg_free": bool(self.bg_free),
         }
 
@@ -918,7 +1005,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
 <button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
 <input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
-<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (10fps)</button></div>
+<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (15fps)</button></div>
 <div class="dim" id="recInfo" style="margin-top:4px"></div>
 <div class="err" id="camErr"></div></section>
 <div class="side">
@@ -937,10 +1024,12 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
 <div id="cupBadge" style="margin-bottom:6px"></div><div id="cupRows"></div><pre class="json" id="cupJson">{}</pre></section>
 </div></main><script>
-function row(k,v){return `<div class="row"><span class="dim">${k}</span><span>${v}</span></div>`}
+function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function row(k,v){return `<div class="row"><span class="dim">${escHtml(k)}</span><span>${escHtml(v)}</span></div>`}
 let lastCamIdx=null;
 let isRec=false;
 let isBgFree=false;
+let enrollBusy=false;
 async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:!isRec})});}catch(e){}}
 async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
@@ -949,17 +1038,18 @@ el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A) 전환됨 �
 async function addBgMode(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-add',{method:'POST'});const d=await res.json();
 el.textContent=res.ok?`✓ 빈 화면 배경 상태 추가됨 (${d.bg_modes}/${d.max_bg_modes}개 기억 중)`:(d.error||'배경 추가 실패');}catch(e){el.textContent='배경 추가 요청 실패';}}
-async function enrollLive(slot){const el=document.getElementById('learnInfo');const rep=!!document.getElementById('repChk').checked;
+async function enrollLive(slot){if(enrollBusy)return;enrollBusy=true;const el=document.getElementById('learnInfo');const rep=!!document.getElementById('repChk').checked;
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep})});
 const d=await res.json();
 if(res.ok){el.className='oktxt';el.textContent=`✓ 학습 완료: ${d.label} (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}) → 즉시 반영됨`;}
-else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}}
+else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
 const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 실패');}catch(e){el.textContent='카메라 전환 요청 실패';}}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{};
-document.getElementById('cam').textContent=`${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
+if(s.role)document.title=`[${s.role}] 비전 실시간 패널`;
+document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · 판별 구역 사용 중':' · 화면 전체 판별');
 if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;
 document.querySelectorAll('.cbtn').forEach(b=>b.classList.toggle('active',Number(b.dataset.idx)===s.cam_index));}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
@@ -968,24 +1058,26 @@ isBgFree=!!s.bg_free;
 const bfb=document.getElementById('bgFreeBtn');
 if(bfb){bfb.textContent=isBgFree?'배경 무관 공명: ON (Option A)':'배경 무관 공명: OFF (하이브리드)';bfb.classList.toggle('active',isBgFree);}
 const rb=document.getElementById('recBtn');
-rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · 10fps)`:'● 녹화 시작 (10fps)';
+rb.textContent=isRec?`■ 녹화 중지 (${s.rec_frames}f · ${Math.round(s.rec_fps||15)}fps)`:'● 녹화 시작 (15fps)';
 rb.style.background=isRec?'var(--bad)':'#2b3440';
 document.getElementById('recInfo').textContent=isRec?`녹화 중: ${s.rec_path}`:(s.rec_path?`마지막 저장: ${s.rec_path}`:'');
 if(s.roi_note&&roiPts===null)document.getElementById('roiInfo').textContent=s.roi_note;
 document.getElementById('label').textContent=r.label||r.state;
 let h='';if(r.label){h+=row('상태',r.state)+row('종류',r.cup_type)+(r.lid?row('뚜껑',r.lid):'')+row('확신',r.confidence)+row('판별 시간',r.latency_ms+' ms')}
-if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${r.hint}</div>`;document.getElementById('recog').innerHTML=h;
+if(r.decision)h+=row('판단',r.decision);if(r.hint)h+=`<div class="dim">${escHtml(r.hint)}</div>`;document.getElementById('recog').innerHTML=h;
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
 const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기 (3연속 미확정)';
-document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg};font-weight:700">${stTxt}</span>`;
+document.getElementById('cupBadge').innerHTML=`<span class="pill" style="background:${stBg};color:${stFg};font-weight:700">${escHtml(stTxt)}</span>`;
 const cn=c.center_norm?`[${c.center_norm[0]}, ${c.center_norm[1]}]`:'null';
 document.getElementById('cupRows').innerHTML=row('is_cup',String(c.is_cup))+row('has_lid',String(c.has_lid))+row('stable',String(c.stable))+row('seq',String(c.seq))+row('center_norm',cn);
 document.getElementById('cupJson').textContent=JSON.stringify(c,null,2);}catch(e){}}
 let roiPts=null;
 function startRoi(){roiPts=[];document.getElementById('roiInfo').textContent='화면에서 픽업 자리의 왼쪽 위 → 오른쪽 아래를 차례로 클릭하세요';}
-async function setRoi(r){const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
-document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨 (화면 전체)'):'구역이 너무 작습니다. 다시 지정하세요';roiPts=null;}
+async function setRoi(r){try{const res=await fetch('/roi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({roi:r})});
+let d={};try{d=await res.json();}catch(_){}
+document.getElementById('roiInfo').textContent=res.ok?(r?'구역 저장됨':'구역 해제됨 (화면 전체)'):(d.error||'구역이 너무 작습니다. 다시 지정하세요');}
+catch(e){document.getElementById('roiInfo').textContent='구역 저장 요청 실패';}finally{roiPts=null;}}
 document.getElementById('cam_img').addEventListener('click',e=>{if(roiPts===null)return;const b=e.target.getBoundingClientRect();
 roiPts.push([(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height]);
 if(roiPts.length===1){document.getElementById('roiInfo').textContent='이제 오른쪽 아래를 클릭하세요';}
@@ -999,6 +1091,15 @@ def make_handler(panel: Panel):
         def log_message(self, *_):
             pass
 
+        def _send_json(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             if self.path == "/":
                 body = PAGE.encode("utf-8")
@@ -1008,18 +1109,9 @@ def make_handler(panel: Panel):
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/cup":
-                body = json.dumps(panel.cup_state(), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, panel.cup_state())
             elif self.path == "/state":
-                body = json.dumps(panel.state(), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, panel.state())
             elif self.path == "/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -1029,8 +1121,14 @@ def make_handler(panel: Panel):
                         with panel.lock:
                             jpg = panel.jpeg
                         if jpg:
-                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
-                        time.sleep(0.066)
+                            self.wfile.write(
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode("ascii")
+                                + b"\r\n\r\n"
+                                + jpg
+                                + b"\r\n"
+                            )
+                        time.sleep(0.06)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
             else:
@@ -1041,91 +1139,55 @@ def make_handler(panel: Panel):
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}")
-                    out = json.dumps(panel.set_roi(body.get("roi")), ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
-                except (ValueError, TypeError) as e:
-                    self.send_error(400, str(e))
+                    self._send_json(200, panel.set_roi(body.get("roi")))
+                except (ValueError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/camera":
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}")
-                    out = json.dumps(panel.switch_camera(body.get("camera")), ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
-                except (ValueError, TypeError) as e:
-                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    self._send_json(200, panel.switch_camera(body.get("camera")))
+                except (ValueError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/record":
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-                out = json.dumps(panel.set_recording(body.get("on")), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(out)
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    self._send_json(200, panel.set_recording(body.get("on")))
+                except (ValueError, TypeError, OSError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/enroll":
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-                    out = json.dumps(
+                    self._send_json(
+                        200,
                         panel.enroll_live(body.get("slot", ""), replace=bool(body.get("replace", False))),
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
-                except (ValueError, RuntimeError, TypeError) as e:
-                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    )
+                except (ValueError, RuntimeError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/bg-mode":
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-                    out = json.dumps(panel.set_bg_free(body.get("bg_free")), ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
-                except (ValueError, RuntimeError, TypeError) as e:
-                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    self._send_json(200, panel.set_bg_free(body.get("bg_free")))
+                except (ValueError, RuntimeError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/bg-add":
                 try:
-                    out = json.dumps(panel.add_bg_mode_live(), ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    self._send_json(200, panel.add_bg_mode_live())
                 except (ValueError, RuntimeError) as e:
-                    out = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/bg":
                 panel.request_bg_reset()
                 self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
             else:
                 self.send_error(404)
@@ -1135,17 +1197,19 @@ def make_handler(panel: Panel):
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 카메라 실시간 패널")
+    ap.add_argument("--role", default="", help="카메라 역할명 (예: cam1, arm_cam — 탭 제목·녹화 파일명 구분)")
     ap.add_argument("--camera", type=int, default=2, help="카메라 번호 (노트북 + icspring 팔 카메라 = 2)")  # TODO: 실기 확인 필요 (장비마다 다름)
     ap.add_argument("--fake-cam", action="store_true", help="카메라 없이 화면 구성만 확인")
     ap.add_argument("--follow", action="store_true",
                     help="카메라를 직접 열지 않고 run_dtra_arm --see 의 화면·판단을 보여 줌 (같이 쓸 때)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--fps", type=int, default=15, help="카메라 캡처 FPS (기본 15 — 단일 USB 허브 2대 동시 구동용)")
+    ap.add_argument("--fps", type=int, default=15, help="카메라 캡처 FPS (기본 15 — USB 허브 대역폭 절감)")
     ap.add_argument("--bank", default=str(CUP_BANK), help=f"컵 기억 파일 (기본 {CUP_BANK})")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 네트워크의 다른 기기에서도 보기")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--bg-free", action="store_true", help="배경 차분 없이 순수 Object-Centric 공명 모드로 실행 (암캠 권장)")
+    ap.add_argument("--pause-on-arm-move", action="store_true", help="팔 이동 중 판별 일시 정지 (팔 부착 암캠용)")
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1158,10 +1222,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         follow=args.follow,
         cam_fps=args.fps,
         bg_free=args.bg_free,
+        role=args.role,
+        pause_on_arm_move=args.pause_on_arm_move,
     )
     worker = threading.Thread(target=panel.loop, daemon=True)
     worker.start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))
+    srv.daemon_threads = True
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '') else args.host}:{args.port}/"
     print(f"패널: {url}   (끝내려면 Ctrl+C)")
     if not args.no_browser:
