@@ -291,10 +291,10 @@ class TestVisionClientAndLauncher(unittest.TestCase):
         import numpy as np
         from vision.cam_panel import Panel
 
-        # 1) config.yaml 기반 런처: cam1은 하이브리드(기본), arm_cam은 --bg-free 자동 부여
+        # 1) config.yaml 기반 런처: cam1·arm_cam 모두 배경 무관 공명(--bg-free) 기본 통일
         cam1_cmd = build_panel_cmd("cam1")
         arm_cmd = build_panel_cmd("arm_cam")
-        self.assertNotIn("--bg-free", cam1_cmd)
+        self.assertIn("--bg-free", cam1_cmd)
         self.assertIn("--bg-free", arm_cmd)
 
         # 2) bg_free=True 패널: reset_background() 없이 1클릭 등록 -> rect_260 저장 -> 이질적 배경에서 바로 판별

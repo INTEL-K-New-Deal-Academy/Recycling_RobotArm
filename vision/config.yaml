@@ -108,7 +108,7 @@ vision_runtime:
     width: 640
     height: 480
     fps: 15
-    bg_free: false          # Option B 하이브리드 (정상 배경 308D OOD + 드리프트 시 배경 무관 공명 자동 구제)
+    bg_free: true           # Option A 순수 배경 무관 공명 기본 통일 (보드 이동·조명 변화 면역, 빈 화면 대기 불필요)
     bank: "robot_state/memory/cup_bank.npz"
   arm_cam:
     camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
