@@ -976,6 +976,18 @@ class Panel:
             "bg_free": bool(self.bg_free),
         }
 
+    def retina_jpeg_bytes(self, tile_size: int = 180) -> Optional[bytes]:
+        """가장 최근 Stage 0 20채널 망막 응답을 2×2 JPEG로 인코딩한다 (미요청 시 연산 0ms)."""
+        with self._clf_lock:
+            e_map = None if (self.clf is None or self.clf.last_stage0_e is None) else self.clf.last_stage0_e.copy()
+        if e_map is None:
+            return None
+        from vision.cup_classifier import render_retina_quad
+
+        quad = render_retina_quad(e_map, tile_size=tile_size)
+        ok, enc = cv2.imencode(".jpg", quad, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        return enc.tobytes() if ok else None
+
 
 PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>비전 실시간 패널</title><style>
@@ -1010,9 +1022,15 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button class="cbtn" data-idx="3" onclick="switchCam(3)">3</button>
 <button class="cbtn" data-idx="4" onclick="switchCam(4)">4</button>
 <input id="camNum" type="number" min="0" max="15" value="0"><button onclick="switchCam(Number(document.getElementById('camNum').value))">변경</button>
-<button id="recBtn" onclick="toggleRec()" style="margin-left:auto">● 녹화 시작 (15fps)</button></div>
+<button id="retBtn" onclick="toggleRetina()" style="margin-left:auto">👁 AI 망막 뷰 (20ch): OFF</button>
+<button id="recBtn" onclick="toggleRec()">● 녹화 시작 (15fps)</button></div>
 <div class="dim" id="recInfo" style="margin-top:4px"></div>
-<div class="err" id="camErr"></div></section>
+<div class="err" id="camErr"></div>
+<div id="retBox" style="display:none;margin-top:12px;padding-top:10px;border-top:1px solid #262c35">
+<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">
+<span style="font-size:13px;font-weight:600">👁 AI 인공 망막 시점 (Stage 0 · 20채널 64×64)</span>
+<span class="dim">DoG 4ch · V1 Gabor 8ch · 색대립 4ch · 광택/투명 4ch</span></div>
+<img id="retImg" alt="AI 인공 망막 20채널 실시간 뷰" style="max-width:440px;margin:0 auto;border:1px solid #262c35"></div></section>
 <div class="side">
 <section class="card"><h2>② 무엇으로 인식했나</h2><div class="big" id="label">-</div><div id="recog"></div>
 <div><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: OFF</button> <button onclick="fetch('/bg',{method:'POST'})">빈 화면 새로 기억 (24장)</button> <button onclick="addBgMode()">+ 이 화면도 빈 화면 추가</button></div>
@@ -1036,6 +1054,18 @@ let lastCamIdx=null;
 let isRec=false;
 let isBgFree=false;
 let enrollBusy=false;
+let showRetina=false,retTimer=null,retLoading=false;
+function refreshRetina(){if(!showRetina||retLoading)return;retLoading=true;
+const img=document.getElementById('retImg'),tmp=new Image();
+tmp.onload=()=>{if(showRetina)img.src=tmp.src;retLoading=false;};
+tmp.onerror=()=>{retLoading=false;};
+tmp.src='/retina.jpg?t='+Date.now();}
+function toggleRetina(){showRetina=!showRetina;
+const btn=document.getElementById('retBtn'),box=document.getElementById('retBox');
+btn.textContent=showRetina?'👁 AI 망막 뷰 (20ch): ON':'👁 AI 망막 뷰 (20ch): OFF';
+btn.classList.toggle('active',showRetina);box.style.display=showRetina?'block':'none';
+if(showRetina){refreshRetina();if(!retTimer)retTimer=setInterval(refreshRetina,120);}
+else if(retTimer){clearInterval(retTimer);retTimer=null;retLoading=false;}}
 async function toggleRec(){try{await fetch('/record',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:!isRec})});}catch(e){}}
 async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
@@ -1112,18 +1142,34 @@ def make_handler(panel: Panel):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path == "/":
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/":
                 body = PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/cup":
+            elif path_only == "/cup":
                 self._send_json(200, panel.cup_state())
-            elif self.path == "/state":
+            elif path_only == "/state":
                 self._send_json(200, panel.state())
-            elif self.path == "/stream":
+            elif path_only == "/retina.jpg":
+                jpg = panel.retina_jpeg_bytes()
+                if jpg is None:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpg)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(jpg)
+            elif path_only == "/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()

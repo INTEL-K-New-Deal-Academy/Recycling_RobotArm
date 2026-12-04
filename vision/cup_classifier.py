@@ -587,6 +587,7 @@ class Stage0CupClassifier:
         self.episodic_trace: np.ndarray = np.zeros(0, dtype=np.float32)
         self.prev_selected: Optional[int] = None
         self.last_debug: Dict[str, Any] = {}
+        self.last_stage0_e: Optional[np.ndarray] = None
 
         # 선택적 ResNet ONNX 보조 라우터 (기본 비활성)
         self._fallback_router: Any = None
@@ -634,12 +635,14 @@ class Stage0CupClassifier:
                     "alpha_scale": self._zero_alpha,
                 },
             )
+            self.last_stage0_e = e_side[0]
             return e_side[0], e_top[0], s1_eih[0, 20:24], s1_av[0, 20:24]
 
         e_s = self.np_stage0.retina_response(side_rgb128)
         e_t = e_s if top_rgb128 is None else self.np_stage0.retina_response(top_in)
         t_s = self.np_stage0.group_transient(e_s, tr_side[0])
         t_t = self.np_stage0.group_transient(e_t, tr_top[0])
+        self.last_stage0_e = e_s
         return e_s, e_t, t_s, t_t
 
     def _normalize_frame_burst(
@@ -3110,3 +3113,53 @@ class Stage0CupClassifier:
             self.rect_queries = [_l2_normalize_np(vq[:, :260], axis=-1) for vq in self.val_queries]
         self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
         self.prev_selected = None
+
+
+def render_retina_quad(e_side: np.ndarray, tile_size: int = 180) -> np.ndarray:
+    """Stage 0 20채널(64×64) 인공 망막 응답을 2×2 실시간 모니터링 BGR 이미지로 렌더링한다.
+
+    - 좌상: 1. DoG ON/OFF (ch 0..3, 4ch) — 망막 명암 대비
+    - 우상: 2. V1 Gabor Edge (ch 4..11, 8ch) — 4방향×2스케일 윤곽선
+    - 좌하: 3. Color R-G / B-Y (ch 12..15, 4ch) — 생물학적 색대립(빨강·초록·파랑·노랑)
+    - 우하: 4. Gloss / Trans (ch 16..19, 4ch) — 투명·정반사·광택 에지
+    """
+    arr = np.asarray(e_side, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 20:
+        raise ValueError(f"Expected (20, H, W) Stage 0 map, got {arr.shape}")
+    ts = max(64, int(tile_size))
+
+    def _norm_u8(m: np.ndarray, floor: float = 1e-4) -> np.ndarray:
+        hi = max(float(np.percentile(m, 99)), floor)
+        return np.clip(m / hi * 255.0, 0.0, 255.0).astype(np.uint8)
+
+    def _make_cm_tile(m: np.ndarray, cmap: int, title: str) -> np.ndarray:
+        cm = cv2.applyColorMap(_norm_u8(m), cmap)
+        tile = cv2.resize(cm, (ts, ts), interpolation=cv2.INTER_LINEAR)
+        cv2.rectangle(tile, (0, 0), (ts, 22), (18, 22, 28), -1)
+        cv2.putText(tile, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 248), 1, cv2.LINE_AA)
+        return tile
+
+    # 1) DoG 4ch (명암 대비)
+    t_dog = _make_cm_tile(arr[0:4].mean(axis=0), cv2.COLORMAP_INFERNO, "1. DoG ON/OFF (4ch)")
+    # 2) V1 Gabor 8ch (윤곽선)
+    t_gab = _make_cm_tile(arr[4:12].max(axis=0), cv2.COLORMAP_VIRIDIS, "2. V1 Gabor Edge (8ch)")
+
+    # 3) Color Opponent 4ch (R-G+, G-R+, B-Y+, Y-B+ -> 직관적 RGB 색상 매핑)
+    rg_p, gr_p, by_p, yb_p = arr[12], arr[13], arr[14], arr[15]
+    c_scale = max(float(np.percentile(arr[12:16], 99)), 0.15)
+    r_ch = np.clip((rg_p + 0.85 * yb_p) / c_scale, 0.0, 1.0)
+    g_ch = np.clip((gr_p + 0.85 * yb_p) / c_scale, 0.0, 1.0)
+    b_ch = np.clip(by_p / c_scale, 0.0, 1.0)
+    col_bgr = (np.stack([b_ch, g_ch, r_ch], axis=-1) * 255.0).astype(np.uint8)
+    t_col = cv2.resize(col_bgr, (ts, ts), interpolation=cv2.INTER_LINEAR)
+    cv2.rectangle(t_col, (0, 0), (ts, 22), (18, 22, 28), -1)
+    cv2.putText(t_col, "3. Color R-G/B-Y (4ch)", (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 248), 1, cv2.LINE_AA)
+
+    # 4) Gloss / Transparent 4ch (투명·정반사 광택)
+    t_trs = _make_cm_tile(arr[16:20].mean(axis=0), cv2.COLORMAP_TURBO, "4. Gloss/Trans (4ch)")
+
+    quad = np.vstack([np.hstack([t_dog, t_gab]), np.hstack([t_col, t_trs])])
+    # 타일 구분선
+    cv2.line(quad, (ts, 0), (ts, 2 * ts), (45, 52, 64), 2)
+    cv2.line(quad, (0, ts), (2 * ts, ts), (45, 52, 64), 2)
+    return quad
