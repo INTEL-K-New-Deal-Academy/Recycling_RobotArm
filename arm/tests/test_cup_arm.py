@@ -64,7 +64,9 @@ def record_moves(arm, monkeypatch):
     return visited
 
 
-def test_process_cup_order(make_arm, monkeypatch):
+def test_process_cup_order(make_arm, monkeypatch, cfg):
+    """판자를 켜면 걸쇠 다음 판자 밑을 지나간다"""
+    cfg["board"]["enabled"] = True
     arm = make_arm()
     visited = record_moves(arm, monkeypatch)
     arm.process_cup()
@@ -75,6 +77,17 @@ def test_process_cup_order(make_arm, monkeypatch):
         "pour_ready", "pour_tilt", "pour_ready",
         "paper_bin", "home",
     ]
+
+
+def test_process_cup_skips_board_when_disabled(make_arm, monkeypatch, cfg):
+    """12/4 회의: 판자를 끄면 걸쇠로 뚜껑을 연 뒤 바로 붓기로 간다 (config.yaml 기본값)"""
+    assert load_config()["board"]["enabled"] is False
+    cfg["board"]["enabled"] = False
+    arm = make_arm()
+    visited = record_moves(arm, monkeypatch)
+    arm.process_cup()
+    assert "board_start" not in visited and "board_end" not in visited
+    assert visited[visited.index("hook_clear") + 1] == "pour_ready"
 
 
 def test_arrives_at_taught_pose(make_arm):

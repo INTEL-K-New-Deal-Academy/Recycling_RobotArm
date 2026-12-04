@@ -30,6 +30,9 @@ def test_step_poses_cover_config(cfg):  # noqa: F811
 
 def test_needed_poses():
     assert set(needed_poses(["all"])) == set(load_config()["poses"]) - set(UNUSED_POSES)
+    no_board = needed_poses(["all"], use_board=False)
+    assert "board_start" not in no_board and "pour_tilt" in no_board
+    assert "board_start" in needed_poses(["board"], use_board=False)   # 직접 고르면 시험용으로 실행
     assert needed_poses(["pick", "board"]) == ["home", "approach_cup", "grip_cup", "lift_cup",
                                                 "board_start", "board_end"]
 
