@@ -51,6 +51,8 @@ class CupArm:
         self.speed_hook = min(sp["test"], sp["hook"]) if slow else sp["hook"]
         self.speed_board = min(sp["test"], sp["board"]) if slow else sp["board"]
         self.timeout = float(config.get("pose_timeout_sec", 10.0))
+        # 판자 통과를 할지 (config.yaml board.enabled, 12/4 회의로 일단 끔). 없으면 예전처럼 한다
+        self.use_board = bool(config.get("board", {}).get("enabled", True))
 
     @classmethod
     def from_config(cls, port: Optional[str] = None, *, slow: bool = False,
@@ -160,10 +162,13 @@ class CupArm:
         self.grip("release")
 
     def process_cup(self) -> None:
-        """컵 하나 전체 처리. 끝나면 대기 자세"""
+        """컵 하나 전체 처리. 끝나면 대기 자세. board.enabled 가 false 면 판자 통과를 건너뛴다"""
         self.pick_cup()
         self.remove_lid()
-        self.pass_board()
+        if self.use_board:
+            self.pass_board()
+        else:
+            log.info("판자 통과 건너뜀 (config.yaml board.enabled: false)")
         self.pour()
         self.drop_cup()
         self.home()

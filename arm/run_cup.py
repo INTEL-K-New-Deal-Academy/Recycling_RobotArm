@@ -5,6 +5,8 @@
     python run_cup.py --port COM4 --slow # 처음 시험할 때: 모든 동작을 느리게
     python run_cup.py --step pour        # 한 단계만 (home, pick, lid, board, pour, drop)
     python run_cup.py --step pick,board  # 여러 단계를 이어서 (컵을 쥔 채로 다음 단계, #73)
+
+config.yaml board.enabled 가 false 면 all 은 판자 통과를 건너뛴다. --step board 로 직접 고르면 시험용으로 실행한다.
     python run_cup.py --count 3          # 컵 3개 연속 (Enter 를 눌러 다음 컵)
 """
 from __future__ import annotations
@@ -53,10 +55,10 @@ def parse_steps(text: str) -> list[str]:
     return steps
 
 
-def needed_poses(steps: list[str]) -> list[str]:
-    """고른 단계에 필요한 자세 key"""
+def needed_poses(steps: list[str], use_board: bool = True) -> list[str]:
+    """고른 단계에 필요한 자세 key. use_board=False 면 all 에서 판자 자세는 빼고 본다"""
     if "all" in steps:
-        steps = [s for s in STEPS if s != "all"]
+        steps = [s for s in STEPS if s != "all" and (use_board or s != "board")]
     keys = ["home"]
     for s in steps:
         keys += [k for k in STEP_POSES[s] if k not in keys]
@@ -80,7 +82,7 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     arm = CupArm.from_config(args.port, slow=args.slow)
-    missing = arm.missing_poses(needed_poses(args.step))
+    missing = arm.missing_poses(needed_poses(args.step, use_board=arm.use_board))
     if missing and not arm.is_fake:
         log.error("아직 저장하지 않은 자세가 있습니다: %s  →  python teach.py 로 먼저 저장하세요", missing)
         arm.bot.torque(False)
