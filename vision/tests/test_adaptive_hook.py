@@ -82,6 +82,9 @@ class _MockCupArm:
     def go(self, key: str, speed: int = 80) -> None:
         self.log.append(f"go:{key}")
 
+    def grip(self, key: str) -> None:
+        self.log.append(f"grip:{key}")
+
     def pick_cup(self) -> None:
         self.log.append("pick_cup")
 
@@ -180,6 +183,38 @@ class TestAdaptiveHook(unittest.TestCase):
         # 뚜껑이 깔끔하게 떨어짐 -> True(성공!)
         fake_cam.set(status="paper_cup_no_lid", is_cup=True, has_lid=False, stable=True)
         self.assertTrue(checker(1, 2.0))
+
+    def test_bspline_hook_and_pour_zero_overshoot_with_weight_offset(self) -> None:
+        """DTRA 3차 B-스플라인(MonotoneJointSpline) 궤적이 무게 보정각을 반영하면서도 오버슈트 0을 보장하는지 검증."""
+        arm = _MockCupArm()
+        # 뚜껑 따기 구간에 실제 관절 변화 부여
+        arm.bot._poses["hook_ready"]["angles"] = {1: 10.0, 2: -30.0, 3: 30.0, 4: 5.0, 5: 0.0}
+        arm.bot._poses["hook_engage"]["angles"] = {1: 15.0, 2: -25.0, 3: 25.0, 4: 8.0, 5: 0.0}
+        arm.bot._poses["hook_pull"]["angles"] = {1: 20.0, 2: -18.0, 3: 20.0, 4: 15.0, 5: 12.0}
+        arm.bot._poses["hook_clear"]["angles"] = {1: 25.0, 2: -35.0, 3: 35.0, 4: 5.0, 5: 10.0}
+        arm.bot._actual_angles = {1: 0.0, 2: -40.0, 3: 35.0, 4: 10.0, 5: 0.0}
+
+        cfg = AdaptiveHookConfig(use_bspline=True, settle_measure_sec=0.0, lid_check_wait_sec=0.0)
+        ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
+        ok = ctrl._run_bspline_path(
+            ("hook_ready", "hook_engage", "hook_pull", "hook_clear"),
+            speed=50,
+            lift_delta_deg=3.0,
+            comp_keys=("hook_engage", "hook_pull"),
+        )
+        self.assertTrue(ok)
+        self.assertGreater(len(arm.bot.moved_angles), 4)
+
+        # 관절 1은 0° -> 10° -> 15° -> 20° -> 25° 단조 증가 -> 모든 경유점이 [0°, 25°] 범위 내(오버슈트 0!)
+        j1_traj = [m[1] for m in arm.bot.moved_angles]
+        self.assertGreaterEqual(min(j1_traj), -1e-6)
+        self.assertLessEqual(max(j1_traj), 25.0 + 1e-6)
+        self.assertAlmostEqual(j1_traj[-1], 25.0, places=3)
+
+        # 무게 보정(+3.0°)이 적용된 hook_pull의 어깨(2) 최대치(-18 + 3 = -15°)에 도달하되 넘치지 않음
+        j2_traj = [m[2] for m in arm.bot.moved_angles]
+        self.assertGreater(max(j2_traj), -18.0)  # 무게 보정(+3°) 실제 반영 확인
+        self.assertLessEqual(max(j2_traj), -15.0 + 1e-6)  # 오버슈트 0 확인
 
 
 if __name__ == "__main__":

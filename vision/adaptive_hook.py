@@ -31,7 +31,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from vision.dtra_skills import ensure_arm_on_path
+from vision.dtra_skills import ARM_JOINTS, TICKS_TO_DEG, ensure_arm_on_path, plan_segment
 
 log = logging.getLogger("vision.adaptive_hook")
 
@@ -58,7 +58,11 @@ class AdaptiveHookConfig:
     forget: float = 0.95  # RLS 망각 계수 λ
     init_cov: float = 4.0  # 초기 공분산 크기 (3~5회 시행착오로 빠르게 수렴)
     max_cov_trace: float = 25.0  # 공분산 폭주(Windup) 방지 상한
-    settle_measure_sec: float = 0.20  # `lift_cup` 도달 후 무게·처짐 측정 안정화 대기
+    settle_measure_sec: float = 0.05  # `lift_cup` 정지 직후 무게·처짐 측정 안정화 대기 (50 ms 초고속)
+    use_bspline: bool = True  # DTRA 단조 3차 B-스플라인(오버슈트 0)으로 연속 자세를 멈춤 없이 부드럽게 통과
+    spline_via_sec: float = 0.20  # B-스플라인 경유점 전송 주기 (초)
+    spline_min_leg_sec: float = 0.30  # 구간 최소 시간 (초)
+    spline_time_slack: float = 1.30  # 구간 여유 배수
     max_retries: int = 3  # 뚜껑 제거 실패 시 시행착오 최대 재시도 횟수
     # 실패 시 시도할 높이 보정 탐색 스텝(도): 무거워서 처지는 경우가 많아 +2° 먼저 탐색
     retry_step_offsets_deg: Tuple[float, ...] = (2.0, -2.0, 4.0)
@@ -270,12 +274,92 @@ class AdaptiveHookController:
         self.rls = rls if rls is not None else (WeightCompRLS.load(rls_path, cfg=self.cfg) if rls_path else WeightCompRLS(self.cfg))
         self.rls_path = rls_path
 
+    def _resolve_pose_vec(self, pose_key: str, lift_delta_deg: float = 0.0) -> Optional[np.ndarray]:
+        """`poses.json`의 자세 키를 5관절 각도 벡터(도)로 풀고 필요 시 무게 높이 보정각을 더한다."""
+        name = self.arm.cfg.get("poses", {}).get(pose_key)
+        if not name:
+            return None
+        saved = self.arm.bot.poses()
+        entry = saved.get(name)
+        if not entry or "angles" not in entry:
+            return None
+        ang = entry["angles"]
+        vals = []
+        lim = float(self.cfg.max_corr_deg)
+        clamped = float(np.clip(lift_delta_deg, -lim, lim))
+        for j in ARM_JOINTS:
+            v = ang.get(j, ang.get(str(j)))
+            if v is None:
+                return None
+            ratio = float(self.cfg.joint_lift_ratios.get(j, 0.0)) if abs(clamped) >= 1e-3 else 0.0
+            vals.append(float(v) + clamped * ratio)
+        return np.array(vals, dtype=np.float64)
+
+    def _run_bspline_path(
+        self,
+        pose_keys: Sequence[str],
+        speed: int,
+        lift_delta_deg: float = 0.0,
+        comp_keys: Sequence[str] = (),
+    ) -> bool:
+        """DTRA 단조 3차 B-스플라인(`MonotoneJointSpline`, 오버슈트 0)으로 연속 자세를 멈춤 없이 통과한다."""
+        if not self.cfg.use_bspline or len(pose_keys) == 0:
+            return False
+        cur_map = self.arm.bot.angles() or {}
+        if any(cur_map.get(j) is None for j in ARM_JOINTS):
+            return False
+        q_start = np.array([float(cur_map[j]) for j in ARM_JOINTS], dtype=np.float64)
+        keyframes: List[np.ndarray] = []
+        comp_set = set(comp_keys)
+        for pk in pose_keys:
+            d = lift_delta_deg if pk in comp_set else 0.0
+            vec = self._resolve_pose_vec(pk, lift_delta_deg=d)
+            if vec is None:
+                return False
+            keyframes.append(vec)
+
+        vel_deg_s = max(5.0, float(speed) * TICKS_TO_DEG)
+        spline = plan_segment(
+            q_start,
+            keyframes,
+            vel_deg_s=vel_deg_s,
+            min_leg_s=float(self.cfg.spline_min_leg_sec),
+            slack=float(self.cfg.spline_time_slack),
+        )
+        n_steps = max(2, int(round(spline.duration / max(float(self.cfg.spline_via_sec), 0.05))))
+        ts = np.linspace(spline.duration / n_steps, spline.duration, n_steps)
+        is_real = bool(getattr(self.arm.bot, "real", False))
+        log.info(
+            "DTRA B-스플라인 궤적 실행: %s (구간 %.2fs, 경유점 %d개, lift_delta=%+.2f°)",
+            "→".join(pose_keys),
+            spline.duration,
+            len(ts),
+            lift_delta_deg,
+        )
+        prev_t = 0.0
+        for tq in ts:
+            q_wp = spline(float(tq))
+            cmd = {j: float(q_wp[idx]) for idx, j in enumerate(ARM_JOINTS)}
+            self.arm.bot.move_all(cmd, speed=speed)
+            if is_real:
+                time.sleep(max(0.02, float(tq - prev_t)))
+            prev_t = float(tq)
+        self.arm.bot.wait_until_settled(timeout=self.arm.timeout)
+        return True
+
     def _run_hook_and_board(self, lift_delta_deg: float) -> None:
-        """보정각 `lift_delta_deg`를 적용해 고리 걸기 → 당기기 → 판자 통과를 수행한다."""
-        self.arm.go("hook_ready", speed=self.arm.speed_carry)
-        _go_pose_with_lift_offset(self.arm, "hook_engage", lift_delta_deg, self.arm.speed_hook, self.cfg)
-        _go_pose_with_lift_offset(self.arm, "hook_pull", lift_delta_deg, self.arm.speed_hook, self.cfg)
-        self.arm.go("hook_clear", speed=self.arm.speed_hook)
+        """보정각 `lift_delta_deg`를 적용해 DTRA B-스플라인 고리 따기 → 직선 판자 통과를 수행한다."""
+        hook_seq = ("hook_ready", "hook_engage", "hook_pull", "hook_clear")
+        if not self._run_bspline_path(
+            hook_seq,
+            speed=self.arm.speed_hook,
+            lift_delta_deg=lift_delta_deg,
+            comp_keys=("hook_engage", "hook_pull"),
+        ):
+            self.arm.go("hook_ready", speed=self.arm.speed_carry)
+            _go_pose_with_lift_offset(self.arm, "hook_engage", lift_delta_deg, self.arm.speed_hook, self.cfg)
+            _go_pose_with_lift_offset(self.arm, "hook_pull", lift_delta_deg, self.arm.speed_hook, self.cfg)
+            self.arm.go("hook_clear", speed=self.arm.speed_hook)
         time.sleep(self.arm.cfg["wait"]["lid_drop_sec"])
 
         _go_pose_with_lift_offset(self.arm, "board_start", lift_delta_deg, self.arm.speed_carry, self.cfg)
@@ -380,8 +464,16 @@ class AdaptiveHookController:
         else:
             self.arm.pass_board()
 
-        self.arm.pour()
-        self.arm.drop_cup()
+        if not self._run_bspline_path(("pour_ready", "pour_tilt"), speed=self.arm.speed_carry):
+            self.arm.pour()
+            self.arm.drop_cup()
+            self.arm.home()
+            return trial
+        time.sleep(self.arm.cfg["wait"]["pour_sec"])
+        if not self._run_bspline_path(("pour_ready", "paper_bin"), speed=self.arm.speed_normal):
+            self.arm.go("pour_ready")
+            self.arm.go("paper_bin")
+        self.arm.grip("release")
         self.arm.home()
         return trial
 
