@@ -94,6 +94,63 @@ class PiClient:
         return self._call(SIM, {"action": "cancel"})["msg"]
 
 
+# ── 팔 시험 패널 (arm/arm_ui.py, Pi :8001) ─────────────────────────────
+# 예은 님(A)과 팀이 자세·자세별 속도·그리퍼 힘을 티칭·저장하는 곳. 사용자 콘솔(main/console)은 팔 동작을
+# 여기에 「단계 이름」으로만 시킨다 → 티칭한 값이 그대로 쓰이고, 콘솔에서는 동작을 바꿀 수 없다 (2026-12-07 C 결정, #108)
+# 팔 시험 패널이 「팔 연결」로 팔을 잡으면 팀 패널(:8000)은 멈추고, 그동안 벨트(GPIO17)도 팔 시험 패널이 켜고 끈다.
+ARM_TEST_PORT = int(os.environ.get("ARM_TEST_PORT", "8001"))   # arm/arm_ui.py WEB_PORT 와 같아야 한다
+ARM_STATE = "/api/state"        # GET → {"connected", "busy", "ok", "joints": [{"id", "name", "torque", ...}], "step_poses",
+#                                 "last_run": {"steps", "end": "끝"|"멈춤"|"오류: ...", ...}, "log", "belt_on", "auto": {"delay", ...}, ...}
+# POST /api/<명령> (본문 JSON) → 항상 200 {"ok": bool, "msg"}. 콘솔이 쓰는 명령만 적는다
+ARM_CONNECT = "connect"         # {"stop_panel": true}  팀 패널을 멈추고 팔을 잡는다
+ARM_RUN = "run"                 # {"steps": ["pick", ...], "slow": false}  drop 이 있으면 끝에 home 이 붙는다
+ARM_STOP = "stop"               # {}  그 자리에서 멈춤 (토크는 켜 둠)
+ARM_TORQUE = "torque"           # {"on": bool}  모든 관절
+ARM_BELT = "belt_set"           # {"on": bool}
+
+
+class ArmTestClient:
+    """팔 시험 패널(:8001) 클라이언트. 동작 값(자세·속도·그리퍼)은 보내지 않고 단계 이름만 보낸다"""
+
+    def __init__(self, host: str = PI_HOST, port: int = ARM_TEST_PORT, timeout: float = TIMEOUT_SEC):
+        self.base = f"http://{host}:{port}"
+        self.timeout = timeout
+
+    def _req(self, path: str, body: dict | None = None) -> dict:
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data=data, method="GET" if body is None else "POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read() or b"{}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise PiError(f"{self.base} 연결 실패: {e}. Pi 에서 팔 시험 패널(arm-ui)이 켜져 있는지 확인") from e
+
+    def cmd(self, name: str, body: dict | None = None) -> str:
+        res = self._req(f"/api/{name}", body or {})
+        if not res.get("ok"):
+            raise PiError(res.get("msg") or f"{name} 거절")
+        return str(res.get("msg", ""))
+
+    def state(self) -> dict:
+        return self._req(ARM_STATE)
+
+    def connect(self) -> str:
+        return self.cmd(ARM_CONNECT, {"stop_panel": True})
+
+    def run(self, steps: list[str], slow: bool = False) -> str:
+        return self.cmd(ARM_RUN, {"steps": list(steps), "slow": bool(slow)})
+
+    def stop(self) -> str:
+        return self.cmd(ARM_STOP)
+
+    def torque(self, on: bool) -> str:
+        return self.cmd(ARM_TORQUE, {"on": bool(on)})
+
+    def belt(self, on: bool) -> str:
+        return self.cmd(ARM_BELT, {"on": bool(on)})
+
+
 def _summary(st: dict) -> str:
     belt, arm = st["belt"], st["arm"]
     online = sum(1 for j in arm["joints"] if j.get("online"))
