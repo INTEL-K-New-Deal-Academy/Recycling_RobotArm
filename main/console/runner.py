@@ -113,6 +113,10 @@ class Runner:
         st = self.arm.status()
         if st["arm"]["busy"]:
             raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
+        if not st.get("torque_joint"):
+            # 옛 팔 시험 패널은 joint 를 무시하고 6개 관절 토크를 모두 꺼 팔이 처진다 — 보내지 않는다
+            raise RuntimeError("팔 시험 패널이 그리퍼만 힘 빼기를 지원하지 않는 옛 버전입니다. "
+                               "팔 시험 패널을 새로 켠 뒤 다시 눌러 주세요")
         try:
             self.arm.belt_off()
         except Exception:  # noqa: BLE001

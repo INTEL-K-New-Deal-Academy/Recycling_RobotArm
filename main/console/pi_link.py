@@ -58,7 +58,8 @@ def _norm(st: dict) -> dict:
     return {
         "belt": {"on": bool(st.get("belt_on"))},
         "arm": {"connected": bool(st.get("connected")), "joints": joints, "busy": st.get("busy")},
-        "panel": st.get("panel"),                       # 팀 패널(:8000) 켜짐 여부 (팔 시험 패널이 팔을 잡으면 False)
+        "panel": st.get("panel"),
+        "torque_joint": bool(st.get("torque_joint")),   # 팔 시험 패널이 그리퍼만 토크 끄기를 지원하는지 (옛 버전은 없음)                       # 팀 패널(:8000) 켜짐 여부 (팔 시험 패널이 팔을 잡으면 False)
         "steps": [s for s in step_poses if s != "home"],   # 화면 순서 = run_cup.STEPS 순서, 판자는 config 로 빠짐
         "step_poses": step_poses,
         "last_run": st.get("last_run"),
@@ -140,6 +141,7 @@ class FakeArm:
                       "joints": [{"id": i, "name": str(i), "deg": 0.0,
                                   "torque": self.grip_on if i == GRIPPER_ID else self.torque_on} for i in range(1, 7)],
                       "step_poses": self.STEP_POSES, "last_run": self.last_run, "log": self.log, "panel": False,
+                      "torque_joint": True,
                       "speed_pct": None, "pose_speeds": {"approach_cup": 30, "hook_ready": 10},
                       "gripper_cfg": {"open": 90, "hold": 47, "release": 90}, "auto": {"delay": 0.3},
                       "poses": {k: {"saved": True} for v in self.STEP_POSES.values() for k in v}})

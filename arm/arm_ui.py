@@ -229,6 +229,7 @@ class ArmUI:
             "joints": [{"id": s, "name": JOINT_KO[s], "deg": angles.get(s), "torque": torque.get(s),
                         "load": load.get(s), "temp": temp.get(s)} for s in JOINT_IDS],
             "gripper_pct": grip, "gripper_cfg": self.cfg["gripper"],
+            "torque_joint": True,   # torque 명령이 joint(관절 하나)를 받는다 — 콘솔 「컵 꺼내기」가 이 표시를 보고 쓴다 (#108)
             "poses": poses, "step_poses": {s: STEP_POSES[s] for s in RUN_STEPS},
             "log": list(self.logs),
             "last_run": self.last_run, "jog_steps": JOG_STEPS,
