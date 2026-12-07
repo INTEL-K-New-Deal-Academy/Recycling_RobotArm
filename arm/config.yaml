@@ -78,3 +78,11 @@ poses:
   pour_ready: pour_ready        # 가상 거름망 통 바로 위, 컵은 아직 서 있음
   pour_tilt: pour_tilt          # 거름망 통 위에서 컵을 뒤집은 자세. 한 번만 쏟는다
   paper_bin: paper_bin          # 가상 쓰레기통 위치 (실물 없음, 2026-12-01 결정). 여기서 그리퍼를 열어 빈 컵을 놓는다
+  # 위치 보정 자세 (#111) — 컵이 티칭 위치에서 벨트 진행 방향으로 +2 cm(p2)·-2 cm(m2) 벗어났을 때 잡는 자세.
+  # 팔캠이 알려 준 cm 만큼 기준 자세와 이 자세 사이를 보간해 잡는다 (보간 실행은 아직, 지금은 저장만). 어느 단계도 아직 안 씀
+  approach_cup_p2: approach_cup_p2
+  grip_cup_p2: grip_cup_p2
+  lift_cup_p2: lift_cup_p2
+  approach_cup_m2: approach_cup_m2
+  grip_cup_m2: grip_cup_m2
+  lift_cup_m2: lift_cup_m2
