@@ -1,0 +1,20 @@
+# 로봇팔 시험 화면(:8001)을 Pi 가 켜질 때 자동으로 켠다. 팔은 「팔 연결」 버튼을 누를 때 잡는다 (팀 패널과 포트를 나눠 씀)
+#   sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now arm-ui
+[Unit]
+Description=Robot arm test UI (:8001)
+After=network-online.target recycle-panel.service
+Wants=network-online.target
+
+[Service]
+User=intel
+# 지금 Pi 는 시험 복사본(~/arm-test)에서 돈다. 저장소 checkout 에서 돌리려면 이 경로를 바꾼다 (예: /home/intel/Recycling_RobotArm/arm)
+WorkingDirectory=/home/intel/arm-test
+ExecStart=/usr/bin/python3 -u arm_ui.py
+Restart=on-failure
+RestartSec=5
+# 끌 때 SIGTERM → arm_ui 가 멈추고 토크를 끈 뒤 닫는다
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -80,15 +80,29 @@ class CupArm:
     def go(self, key: str, speed: Optional[int] = None) -> None:
         """config.yaml poses 의 key 에 해당하는 자세로 이동 (그리퍼는 그대로)"""
         name = self.cfg["poses"][key]
+        speed = speed or self.speed_normal
         log.info("자세 이동: %s", name)
-        try:
-            self.bot.go_pose(name, speed=speed or self.speed_normal, timeout=self.timeout)
-        except RobotError:
-            if self.is_fake and name not in self.bot.poses():
-                # 가상 팔: 아직 저장 안 한 자세는 건너뛰고 흐름만 확인한다
-                log.warning("[가상 팔] 자세 '%s' 가 아직 없어 건너뜁니다", name)
-                return
-            raise
+        saved = self.bot.poses()
+        if self.is_fake and name not in saved:
+            # 가상 팔: 아직 저장 안 한 자세는 건너뛰고 흐름만 확인한다
+            log.warning("[가상 팔] 자세 '%s' 가 아직 없어 건너뜁니다", name)
+            return
+        timeout = self._move_timeout(saved.get(name, {}).get("angles", {}), speed)
+        self.bot.go_pose(name, speed=speed, wait=False)       # 자세가 없으면 RobotError
+        if not self.bot.wait_until_settled(timeout=timeout):
+            # 도착 전에 다음 자세로 넘어가면 팔이 엉뚱한 경로로 지름길을 간다 — 그 자리에서 멈춘다
+            self.bot.stop()
+            raise RobotError(f"자세 '{name}' 에 {timeout:.0f}초 안에 도착하지 못해 멈췄습니다 "
+                             "(무언가에 걸렸거나 토크가 약함)")
+
+    def _move_timeout(self, target_deg: dict, speed: int) -> float:
+        """가장 많이 도는 관절 기준 예상 시간의 1.5배 + 2초 (최소 pose_timeout_sec).
+        느리게(60틱/s)로 90° 돌면 약 17초 — 고정 10초로는 도착 전에 다음 자세로 넘어갔다 (2026-12-03 실기)"""
+        now = self.bot.angles()
+        far = max((abs(target_deg[s] - now[s]) for s in target_deg
+                   if s != 6 and target_deg.get(s) is not None and now.get(s) is not None), default=0.0)
+        ticks = far / 360 * 4095
+        return max(self.timeout, ticks / max(1, speed) * 1.5 + 2.0)
 
     def grip(self, key: str) -> None:
         """config.yaml gripper 의 key 값(%)으로 그리퍼 열기·닫기"""
