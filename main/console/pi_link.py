@@ -27,6 +27,7 @@ POSE_KO = {
 }
 STEP_KO = {"home": "대기 자세", "pick": "컵 집기", "lid": "뚜껑 열기", "board": "판자 통과",
            "pour": "쏟기", "drop": "버리기"}
+GRIPPER_ID = 6                    # SO-ARM101 그리퍼 모터 ID (arm_ui JOINT_KO 와 같음)
 MOVE_MARK = "자세 이동:"          # arm/cup_arm.py CupArm.go 가 남기는 기록 (진행 표시에 쓴다)
 
 
@@ -97,9 +98,10 @@ class ArmLink:
             return "벨트: 팔 시험 패널이 팔을 잡기 전이라 팀 패널이 벨트를 맡고 있습니다"
         return self.c.belt(False)
 
-    def torque(self, on: bool) -> str:
+    def torque(self, on: bool, joint: int | None = None) -> str:
+        """joint 를 안 주면 모든 관절. GRIPPER_ID 면 그리퍼만"""
         self.ensure_connected()
-        return self.c.torque(on)
+        return self.c.torque(on, joint)
 
     def arm_stop(self) -> str:
         if not self.status()["arm"]["connected"]:
@@ -123,6 +125,7 @@ class FakeArm:
         self.connected = False
         self.belt = False
         self.torque_on = False
+        self.grip_on = False
         self.busy: str | None = None
         self.last_run: dict | None = None
         self.log: list[str] = []
@@ -134,7 +137,8 @@ class FakeArm:
 
     def status(self) -> dict:
         return _norm({"ok": self.connected, "connected": self.connected, "busy": self.busy, "belt_on": self.belt,
-                      "joints": [{"id": i, "name": str(i), "deg": 0.0, "torque": self.torque_on} for i in range(1, 7)],
+                      "joints": [{"id": i, "name": str(i), "deg": 0.0,
+                                  "torque": self.grip_on if i == GRIPPER_ID else self.torque_on} for i in range(1, 7)],
                       "step_poses": self.STEP_POSES, "last_run": self.last_run, "log": self.log, "panel": False,
                       "speed_pct": None, "pose_speeds": {"approach_cup": 30, "hook_ready": 10},
                       "gripper_cfg": {"open": 90, "hold": 47, "release": 90}, "auto": {"delay": 0.3},
@@ -154,12 +158,14 @@ class FakeArm:
         self.belt = False
         return self._note("벨트 끄기")
 
-    def torque(self, on: bool) -> str:
+    def torque(self, on: bool, joint: int | None = None) -> str:
         self.ensure_connected()
         if self.busy:
             raise PiError(f"'{self.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
-        self.torque_on = bool(on)
-        return self._note(f"토크 {'켬' if on else '끔'}")
+        if joint != GRIPPER_ID:
+            self.torque_on = bool(on)
+        self.grip_on = bool(on)
+        return self._note(("그리퍼 " if joint == GRIPPER_ID else "") + f"토크 {'켬' if on else '끔'}")
 
     def arm_stop(self) -> str:
         self._cancel.set()
@@ -172,7 +178,7 @@ class FakeArm:
         label = run_label(steps)
         self._cancel.clear()
         self.busy = label
-        self.torque_on = True
+        self.torque_on = self.grip_on = True
 
         def work():
             self._note(f"=== {label} 시작 ===")

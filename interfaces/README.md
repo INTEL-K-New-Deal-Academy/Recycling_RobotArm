@@ -51,7 +51,7 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
 
 사용자 콘솔(`main/console`)은 팔을 **팔 시험 패널**(`arm/arm_ui.py`, `http://192.168.0.114:8001`, A·C 관리)에 단계 이름만 보내 움직입니다. 자세·자세별 속도·그리퍼 힘은 팔 시험 패널에 티칭한 값 그대로 쓰이고, 콘솔에서는 바꿀 수 없습니다 (2026-12-07 C 결정).
 
-- 코드에서는 [pi_http.py](pi_http.py)의 `ArmTestClient`만 씁니다 (`state()`, `connect()`, `run(steps)`, `stop()`, `torque(on)`, `belt(on)`). 포트는 환경변수 `ARM_TEST_PORT`로 덮어씁니다.
+- 코드에서는 [pi_http.py](pi_http.py)의 `ArmTestClient`만 씁니다 (`state()`, `connect()`, `run(steps)`, `stop()`, `torque(on, joint=None)`, `belt(on)`). 포트는 환경변수 `ARM_TEST_PORT`로 덮어씁니다.
 - 팔 시험 패널이 팔을 잡으면(`connect`) 팀 패널(:8000)은 멈추고, 그동안 벨트(GPIO17)도 팔 시험 패널이 켜고 끕니다. 「팔 놓기」로 팀 패널이 다시 켜집니다.
 
 | 방법 | 주소 | 본문 | 하는 일 |
@@ -60,7 +60,7 @@ python -m interfaces.pi_http --belt-test 1  # 벨트 1초 켰다 끄기
 | POST | `/api/connect` | `{"stop_panel": true}` | 팀 패널을 멈추고 팔 잡기 |
 | POST | `/api/run` | `{"steps": ["pick", ...], "slow": false}` | 티칭한 단계 실행 (drop 뒤에는 대기 자세가 붙음) |
 | POST | `/api/stop` | `{}` | 그 자리에서 멈춤 (토크 유지) |
-| POST | `/api/torque` | `{"on": bool}` | 모든 관절 토크 |
+| POST | `/api/torque` | `{"on": bool, "joint": 1~6}` (`joint` 없으면 모든 관절) | 토크 켜기/끄기. 콘솔 「컵 꺼내기」는 `joint: 6`(그리퍼만) |
 | POST | `/api/belt_set` | `{"on": bool}` | 벨트 켜기/끄기 |
 
 POST 응답: 항상 `200 {"ok": bool, "msg"}` — `ok: false`면 `PiError`로 올라옵니다.

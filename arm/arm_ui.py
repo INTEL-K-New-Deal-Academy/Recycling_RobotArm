@@ -282,6 +282,12 @@ class ArmUI:
             return self._follow()
         if name == "torque":
             on = bool(body.get("on"))
+            joint = body.get("joint")       # 없으면 6개 모두. 6 = 그리퍼만 (사용자 콘솔 「컵 꺼내기」, #108)
+            if joint not in (None, "all"):
+                joint = int(joint)
+                self.bot.torque(on, joint)
+                self.note(f"{JOINT_KO.get(joint, joint)} 토크 {'켬' if on else '끔'}")
+                return "ok"
             self.bot.torque(on)
             self.note("토크 켬 (지금 자세 그대로 잠금)" if on else "토크 끔 — 팔을 손으로 받쳐 주세요")
             return "ok"

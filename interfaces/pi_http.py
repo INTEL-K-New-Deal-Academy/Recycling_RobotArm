@@ -105,7 +105,7 @@ ARM_STATE = "/api/state"        # GET → {"connected", "busy", "ok", "joints": 
 ARM_CONNECT = "connect"         # {"stop_panel": true}  팀 패널을 멈추고 팔을 잡는다
 ARM_RUN = "run"                 # {"steps": ["pick", ...], "slow": false}  drop 이 있으면 끝에 home 이 붙는다
 ARM_STOP = "stop"               # {}  그 자리에서 멈춤 (토크는 켜 둠)
-ARM_TORQUE = "torque"           # {"on": bool}  모든 관절
+ARM_TORQUE = "torque"           # {"on": bool, "joint": 1~6 (없으면 모든 관절)}  6 = 그리퍼만 (콘솔 「컵 꺼내기」)
 ARM_BELT = "belt_set"           # {"on": bool}
 
 
@@ -144,8 +144,8 @@ class ArmTestClient:
     def stop(self) -> str:
         return self.cmd(ARM_STOP)
 
-    def torque(self, on: bool) -> str:
-        return self.cmd(ARM_TORQUE, {"on": bool(on)})
+    def torque(self, on: bool, joint: int | None = None) -> str:
+        return self.cmd(ARM_TORQUE, {"on": bool(on)} if joint is None else {"on": bool(on), "joint": int(joint)})
 
     def belt(self, on: bool) -> str:
         return self.cmd(ARM_BELT, {"on": bool(on)})

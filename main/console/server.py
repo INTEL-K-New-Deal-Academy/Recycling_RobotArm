@@ -233,19 +233,21 @@ class Console:
             return {"msg": self.runner.stop()}
         if path == "/api/run/recover":          # 정지 뒤 원상복구 (대기 자세로, torque_off 면 토크까지 끄기)
             return {"msg": self.runner.recover(bool(body.get("torque_off")))}
+        if path == "/api/run/release":          # 정지 뒤 컵을 쥐고 있을 때: 그리퍼만 힘 빼기
+            return {"msg": self.runner.release_cup()}
         if path == "/api/run/inject":
             if not self.dev:
                 raise PermissionError("시험 모드에서만 쓸 수 있습니다")
             return {"msg": self.runner.inject(body.get("what", ""))}
         if path == "/api/belt":
-            if self.runner.snapshot()["mode"] in ("running", "recovering"):
-                raise RuntimeError("자동 운전 중에는 벨트를 따로 움직일 수 없습니다. 먼저 정지해 주세요")
+            if self.runner.snapshot()["mode"] in ("running", "recovering", "releasing"):
+                raise RuntimeError("운전·복귀·컵 꺼내기 중에는 벨트를 따로 움직일 수 없습니다. 끝나거나 정지한 뒤 눌러 주세요")
             msg = self.pi.belt_on() if body.get("on") else self.pi.belt_off()
             self.note(msg)
             return {"msg": msg}
         if path == "/api/torque":
-            if self.runner.snapshot()["mode"] in ("running", "recovering"):
-                raise RuntimeError("자동 운전 중에는 토크를 바꿀 수 없습니다. 먼저 정지해 주세요")
+            if self.runner.snapshot()["mode"] in ("running", "recovering", "releasing"):
+                raise RuntimeError("운전·복귀·컵 꺼내기 중에는 토크를 바꿀 수 없습니다. 끝나거나 정지한 뒤 눌러 주세요")
             msg = self.pi.torque(bool(body.get("on")))
             self.note(msg)
             return {"msg": "로봇팔 토크를 " + ("켰습니다" if body.get("on") else "껐습니다")}

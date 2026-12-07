@@ -14,7 +14,7 @@ import time
 from collections import deque
 from datetime import datetime
 
-from main.console.pi_link import POSE_KO, STEP_KO, moves_since_start, run_label
+from main.console.pi_link import GRIPPER_ID, POSE_KO, STEP_KO, moves_since_start, run_label
 
 # ── 콘솔 쪽 값 (팔 동작 값은 여기 두지 않는다 — 팔 시험 패널에 있다) ─────────
 BELT_DELAY_DEFAULT = 0.3      # 팔 시험 패널 자동 실행 delay 를 못 읽었을 때만 (2026-12-07 0.8 → 0.3)
@@ -61,6 +61,8 @@ class Runner:
     def start(self) -> str:
         if self._thread and self._thread.is_alive():
             raise RuntimeError("이미 운전 중이거나 로봇팔이 복귀 중입니다")
+        if self.snapshot()["mode"] == "releasing":
+            raise RuntimeError("컵 꺼내기 중입니다 (그리퍼 힘이 빠져 있음). 「컵 꺼냈어요 → 대기 자세로」를 먼저 눌러 주세요")
         reg = self.store.snapshot()
         if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
             raise RuntimeError("먼저 타겟 컵을 등록해 주세요 (1단계)")
@@ -101,12 +103,37 @@ class Runner:
         self.note(f"정지: {reason}" + (f" — 일부 명령 실패: {errors[0]}" if errors else ""))
         return "벨트와 로봇팔을 멈췄습니다" + (" (일부 명령 실패, 기록을 확인해 주세요)" if errors else "")
 
-    def recover(self, torque_off: bool) -> str:
-        """정지·오류 뒤 원상복구: 벨트 끄기 → 티칭한 대기 자세로 → (torque_off 면) 토크 끄기.
-        동작 값은 바꾸지 않는다 — 팔 시험 패널의 대기 자세(home)를 그대로 실행한다"""
+    def release_cup(self) -> str:
+        """정지했는데 컵을 쥐고 있을 때: 벨트 끄기 → 그리퍼만 토크 끄기. 나머지 관절은 그 자리를 잡고 있다.
+        사람이 그리퍼를 손으로 벌려 컵을 꺼낸 뒤 recover()(「대기 자세로」·「안전하게 끄기」)를 누르면
+        그리퍼 토크를 다시 켜고 대기 자세로 간다"""
         if self._thread and self._thread.is_alive():
             raise RuntimeError("운전·복귀 중입니다. 먼저 정지해 주세요")
         self.arm.ensure_connected()
+        st = self.arm.status()
+        if st["arm"]["busy"]:
+            raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
+        try:
+            self.arm.belt_off()
+        except Exception:  # noqa: BLE001
+            pass
+        self.belt = False
+        self.arm.torque(False, GRIPPER_ID)
+        self._set(mode="releasing", phase="", step=0, step_label="", arm_phase="", current=None, queued=None,
+                  message="그리퍼 힘을 뺐습니다. 손으로 그리퍼를 벌려 컵을 꺼낸 뒤 「컵 꺼냈어요 → 대기 자세로」를 눌러 주세요")
+        self.note("컵 꺼내기: 그리퍼만 토크 끔 (나머지 관절은 그 자리 유지)")
+        return "그리퍼 힘을 뺐습니다. 컵을 꺼낸 뒤 「컵 꺼냈어요 → 대기 자세로」를 눌러 주세요"
+
+    def recover(self, torque_off: bool) -> str:
+        """정지·오류 뒤 원상복구: 벨트 끄기 → 티칭한 대기 자세로 → (torque_off 면) 토크 끄기.
+        동작 값은 바꾸지 않는다 — 팔 시험 패널의 대기 자세(home)를 그대로 실행한다.
+        「컵 꺼내기」 뒤라면 그리퍼 토크를 먼저 다시 켠다 (벌린 그 자리에서 잠긴다)"""
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("운전·복귀 중입니다. 먼저 정지해 주세요")
+        self.arm.ensure_connected()
+        if self.snapshot()["mode"] == "releasing":
+            self.arm.torque(True, GRIPPER_ID)
+            self.note("컵 꺼냄: 그리퍼 토크 다시 켬")
         st = self.arm.status()
         if st["arm"]["busy"]:
             raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
