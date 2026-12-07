@@ -1,0 +1,940 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CGB 분리수거 로봇 콘솔</title>
+<style>
+:root{
+  --bg:#f6f7f9; --card:#fff; --ink:#16181d; --ink2:#4a505c; --mute:#8b919c; --line:#e7e9ee; --line2:#f0f1f4;
+  --red:#e63946; --red-soft:#fdecee; --yellow:#f5b700; --yellow-soft:#fff6db;
+  --green:#14a05b; --green-soft:#e6f6ee; --blue:#2f6bff; --blue-soft:#eaf0ff;
+  --r:16px; --r-sm:10px; --shadow:0 1px 2px rgba(16,24,40,.04),0 4px 16px rgba(16,24,40,.05);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+button:disabled{cursor:not-allowed;opacity:.45}
+input{font:inherit;color:inherit}
+.hidden{display:none!important}
+h1,h2,h3,p{margin:0}
+.muted{color:var(--mute)}
+
+/* ── 로고 ── */
+.logo{display:inline-flex;align-items:center;gap:8px;font-weight:900;letter-spacing:-.02em;font-size:22px;user-select:none}
+.logo svg{width:26px;height:26px}
+.logo .g{position:relative}
+.logo .g::after{content:"";position:absolute;left:50%;top:50%;transform:translate(-38%,-50%);border-left:6px solid var(--red);border-top:4px solid transparent;border-bottom:4px solid transparent}
+
+/* ── 버튼 ── */
+.btn{white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 14px;border-radius:10px;font-weight:600;border:1px solid var(--line);background:#fff;transition:background .15s,border-color .15s,transform .05s}
+.btn:hover:not(:disabled){background:#f7f8fa;border-color:#d9dce3}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn.dark{background:var(--ink);border-color:var(--ink);color:#fff}
+.btn.dark:hover:not(:disabled){background:#2b2f37}
+.btn.red{background:var(--red);border-color:var(--red);color:#fff}
+.btn.red:hover:not(:disabled){background:#d22f3c}
+.btn.ghost{border-color:transparent;background:transparent}
+.btn.ghost:hover:not(:disabled){background:#f1f2f5}
+.btn.sm{height:30px;padding:0 10px;font-size:13px;border-radius:8px}
+.btn.lg{height:52px;padding:0 22px;font-size:16px;border-radius:14px}
+.btn.danger-text{color:var(--red)}
+.icon{width:16px;height:16px;flex:none}
+
+/* ── 로그인 ── */
+#login{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(1200px 500px at 50% -10%,#fff 30%,var(--bg))}
+.login-card{width:100%;max-width:400px;background:#fff;border:1px solid var(--line);border-radius:24px;box-shadow:var(--shadow);padding:40px 36px;text-align:center}
+.login-card .logo{font-size:34px}
+.login-card .logo svg{width:38px;height:38px}
+.login-card h1{font-size:19px;margin:22px 0 6px}
+.login-card p{color:var(--ink2);font-size:13.5px}
+.pin{position:relative;display:flex;gap:10px;justify-content:center;margin:26px 0 10px;cursor:text}
+.pin input{position:absolute;inset:0;opacity:0;width:100%;height:100%;border:0;font-size:16px}
+.pin span{width:56px;height:64px;border:1.5px solid var(--line);border-radius:14px;display:grid;place-items:center;font-size:26px;font-weight:700;transition:border-color .15s,box-shadow .15s}
+.pin span.cur{border-color:var(--ink);box-shadow:0 0 0 4px rgba(22,24,29,.06)}
+.pin span.fill::after{content:"";width:12px;height:12px;border-radius:50%;background:var(--ink)}
+.pin.shake{animation:shake .35s}
+@keyframes shake{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+.login-err{min-height:20px;color:var(--red);font-size:13px;margin-bottom:12px}
+.kit-hint{margin-top:22px;display:flex;gap:10px;align-items:flex-start;text-align:left;background:var(--bg);border-radius:12px;padding:12px 14px;font-size:12.5px;color:var(--ink2)}
+
+/* ── 앱바 ── */
+.appbar{position:sticky;top:0;z-index:30;height:64px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 24px;background:rgba(255,255,255,.9);backdrop-filter:saturate(1.4) blur(10px);border-bottom:1px solid var(--line)}
+.appbar .left{display:flex;align-items:center;gap:14px;min-width:0}
+.appbar .right{display:flex;justify-content:flex-end;align-items:center;gap:6px}
+.conn{display:flex;gap:6px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:99px;background:var(--line2);font-size:12px;font-weight:600;color:var(--ink2);white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--mute)}
+.dot.ok{background:var(--green)} .dot.bad{background:var(--red)} .dot.warn{background:var(--yellow)}
+.dot.live{box-shadow:0 0 0 0 rgba(20,160,91,.5);animation:pulse 1.6s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 6px rgba(20,160,91,0)}100%{box-shadow:0 0 0 0 rgba(20,160,91,0)}}
+
+/* ── 진행 단계 ── */
+.wrap{max-width:1360px;margin:0 auto;padding:20px 24px 40px}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:18px}
+.step{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:14px;text-align:left;transition:border-color .15s,box-shadow .15s}
+.step:hover{border-color:#d4d7de}
+.step .num{width:28px;height:28px;flex:none;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:13px;background:var(--line2);color:var(--ink2)}
+.step.done .num{background:var(--green);color:#fff}
+.step.now{border-color:var(--ink);box-shadow:0 0 0 3px rgba(22,24,29,.05)}
+.step.now .num{background:var(--ink);color:#fff}
+.step b{display:block;font-size:13.5px}
+.step small{color:var(--mute);font-size:12px}
+
+/* ── 카드 ── */
+.grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:18px;align-items:start}
+.col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);overflow:hidden}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 18px 0}
+.card-h h2{font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+.card-b{padding:14px 18px 18px}
+.tag{font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;background:var(--line2);color:var(--ink2)}
+
+/* 카메라 */
+.cam{position:relative;background:#0f1115;aspect-ratio:4/3;border-radius:12px;overflow:hidden}
+.cam img{width:100%;height:100%;object-fit:contain;display:block}
+.cam .empty{position:absolute;inset:0;display:grid;place-items:center;color:#9aa0aa;font-size:13px;text-align:center;padding:20px}
+.recog{position:absolute;left:12px;bottom:12px;right:12px;display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:12px;background:rgba(255,255,255,.94);backdrop-filter:blur(6px);box-shadow:0 4px 18px rgba(0,0,0,.18)}
+.recog .ico{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;background:var(--line2)}
+.recog.target .ico{background:var(--green-soft);color:var(--green)}
+.recog.other .ico{background:var(--yellow-soft);color:#a77b00}
+.recog b{font-size:15px}
+.recog .sub{font-size:12px;color:var(--ink2)}
+.recog .conf{margin-left:auto;text-align:right;font-size:12px;color:var(--ink2)}
+.recog .conf strong{display:block;font-size:18px;color:var(--ink)}
+.roi{position:absolute;border:2px dashed rgba(255,255,255,.85);border-radius:6px;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,.28)}
+.roi span{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;color:#fff;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px}
+.cam.drawing{cursor:crosshair}
+.cam.drawing::after{content:"판별 구역으로 쓸 부분을 드래그하세요";position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(22,24,29,.85);color:#fff;font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:99px;pointer-events:none}
+.drag{position:absolute;border:2px solid var(--yellow);background:rgba(245,183,0,.15);border-radius:6px;pointer-events:none}
+.bbox{position:absolute;border:2.5px solid var(--green);border-radius:8px;transition:all .15s;pointer-events:none}
+.bbox span{position:absolute;left:4px;top:4px;white-space:nowrap;background:var(--green);color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:7px}
+.bbox.other{border-color:var(--yellow)} .bbox.other span{background:var(--yellow);color:#3a2a00}
+.bbox.wait{border-style:dashed}
+.cam-badge{position:absolute;top:12px;left:12px;display:flex;gap:6px}
+.cam-badge .pill{background:rgba(255,255,255,.92)}
+.cam-foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12.5px;color:var(--ink2);gap:10px;flex-wrap:wrap}
+select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;background:#fff;font:inherit}
+
+/* 로봇팔 */
+.arm-now{display:flex;align-items:center;gap:16px}
+.ring{--p:0;width:76px;height:76px;border-radius:50%;flex:none;display:grid;place-items:center;background:conic-gradient(var(--ink) calc(var(--p)*1%),var(--line2) 0);transition:--p .3s}
+.ring>div{width:62px;height:62px;border-radius:50%;background:#fff;display:grid;place-items:center;font-weight:800;font-size:15px}
+.arm-now .title{font-size:19px;font-weight:800;letter-spacing:-.01em}
+.arm-now .desc{color:var(--ink2);font-size:13px;margin-top:2px}
+.phases{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-top:16px}
+.ph{position:relative;padding:10px 6px 8px;border-radius:10px;background:var(--line2);text-align:center;font-size:12px;font-weight:600;color:var(--mute);transition:all .2s}
+.ph.done{background:var(--green-soft);color:var(--green)}
+.ph.now{background:var(--ink);color:#fff;box-shadow:0 6px 16px rgba(22,24,29,.18)}
+.ph .n{display:block;font-size:10.5px;opacity:.7;font-weight:500}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
+.stat{padding:12px;border:1px solid var(--line);border-radius:12px}
+.stat small{display:block;color:var(--mute);font-size:11.5px}
+.stat b{font-size:18px}
+
+/* 운전 */
+.run-state{display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:12px;background:var(--line2);font-weight:600;margin-bottom:14px}
+.run-state.running{background:var(--green-soft);color:#0d7a44}
+.run-state.error{background:var(--red-soft);color:#b5202d}
+.run-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.run-btns .btn{width:100%}
+.manual{display:flex;align-items:center;justify-content:space-between;margin-top:14px;padding-top:14px;border-top:1px dashed var(--line);font-size:13px;color:var(--ink2)}
+.switch{position:relative;width:42px;height:24px;border-radius:99px;background:#d5d8de;transition:background .2s}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:left .2s}
+.switch.on{background:var(--green)}
+.switch.on::after{left:21px}
+.devrow{display:flex;gap:6px;margin-top:10px;align-items:center;font-size:12px;color:var(--mute)}
+
+/* 등록 관리 */
+.tabs{display:flex;gap:4px;padding:4px;background:var(--line2);border-radius:10px}
+.tabs button{flex:1;height:32px;border-radius:8px;font-weight:600;font-size:13px;color:var(--ink2)}
+.tabs button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.apply-bar{display:flex;align-items:center;gap:10px;padding:10px 12px;margin:12px 0 0;border-radius:12px;background:var(--yellow-soft);font-size:13px}
+.apply-bar.ok{background:var(--green-soft)}
+.apply-bar .grow{flex:1}
+.list{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.item{display:flex;align-items:center;gap:12px;padding:10px;border:1px solid var(--line);border-radius:12px;text-align:left;width:100%;transition:border-color .15s,background .15s}
+.item:hover{border-color:#d4d7de;background:#fcfcfd}
+.thumbs{display:flex;flex:none}
+.thumbs span{width:44px;height:44px;border-radius:9px;background:var(--line2) center/cover;border:2px solid #fff;margin-left:-14px;box-shadow:0 0 0 1px var(--line)}
+.thumbs span:first-child{margin-left:0}
+.item .meta{flex:1;min-width:0}
+.item .meta b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .meta small{color:var(--mute);font-size:12px}
+.item .live-hit{font-size:11px;font-weight:700;color:var(--green);background:var(--green-soft);padding:2px 7px;border-radius:6px}
+.empty-list{padding:26px 14px;text-align:center;color:var(--ink2);border:1.5px dashed var(--line);border-radius:12px;font-size:13px}
+.empty-list .btn{margin-top:10px}
+
+/* 기록 */
+.feed{max-height:260px;overflow:auto;display:flex;flex-direction:column}
+.feed div{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--line2);font-size:12.5px}
+.feed div:last-child{border:0}
+.feed time{color:var(--mute);font-variant-numeric:tabular-nums;flex:none}
+.feed .k{flex:none;font-size:11px;font-weight:700;padding:1px 6px;border-radius:5px;height:fit-content}
+.feed .k.target{background:var(--green-soft);color:var(--green)}
+.feed .k.other{background:var(--yellow-soft);color:#a77b00}
+
+/* ── 서랍(상세) ── */
+.scrim{position:fixed;inset:0;background:rgba(15,17,21,.28);z-index:50;opacity:0;pointer-events:none;transition:opacity .2s}
+.scrim.on{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(520px,100%);background:#fff;z-index:60;transform:translateX(100%);transition:transform .25s cubic-bezier(.2,.8,.2,1);display:flex;flex-direction:column;box-shadow:-12px 0 40px rgba(0,0,0,.08)}
+.drawer.on{transform:none}
+.drawer-h{display:flex;align-items:center;gap:10px;padding:18px 20px;border-bottom:1px solid var(--line)}
+.drawer-b{flex:1;overflow:auto;padding:18px 20px}
+.drawer-f{padding:14px 20px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:10px}
+.name-edit{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
+.name-edit input{flex:1;min-width:0;height:38px;border:1px solid transparent;border-radius:10px;padding:0 10px;font-size:18px;font-weight:800;outline:none;background:transparent}
+.name-edit input:hover{background:var(--line2)}
+.name-edit input:focus{border-color:var(--ink);background:#fff}
+.sec-t{font-size:13px;font-weight:700;margin:18px 0 10px;display:flex;justify-content:space-between;align-items:center}
+.sec-t:first-child{margin-top:0}
+.photos{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.photo{position:relative;aspect-ratio:4/3;border-radius:10px;overflow:hidden;background:var(--line2) center/cover}
+.photo .x{position:absolute;top:6px;right:6px;width:26px;height:26px;border-radius:8px;background:rgba(255,255,255,.95);display:grid;place-items:center;opacity:0;transition:opacity .15s;box-shadow:0 1px 4px rgba(0,0,0,.2)}
+.photo:hover .x{opacity:1}
+.photo .lidtag{position:absolute;left:6px;bottom:6px;font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(255,255,255,.95)}
+.photo .lidtag.on{color:var(--blue)}
+.seg{display:inline-flex;padding:3px;background:var(--line2);border-radius:9px}
+.seg button{height:28px;padding:0 12px;border-radius:7px;font-size:12.5px;font-weight:600;color:var(--ink2)}
+.seg button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.capture{border:1px solid var(--line);border-radius:14px;padding:12px}
+.capture .cam{aspect-ratio:4/3}
+.capture-row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px;flex-wrap:wrap}
+.guide{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+.guide li{display:flex;gap:10px;align-items:flex-start;font-size:13px;color:var(--ink2)}
+.guide li i{flex:none;width:22px;height:22px;border-radius:7px;display:grid;place-items:center;background:var(--line2);font-style:normal;font-size:12px;font-weight:700;color:var(--ink)}
+.counter{display:flex;gap:8px}
+.counter span{font-size:12px;font-weight:600;padding:4px 9px;border-radius:8px;background:var(--line2);color:var(--ink2)}
+.counter span.ok{background:var(--green-soft);color:var(--green)}
+
+/* ── 모달 ── */
+.modal{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:20px;background:rgba(15,17,21,.35);opacity:0;pointer-events:none;transition:opacity .2s}
+.modal.on{opacity:1;pointer-events:auto}
+.dialog{width:100%;max-width:560px;max-height:calc(100vh - 40px);overflow:auto;background:#fff;border-radius:20px;box-shadow:0 30px 80px rgba(0,0,0,.25);transform:translateY(8px);transition:transform .2s}
+.modal.on .dialog{transform:none}
+.dialog.wide{max-width:760px}
+.dialog-h{padding:22px 24px 0}
+.dialog-h h3{font-size:19px;font-weight:800;letter-spacing:-.01em}
+.dialog-h p{color:var(--ink2);margin-top:4px;font-size:13.5px}
+.dialog-b{padding:18px 24px}
+.dialog-f{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:0 24px 22px}
+.wiz-dots{display:flex;gap:6px}
+.wiz-dots i{width:22px;height:4px;border-radius:9px;background:var(--line)}
+.wiz-dots i.on{background:var(--ink)}
+.field{display:flex;flex-direction:column;gap:6px}
+.field input{height:46px;border:1.5px solid var(--line);border-radius:12px;padding:0 14px;font-size:15px;outline:none}
+.field input:focus{border-color:var(--ink)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chips button{height:28px;padding:0 10px;border-radius:99px;border:1px solid var(--line);font-size:12.5px;color:var(--ink2)}
+.chips button:hover{border-color:var(--ink);color:var(--ink)}
+.wiz-grid{display:grid;grid-template-columns:1.25fr 1fr;gap:16px}
+.mini-photos{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:10px}
+.mini-photos span{aspect-ratio:1;border-radius:8px;background:var(--line2) center/cover}
+.welcome-steps{display:grid;gap:10px;margin-top:4px}
+.welcome-steps div{display:flex;gap:14px;align-items:center;padding:12px 14px;border:1px solid var(--line);border-radius:14px}
+.welcome-steps .num{width:30px;height:30px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:800;background:var(--ink);color:#fff;font-size:13px}
+.welcome-steps b{display:block}
+.welcome-steps small{color:var(--ink2)}
+.opt{font-size:11px;font-weight:700;color:var(--mute);border:1px solid var(--line);border-radius:6px;padding:1px 6px;margin-left:6px}
+
+/* ── 안내 투어 ── */
+#tour{position:fixed;inset:0;z-index:90;pointer-events:none}
+#tour.on{pointer-events:auto}
+.spot{position:absolute;border-radius:18px;box-shadow:0 0 0 9999px rgba(15,17,21,.5);transition:all .3s cubic-bezier(.2,.8,.2,1);outline:2px solid #fff;outline-offset:2px}
+.bubble{position:absolute;width:340px;background:#fff;border-radius:16px;padding:18px;box-shadow:0 20px 50px rgba(0,0,0,.25);transition:top .3s,left .3s}
+.bubble .k{font-size:12px;font-weight:700;color:var(--red)}
+.bubble h4{margin:4px 0 6px;font-size:16px}
+.bubble p{color:var(--ink2);font-size:13.5px}
+.bubble .f{display:flex;justify-content:space-between;align-items:center;margin-top:14px}
+
+/* ── 알림 ── */
+#toasts{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;gap:8px;align-items:center}
+.toast{padding:11px 16px;border-radius:12px;background:var(--ink);color:#fff;font-size:13.5px;box-shadow:0 10px 30px rgba(0,0,0,.2);animation:up .2s}
+.toast.err{background:var(--red)}
+@keyframes up{from{opacity:0;transform:translateY(8px)}}
+
+@media (max-width:1080px){.grid{grid-template-columns:1fr}.steps{grid-template-columns:repeat(2,1fr)}.appbar .conn{display:none}}
+@media (max-width:640px){.appbar .lbl{display:none}.appbar .right .btn{width:36px;padding:0}.wrap{padding:14px}.steps{grid-template-columns:1fr 1fr;gap:8px}.step{padding:10px}.appbar{padding:0 12px}.wiz-grid{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}.phases{grid-template-columns:repeat(3,1fr)}}
+</style>
+</head>
+<body>
+
+<!-- 아이콘 -->
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-cup" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-1.6 12.2a1 1 0 0 1-1 .8H7.6a1 1 0 0 1-1-.8z"/><path d="M4 8h16V6.5A1.5 1.5 0 0 0 18.5 5h-13A1.5 1.5 0 0 0 4 6.5z"/><path d="M13 5l2-3h3"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H3"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.7M12 17h.01"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 13a8 8 0 0 0 14.6 4.5L20 16M4 4v4h4M20 20v-4h-4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/></symbol>
+  <symbol id="i-logo" viewBox="0 0 32 32"><path d="M8 11h16l-2 16.5a1.4 1.4 0 0 1-1.4 1.2h-9.2a1.4 1.4 0 0 1-1.4-1.2z" fill="#fff" stroke="#16181d" stroke-width="2.4" stroke-linejoin="round"/><rect x="6.5" y="7.5" width="19" height="4" rx="1.8" fill="#fff" stroke="#16181d" stroke-width="2.4"/><path d="M17 7.5 19.5 3H23" fill="none" stroke="#e63946" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 16.5v6l5-3z" fill="#e63946"/></symbol>
+</svg>
+
+<!-- ───────── 로그인 ───────── -->
+<section id="login" class="hidden">
+  <div class="login-card">
+    <span class="logo"><svg><use href="#i-logo"/></svg>C<span class="g">G</span>B</span>
+    <h1>분리수거 로봇 콘솔</h1>
+    <p>로봇 키트에 들어 있는 4자리 등록키를 입력해 주세요</p>
+    <form id="loginForm" autocomplete="off">
+      <label class="pin" id="pin">
+        <input id="pinIn" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="등록키 4자리">
+        <span></span><span></span><span></span><span></span>
+      </label>
+      <div class="login-err" id="loginErr"></div>
+      <button class="btn dark lg" style="width:100%" id="loginBtn">시작하기</button>
+    </form>
+    <div class="kit-hint"><svg class="icon" style="margin-top:2px"><use href="#i-key"/></svg>
+      <span>등록키는 키트 상자 안쪽 스티커와 설명서 첫 장에 적혀 있습니다.</span></div>
+  </div>
+</section>
+
+<!-- ───────── 앱 ───────── -->
+<section id="app" class="hidden">
+  <header class="appbar">
+    <div class="left">
+      <div class="conn" id="conn"></div>
+    </div>
+    <span class="logo" aria-label="CGB"><svg><use href="#i-logo"/></svg>C<span class="g">G</span>B</span>
+    <div class="right">
+      <button class="btn ghost sm" id="helpBtn"><svg class="icon"><use href="#i-help"/></svg><span class="lbl">사용 안내</span></button>
+      <button class="btn sm" id="logoutBtn"><svg class="icon"><use href="#i-out"/></svg><span class="lbl">로그아웃</span></button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="steps" id="steps">
+      <button class="step" data-go="regCard" data-tab="target"><span class="num">1</span><span><b>타겟 컵 등록</b><small id="s1">분리수거할 컵 디자인</small></span></button>
+      <button class="step" data-go="regCard" data-tab="other"><span class="num">2</span><span><b>기타 쓰레기 등록 <span class="opt">선택</span></b><small id="s2">헷갈릴 수 있는 물건</small></span></button>
+      <button class="step" data-go="runCard"><span class="num">3</span><span><b>벨트·로봇팔 구동</b><small id="s3">운전 시작</small></span></button>
+      <button class="step" data-go="runCard"><span class="num">4</span><span><b>정지</b><small id="s4">작업이 끝나면 정지</small></span></button>
+    </nav>
+
+    <div class="grid">
+      <div class="col">
+        <!-- 카메라 -->
+        <section class="card" id="camCard">
+          <div class="card-h"><h2>실시간 카메라 <span class="tag">CAM 1 · 벨트</span></h2><span class="pill" id="fpsPill"><span class="dot"></span>연결 중</span></div>
+          <div class="card-b">
+            <div class="cam">
+              <img id="stream" alt="벨트 카메라 실시간 화면">
+              <div class="roi hidden" id="roiBox"><span>판별 구역</span></div>
+              <div class="bbox hidden" id="bbox"><span id="bboxTxt"></span></div>
+              <div class="empty hidden" id="camEmpty"></div>
+              <div class="cam-badge" id="camBadge"></div>
+              <div class="recog" id="recog">
+                <div class="ico"><svg class="icon"><use href="#i-cup"/></svg></div>
+                <div><b id="recLabel">확인 중</b><div class="sub" id="recSub">카메라 앞 물체를 판별합니다</div></div>
+                <div class="conf"><strong id="recConf">-</strong>확신도</div>
+              </div>
+            </div>
+            <div class="cam-foot">
+              <span><b>흰 점선</b> 판별 구역 · <b style="color:var(--green)">초록 박스</b> 등록한 컵 · <b style="color:#a77b00">노란 박스</b> 기타 쓰레기</span>
+              <span style="display:flex;gap:8px;align-items:center"><button class="btn sm" id="roiBtn">판별 구역 지정</button><label>카메라 번호 <select id="camSel"></select></label></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 로봇팔 -->
+        <section class="card" id="armCard">
+          <div class="card-h"><h2>로봇팔 동작</h2><span class="pill" id="armPill"><span class="dot"></span>-</span></div>
+          <div class="card-b">
+            <div class="arm-now">
+              <div class="ring" id="ring"><div id="ringTxt">0/12</div></div>
+              <div><div class="title" id="armTitle">대기 중</div><div class="desc" id="armDesc">운전을 시작하면 등록한 컵이 올 때마다 분리수거합니다</div></div>
+            </div>
+            <div class="phases" id="phases"></div>
+            <div class="stats">
+              <div class="stat"><small>벨트</small><b id="stBelt">-</b></div>
+              <div class="stat"><small>처리한 컵</small><b id="stCups">0</b></div>
+              <div class="stat"><small>통과한 쓰레기</small><b id="stTrash">0</b></div>
+              <div class="stat"><small>운전 시간</small><b id="stTime">-</b></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col">
+        <!-- 운전 -->
+        <section class="card" id="runCard">
+          <div class="card-h"><h2>운전</h2></div>
+          <div class="card-b">
+            <div class="run-state" id="runState"><span class="dot"></span><span id="runMsg">정지됨</span></div>
+            <div class="run-btns">
+              <button class="btn dark lg" id="startBtn"><svg class="icon"><use href="#i-play"/></svg>운전 시작</button>
+              <button class="btn red lg" id="stopBtn"><svg class="icon"><use href="#i-stop"/></svg>정지</button>
+            </div>
+            <div class="manual"><span>벨트만 따로 움직이기 <small class="muted">(정지 상태에서)</small></span><button class="switch" id="beltSw" aria-label="벨트 켜기/끄기"></button></div>
+            <div class="manual" style="margin-top:0;border-top:0;padding-top:10px"><span>로봇팔 힘(토크) <small class="muted" id="tqTxt">-</small></span><button class="btn sm" id="tqBtn">토크 끄기</button></div>
+            <div class="devrow hidden" id="devRow">시험 모드: <button class="btn sm" data-inject="cup">가상 컵 도착</button><button class="btn sm" data-inject="trash">가상 쓰레기 도착</button></div>
+          </div>
+        </section>
+
+        <!-- 등록 관리 -->
+        <section class="card" id="regCard">
+          <div class="card-h"><h2>등록 관리</h2><button class="btn dark sm" id="addBtn"><svg class="icon"><use href="#i-plus"/></svg>새로 등록</button></div>
+          <div class="card-b">
+            <div class="tabs" id="regTabs">
+              <button data-tab="target" class="on">타겟 컵 <span id="cntT">0</span></button>
+              <button data-tab="other">기타 쓰레기 <span id="cntO">0</span></button>
+            </div>
+            <div class="apply-bar hidden" id="applyBar"></div>
+            <div class="list" id="regList"></div>
+          </div>
+        </section>
+
+        <!-- 기록 -->
+        <section class="card">
+          <div class="card-h"><h2>기록</h2>
+            <div class="seg" id="feedSeg"><button class="on" data-f="hist">처리 내역</button><button data-f="log">시스템</button></div></div>
+          <div class="card-b"><div class="feed" id="feed"></div></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</section>
+
+<!-- 상세 서랍 -->
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="등록 대상 상세">
+  <div class="drawer-h">
+    <div class="name-edit"><input id="dName" maxlength="30" aria-label="이름"><span class="tag" id="dKind"></span></div>
+    <button class="btn ghost sm" id="dClose" aria-label="닫기"><svg class="icon"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drawer-b">
+    <div class="sec-t">사진 추가</div>
+    <div class="capture">
+      <div class="cam"><img id="dStream" alt="촬영용 실시간 화면"><div class="roi hidden" data-roi-for="dStream"><span>판별 구역</span></div></div>
+      <div class="capture-row">
+        <div class="seg" id="dLidSeg"><button data-lid="1" class="on">뚜껑 있음</button><button data-lid="0">뚜껑 없음</button></div>
+        <div style="display:flex;gap:6px">
+          <label class="btn sm"><svg class="icon"><use href="#i-up"/></svg>파일<input type="file" accept="image/*" multiple hidden id="dFile"></label>
+          <button class="btn dark sm" id="dShot"><svg class="icon"><use href="#i-cam"/></svg>지금 찍기</button>
+        </div>
+      </div>
+    </div>
+    <div class="sec-t"><span>등록 사진 <span class="muted" id="dCount"></span></span><span class="counter" id="dCounter"></span></div>
+    <div class="photos" id="dPhotos"></div>
+    <p class="muted" style="font-size:12px;margin-top:10px" id="dTip"></p>
+  </div>
+  <div class="drawer-f">
+    <button class="btn danger-text" id="dDelete"><svg class="icon"><use href="#i-trash"/></svg>삭제</button>
+    <button class="btn dark" id="dApply"><svg class="icon"><use href="#i-sync"/></svg>비전에 반영</button>
+  </div>
+</aside>
+
+<!-- 등록 마법사 -->
+<div class="modal" id="wiz">
+  <div class="dialog wide">
+    <div class="dialog-h"><h3 id="wTitle"></h3><p id="wSub"></p></div>
+    <div class="dialog-b" id="wBody"></div>
+    <div class="dialog-f"><div class="wiz-dots" id="wDots"><i></i><i></i><i></i></div>
+      <div style="display:flex;gap:8px"><button class="btn" id="wBack">취소</button><button class="btn dark" id="wNext">다음</button></div></div>
+  </div>
+</div>
+
+<!-- 확인 창 -->
+<div class="modal" id="confirm">
+  <div class="dialog" style="max-width:420px">
+    <div class="dialog-h"><h3 id="cTitle"></h3><p id="cMsg"></p></div>
+    <div class="dialog-f" style="padding-top:20px;justify-content:flex-end"><button class="btn" id="cNo">취소</button><button class="btn red" id="cYes">삭제</button></div>
+  </div>
+</div>
+
+<!-- 환영 -->
+<div class="modal" id="welcome">
+  <div class="dialog">
+    <div class="dialog-h"><h3>CGB 분리수거 로봇에 오신 것을 환영합니다</h3><p>처음 한 번만 아래 순서대로 준비하면 바로 쓸 수 있습니다.</p></div>
+    <div class="dialog-b"><div class="welcome-steps">
+      <div><span class="num">1</span><span><b>타겟 컵 등록</b><small>우리 영화관 컵을 카메라 앞에 놓고 사진 몇 장을 찍습니다</small></span></div>
+      <div><span class="num">2</span><span><b>기타 쓰레기 등록 <span class="opt">건너뛰기 가능</span></b><small>팝콘 통처럼 벨트에 올라올 수 있는 다른 물건을 알려 줍니다</small></span></div>
+      <div><span class="num">3</span><span><b>벨트·로봇팔 구동</b><small>'운전 시작'을 누르면 컵이 올 때마다 자동으로 분리수거합니다</small></span></div>
+      <div><span class="num">4</span><span><b>정지</b><small>작업이 끝나거나 위험할 때 빨간 '정지'를 누릅니다</small></span></div>
+    </div></div>
+    <div class="dialog-f"><button class="btn ghost" id="wcSkip">나중에 보기</button><button class="btn dark" id="wcGo">화면 안내 시작</button></div>
+  </div>
+</div>
+
+<div id="tour"><div class="spot hidden" id="spot"></div><div class="bubble hidden" id="bubble"></div></div>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtT = t => new Date(t * 1000).toLocaleTimeString("ko-KR", {hour12: false});
+let S = null, tab = "target", feedMode = "hist", openId = null, dLid = true, pollTimer = null;
+
+function toast(msg, err) {
+  const el = document.createElement("div");
+  el.className = "toast" + (err ? " err" : ""); el.textContent = msg;
+  $("#toasts").appendChild(el); setTimeout(() => el.remove(), err ? 4200 : 2600);
+}
+async function api(path, body, opt = {}) {
+  const init = {method: body === undefined ? "GET" : "POST", headers: {}};
+  if (body instanceof Blob) { init.body = body; init.headers["Content-Type"] = body.type || "image/jpeg"; }
+  else if (body !== undefined) { init.body = JSON.stringify(body); init.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(path, init);
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error(d.msg || "로그인이 필요합니다"); }
+  if (!r.ok || d.ok === false) throw new Error(d.msg || `요청 실패 (${r.status})`);
+  if (d.msg && !opt.quiet && path !== "/api/login") toast(d.msg);
+  return d;
+}
+async function act(path, body, opt) {
+  try { const d = await api(path, body, opt); await refresh(); return d; }
+  catch (e) { toast(e.message, true); throw e; }
+}
+
+/* ───────── 로그인 ───────── */
+const pinIn = $("#pinIn"), pinBoxes = $$("#pin span");
+function drawPin() {
+  const n = pinIn.value.length, f = document.activeElement === pinIn;
+  pinBoxes.forEach((b, i) => { b.classList.toggle("fill", i < n); b.classList.toggle("cur", f && i === Math.min(n, 3)); });
+}
+pinIn.addEventListener("input", () => { pinIn.value = pinIn.value.replace(/\D/g, "").slice(0, 4); drawPin(); if (pinIn.value.length === 4) $("#loginForm").requestSubmit(); });
+pinIn.addEventListener("focus", drawPin); pinIn.addEventListener("blur", drawPin);
+const pins = {focus: () => pinIn.focus(), clear: () => { pinIn.value = ""; drawPin(); }};
+$("#loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const key = pinIn.value;
+  if (key.length < 4) { $("#loginErr").textContent = "4자리를 모두 입력해 주세요"; return; }
+  $("#loginBtn").disabled = true;
+  try {
+    const d = await api("/api/login", {key});
+    $("#loginErr").textContent = "";
+    await showApp();
+    if (!d.onboarded) openModal("#welcome");
+  } catch (err) {
+    $("#loginErr").textContent = err.message;
+    $("#pin").classList.remove("shake"); void $("#pin").offsetWidth; $("#pin").classList.add("shake");
+    pins.clear(); pins.focus();
+  } finally { $("#loginBtn").disabled = false; }
+});
+function showLogin() {
+  clearInterval(pollTimer); pollTimer = null;
+  $("#stream").removeAttribute("src"); $("#dStream").removeAttribute("src");
+  $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
+  closeDrawer(); closeModal("#wiz"); closeModal("#welcome"); endTour();
+  setTimeout(() => pins.focus(), 50);
+}
+async function showApp() {
+  $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+  $("#stream").src = "/api/stream?" + Date.now();
+  await refresh();
+  if (!pollTimer) pollTimer = setInterval(refresh, 700);
+}
+$("#logoutBtn").onclick = async () => { await api("/api/logout", {}).catch(() => {}); pins.clear(); showLogin(); };
+
+/* ───────── 상태 그리기 ───────── */
+async function refresh() {
+  try { S = await api("/api/state", undefined, {quiet: true}); } catch { return; }
+  render();
+}
+function render() {
+  const reg = S.registry, v = S.vision, pi = S.pi, run = S.run;
+  const targets = reg.targets.filter(t => t.kind === "target"), others = reg.targets.filter(t => t.kind === "other");
+  const readyT = targets.some(t => t.images.length);
+
+  // 연결 상태
+  const camOk = v.ok && !v.cam_error;
+  $("#conn").innerHTML = [
+    ["카메라", camOk ? "ok" : "bad", v.fake ? "가상" : ""],
+    ["로봇팔", pi.ok && pi.arm_connected ? "ok" : "bad", pi.fake ? "가상" : ""],
+    ["벨트", !pi.ok ? "bad" : pi.belt.on ? "ok live" : "warn", pi.ok ? (pi.belt.on ? "가동" : "멈춤") : "연결 안 됨"],
+  ].map(([n, c, x]) => `<span class="pill"><span class="dot ${c}"></span>${n}${x ? ` <span class="muted">${x}</span>` : ""}</span>`).join("");
+
+  // 진행 단계
+  const running = run.mode === "running";
+  const done = [readyT && !reg.dirty, others.length > 0 || (readyT && run.cups_done + run.trash_passed > 0), running || run.cups_done > 0, !running && run.cups_done > 0];
+  const now = !readyT ? 0 : reg.dirty ? 0 : running ? 3 : (others.length ? 2 : 1);
+  $$("#steps .step").forEach((el, i) => { el.classList.toggle("done", done[i] && i !== now); el.classList.toggle("now", i === now); });
+  $("#s1").textContent = targets.length ? `${targets.length}종 등록${reg.dirty ? " · 반영 필요" : ""}` : "분리수거할 컵 디자인";
+  $("#s2").textContent = others.length ? `${others.length}종 등록` : "건너뛰어도 됩니다";
+  $("#s3").textContent = running ? "운전 중" : "운전 시작";
+  $("#s4").textContent = running ? "끝나면 정지를 누르세요" : "작업이 끝나면 정지";
+
+  // 카메라
+  $("#camEmpty").classList.toggle("hidden", camOk);
+  $("#camEmpty").textContent = !v.ok ? (v.error || "카메라를 시작하지 못했습니다") : (v.cam_error || "");
+  $("#fpsPill").innerHTML = camOk ? `<span class="dot ok live"></span>${v.fps} fps${v.fake ? " · 가상" : ""}` : `<span class="dot bad"></span>연결 안 됨`;
+  const rec = $("#recog");
+  if (v.ok) {
+    const c = v.cup || {};
+    rec.className = "recog " + (v.kind === "target" ? "target" : v.kind === "other" ? "other" : "");
+    rec.querySelector("use").setAttribute("href", v.kind === "other" ? "#i-trash" : "#i-cup");
+    $("#recLabel").textContent = v.label;
+    $("#recSub").textContent = v.kind === "target"
+      ? `등록한 컵 · ${v.has_lid === true ? "뚜껑 있음" : v.has_lid === false ? "뚜껑 없음" : "뚜껑 확인 중"} · ${c.stable ? "확정" : "확인 중"}`
+      : v.kind === "other" ? "기타 쓰레기 · 그대로 통과" : v.kind === "empty" ? "벨트 위에 물체가 없습니다"
+      : !targets.length || reg.applied_rev < 0 ? "1단계에서 타겟 컵을 등록하면 인식을 시작합니다" : "판별 중입니다";
+    $("#recConf").textContent = c.confidence && (v.kind === "target" || v.kind === "other") ? Math.round(c.confidence * 100) + "%" : "-";
+  }
+  drawBox(v);
+  $$("[data-roi-for]").forEach(el => placeRoi(document.getElementById(el.dataset.roiFor), el, v));
+  const sel = $("#camSel");
+  if (!sel.dataset.n) { sel.innerHTML = [0,1,2,3,4].map(i => `<option value="${i}">${i}</option>`).join(""); sel.dataset.n = 1; }
+  if (document.activeElement !== sel && v.camera !== undefined) sel.value = v.camera;
+  sel.disabled = !v.ok || v.fake;
+
+  // 로봇팔
+  const total = run.total || 12, step = run.phase === "arm" ? run.step : 0;
+  $("#ring").style.setProperty("--p", Math.round(step / total * 100));
+  $("#ringTxt").textContent = `${step}/${total}`;
+  $("#armTitle").textContent = run.phase === "arm" ? run.step_label : running ? "컵을 기다리는 중" : run.mode === "error" ? "멈춤 — 확인 필요" : "대기 중";
+  $("#armDesc").textContent = run.phase === "arm" ? `'${run.current}' 분리수거 중 · ${run.arm_phase} 단계` : run.message;
+  const curPhase = run.phase === "arm" ? run.arm_phase : null;
+  const curIdx = run.phases.indexOf(curPhase);
+  $("#phases").innerHTML = run.phases.map((p, i) => `<div class="ph ${i === curIdx ? "now" : curIdx > i ? "done" : ""}"><span class="n">${i + 1}</span>${p}</div>`).join("");
+  $("#armPill").innerHTML = !pi.ok ? `<span class="dot bad"></span>Pi 연결 안 됨` : !pi.arm_connected ? `<span class="dot bad"></span>팔 연결 안 됨`
+    : `<span class="dot ${run.phase === "arm" ? "ok live" : "ok"}"></span>모터 ${pi.joints_online}/${pi.joints || 6}${pi.fake ? " · 가상" : ""}`;
+  $("#stBelt").textContent = !pi.ok ? "-" : pi.belt.on ? "가동" : "멈춤";
+  $("#stCups").textContent = run.cups_done; $("#stTrash").textContent = run.trash_passed;
+  $("#stTime").textContent = running && run.started_at ? dur(S.now - run.started_at) : "-";
+
+  // 운전
+  const rs = $("#runState");
+  rs.className = "run-state " + (running ? "running" : run.mode === "error" ? "error" : "");
+  rs.querySelector(".dot").className = "dot " + (running ? "ok live" : run.mode === "error" ? "bad" : "");
+  $("#runMsg").textContent = !pi.ok && !running ? "Pi 팀 패널에 연결되지 않았습니다" : run.message;
+  $("#startBtn").disabled = running;
+  $("#stopBtn").disabled = false;
+  const tq = $("#tqBtn"), tqOn = pi.torque_on;
+  $("#tqTxt").textContent = !pi.ok || !pi.arm_connected ? "(연결 안 됨)" : tqOn === true ? "켜짐 · 자세를 잡고 있음" : tqOn === false ? "꺼짐 · 손으로 움직일 수 있음" : "일부만 켜짐";
+  tq.textContent = tqOn === false ? "토크 켜기" : "토크 끄기";
+  tq.disabled = running || !pi.ok || !pi.arm_connected;
+  const sw = $("#beltSw"); sw.classList.toggle("on", !!pi.belt.on); sw.disabled = running || !pi.ok;
+  $("#devRow").classList.toggle("hidden", !(S.dev && running));
+
+  // 등록 관리
+  $("#cntT").textContent = targets.length; $("#cntO").textContent = others.length;
+  $$("#regTabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  const bar = $("#applyBar");
+  if (reg.targets.length) {
+    bar.classList.remove("hidden");
+    bar.className = "apply-bar" + (reg.dirty ? "" : " ok");
+    bar.innerHTML = reg.dirty
+      ? `<svg class="icon"><use href="#i-sync"/></svg><span class="grow">바꾼 내용이 아직 비전에 반영되지 않았습니다</span><button class="btn dark sm" data-apply>비전에 반영</button>`
+      : `<svg class="icon" style="color:var(--green)"><use href="#i-check"/></svg><span class="grow">비전에 반영됨 · ${reg.applied_at ? fmtT(reg.applied_at) : ""}</span>`;
+  } else bar.classList.add("hidden");
+  const list = tab === "target" ? targets : others;
+  const hit = v.ok && v.target_id;
+  $("#regList").innerHTML = list.length ? list.map(t => {
+    const imgs = t.images.slice(-3).reverse();
+    const lidN = t.images.filter(i => i.lid === true).length, noN = t.images.filter(i => i.lid === false).length;
+    return `<button class="item" data-open="${t.id}">
+      <span class="thumbs">${imgs.length ? imgs.map(i => `<span style="background-image:url('/api/img/${t.id}/${i.file}')"></span>`).join("") : `<span style="display:grid;place-items:center;color:var(--mute)"><svg class="icon"><use href="#${t.kind === "target" ? "i-cup" : "i-trash"}"/></svg></span>`}</span>
+      <span class="meta"><b>${esc(t.name)}</b><small>${t.images.length ? `사진 ${t.images.length}장` : "사진을 추가해 주세요"}${t.kind === "target" && t.images.length ? ` · 뚜껑 있음 ${lidN} · 없음 ${noN}` : ""}</small></span>
+      ${hit === t.id ? `<span class="live-hit">지금 인식</span>` : ""}
+      <svg class="icon muted"><use href="#i-chev"/></svg></button>`;
+  }).join("") : `<div class="empty-list">${tab === "target"
+      ? "아직 등록한 컵이 없습니다.<br>우리 영화관 컵을 등록하면 로봇이 그 컵을 골라 분리수거합니다."
+      : "등록한 기타 쓰레기가 없습니다.<br>팝콘 통처럼 컵과 헷갈릴 수 있는 물건이 있으면 등록해 주세요. 없으면 건너뛰어도 됩니다."}
+      <br><button class="btn dark sm" data-add><svg class="icon"><use href="#i-plus"/></svg>${tab === "target" ? "타겟 컵 등록" : "기타 쓰레기 등록"}</button></div>`;
+
+  // 기록
+  $$("#feedSeg button").forEach(b => b.classList.toggle("on", b.dataset.f === feedMode));
+  $("#feed").innerHTML = feedMode === "hist"
+    ? (run.history.length ? run.history.map(h => `<div><time>${fmtT(h.t)}</time><span class="k ${h.kind}">${h.kind === "target" ? "컵" : "쓰레기"}</span><span>${esc(h.name)} — ${esc(h.result)}${h.sec ? ` (${h.sec}초)` : ""}</span></div>`).join("") : `<div class="muted">아직 처리한 물건이 없습니다</div>`)
+    : S.log.map(l => `<div><time>${l.t}</time><span>${esc(l.msg)}</span></div>`).join("");
+
+  if (openId) renderDrawer();
+}
+function placeRoi(img, el, v) {
+  if (!img || !v.ok || !v.roi || !img.naturalWidth) { el.classList.add("hidden"); return; }
+  const [fw, fh] = v.frame, cw = img.clientWidth, ch = img.clientHeight, s = Math.min(cw / fw, ch / fh);
+  const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2, [r0, r1, r2, r3] = v.roi;
+  Object.assign(el.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
+  el.classList.remove("hidden");
+}
+function drawBox(v) {
+  const box = $("#bbox"), img = $("#stream"), c = v.ok && v.cup, rb = $("#roiBox");
+  const [fw, fh] = (v.frame && v.frame[0]) ? v.frame : [img.naturalWidth || 640, img.naturalHeight || 480];
+  const cw = img.clientWidth, ch = img.clientHeight, s = Math.min(cw / fw, ch / fh);
+  const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2;
+  if (v.ok && v.roi && img.naturalWidth) {
+    const [r0, r1, r2, r3] = v.roi;
+    Object.assign(rb.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
+    rb.classList.remove("hidden");
+  } else rb.classList.add("hidden");
+  if (!c || !c.bbox || !(v.kind === "target" || v.kind === "other") || !img.naturalWidth) { box.classList.add("hidden"); return; }
+  const [x0, y0, x1, y1] = c.bbox;
+  Object.assign(box.style, {left: ox + x0 * s + "px", top: oy + y0 * s + "px", width: (x1 - x0) * s + "px", height: (y1 - y0) * s + "px"});
+  box.className = "bbox" + (v.kind === "other" ? " other" : "") + (c.stable ? "" : " wait");
+  $("#bboxTxt").textContent = v.label + (c.confidence ? ` ${Math.round(c.confidence * 100)}%` : "");
+}
+const dur = s => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60), h = Math.floor(m / 60); return h ? `${h}시간 ${m % 60}분` : m ? `${m}분 ${s % 60}초` : `${s}초`; };
+
+/* ───────── 운전 ───────── */
+$("#startBtn").onclick = () => act("/api/run/start", {}).catch(() => {});
+$("#stopBtn").onclick = () => act("/api/run/stop", {}).catch(() => {});
+$("#tqBtn").onclick = async () => {
+  const on = S.pi.torque_on === false;
+  if (!on && !(await ask("로봇팔 토크를 끌까요?", "모터 힘이 빠져 팔이 아래로 처집니다. 컵을 쥐고 있으면 떨어집니다. 팔을 손으로 받친 뒤 눌러 주세요.", "토크 끄기"))) return;
+  act("/api/torque", {on}).catch(() => {});
+};
+$("#beltSw").onclick = () => act("/api/belt", {on: !S.pi.belt.on}).catch(() => {});
+$$("[data-inject]").forEach(b => b.onclick = () => act("/api/run/inject", {what: b.dataset.inject}).catch(() => {}));
+/* 판별 구역 드래그 */
+let roiMode = false;
+$("#roiBtn").onclick = () => {
+  roiMode = !roiMode; const cam = $("#camCard .cam");
+  cam.classList.toggle("drawing", roiMode); $("#roiBtn").textContent = roiMode ? "취소" : "판별 구역 지정";
+  if (roiMode) toast("컵이 멈추는 자리를 넉넉히 감싸도록 드래그하세요");
+};
+(() => {
+  const cam = $("#camCard .cam"); let st = null, box = null;
+  const pt = e => { const img = $("#stream"), r = img.getBoundingClientRect(), [fw, fh] = S.vision.frame;
+    const s = Math.min(r.width / fw, r.height / fh), ox = r.left + (r.width - fw * s) / 2, oy = r.top + (r.height - fh * s) / 2;
+    return {x: Math.min(1, Math.max(0, (e.clientX - ox) / (fw * s))), y: Math.min(1, Math.max(0, (e.clientY - oy) / (fh * s))), cx: e.clientX - cam.getBoundingClientRect().left, cy: e.clientY - cam.getBoundingClientRect().top}; };
+  cam.addEventListener("pointerdown", e => { if (!roiMode || !S || !S.vision.ok) return; e.preventDefault(); cam.setPointerCapture(e.pointerId); st = pt(e); box = document.createElement("div"); box.className = "drag"; cam.appendChild(box); });
+  cam.addEventListener("pointermove", e => { if (!st) return; const p = pt(e); Object.assign(box.style, {left: Math.min(st.cx, p.cx) + "px", top: Math.min(st.cy, p.cy) + "px", width: Math.abs(p.cx - st.cx) + "px", height: Math.abs(p.cy - st.cy) + "px"}); });
+  cam.addEventListener("pointerup", async e => {
+    if (!st) return; const p = pt(e), a = st; st = null; box.remove();
+    roiMode = false; cam.classList.remove("drawing"); $("#roiBtn").textContent = "판별 구역 지정";
+    const roi = [Math.min(a.x, p.x), Math.min(a.y, p.y), Math.max(a.x, p.x), Math.max(a.y, p.y)];
+    act("/api/roi", {roi}).catch(() => {});
+  });
+})();
+$("#camSel").onchange = e => act("/api/camera", {index: +e.target.value}).catch(() => {});
+document.addEventListener("keydown", e => { if (e.key === "Escape") { if ($("#tour").classList.contains("on")) endTour(true); else if (openId) closeDrawer(); else { closeModal("#wiz"); closeModal("#confirm"); } } });
+
+/* ───────── 등록 목록 ───────── */
+$("#regTabs").onclick = e => { const b = e.target.closest("button"); if (b) { tab = b.dataset.tab; render(); } };
+$("#feedSeg").onclick = e => { const b = e.target.closest("button"); if (b) { feedMode = b.dataset.f; render(); } };
+$("#regCard").addEventListener("click", e => {
+  if (e.target.closest("[data-apply]")) return applyVision();
+  if (e.target.closest("[data-add]")) return openWizard(tab);
+  const o = e.target.closest("[data-open]"); if (o) openDrawer(o.dataset.open);
+});
+$("#addBtn").onclick = () => openWizard(tab);
+$("#steps").onclick = e => {
+  const b = e.target.closest(".step"); if (!b) return;
+  if (b.dataset.tab) { tab = b.dataset.tab; render(); }
+  const el = document.getElementById(b.dataset.go); el.scrollIntoView({behavior: "smooth", block: "center"});
+  el.animate([{boxShadow: "0 0 0 4px rgba(230,57,70,.35)"}, {boxShadow: "0 0 0 0 rgba(230,57,70,0)"}], {duration: 900});
+};
+async function applyVision() {
+  $$("[data-apply],#dApply").forEach(b => b.disabled = true);
+  try { const d = await act("/api/apply", {}); return d; } catch {} finally { $$("[data-apply],#dApply").forEach(b => b.disabled = false); }
+}
+
+/* ───────── 상세 서랍 (수정·사진 추가/삭제·삭제) ───────── */
+const tget = id => S && S.registry.targets.find(t => t.id === id);
+function openDrawer(id) {
+  openId = id; const t = tget(id); if (!t) return;
+  dLid = true; $("#dName").value = t.name;
+  $("#dStream").src = "/api/stream?d=" + Date.now();
+  $("#drawer").classList.add("on"); $("#scrim").classList.add("on");
+  renderDrawer();
+}
+function closeDrawer() { openId = null; $("#drawer").classList.remove("on"); $("#scrim").classList.remove("on"); $("#dStream").removeAttribute("src"); }
+$("#scrim").onclick = closeDrawer; $("#dClose").onclick = closeDrawer;
+function renderDrawer() {
+  const t = tget(openId); if (!t) return closeDrawer();
+  const isT = t.kind === "target";
+  if (document.activeElement !== $("#dName") && $("#dName").value !== t.name) $("#dName").value = t.name;
+  $("#dKind").textContent = isT ? "타겟 컵" : "기타 쓰레기";
+  $("#dLidSeg").classList.toggle("hidden", !isT);
+  $$("#dLidSeg button").forEach(b => b.classList.toggle("on", (b.dataset.lid === "1") === dLid));
+  $("#dCount").textContent = `${t.images.length}장`;
+  const lidN = t.images.filter(i => i.lid === true).length, noN = t.images.filter(i => i.lid === false).length;
+  $("#dCounter").innerHTML = isT ? `<span class="${lidN >= 3 ? "ok" : ""}">뚜껑 있음 ${lidN}/3</span><span class="${noN >= 3 ? "ok" : ""}">뚜껑 없음 ${noN}/3</span>` : `<span class="${t.images.length >= 3 ? "ok" : ""}">${t.images.length}/3</span>`;
+  const key = t.images.map(i => i.file + i.lid).join();
+  if ($("#dPhotos").dataset.key !== key) {
+    $("#dPhotos").dataset.key = key;
+    $("#dPhotos").innerHTML = t.images.length ? t.images.map(i => `<div class="photo" style="background-image:url('/api/img/${t.id}/${i.file}')">
+        <button class="x" data-del="${i.file}" aria-label="사진 삭제"><svg class="icon"><use href="#i-x"/></svg></button>
+        ${isT ? `<button class="lidtag ${i.lid ? "on" : ""}" data-lid-toggle="${i.file}" title="눌러서 바꾸기">${i.lid === true ? "뚜껑 있음" : i.lid === false ? "뚜껑 없음" : "뚜껑 ?"}</button>` : ""}</div>`).join("")
+      : `<div class="empty-list" style="grid-column:1/-1">아직 사진이 없습니다. 위에서 '지금 찍기'를 눌러 주세요.</div>`;
+  }
+  $("#dTip").textContent = isT ? "컵을 조금씩 돌리거나 옮겨 가며 뚜껑 있는 사진과 없는 사진을 각각 3장 이상 찍으면 인식이 잘 됩니다. 사진 태그를 누르면 뚜껑 여부를 바꿀 수 있습니다."
+    : "벨트 위 실제 위치에 놓고 방향을 바꿔 가며 3장 이상 찍어 주세요.";
+}
+$("#dLidSeg").onclick = e => { const b = e.target.closest("button"); if (b) { dLid = b.dataset.lid === "1"; renderDrawer(); } };
+$("#dName").addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
+$("#dName").addEventListener("blur", () => {
+  const t = tget(openId); const v = $("#dName").value.trim();
+  if (t && v && v !== t.name) act(`/api/targets/${t.id}/rename`, {name: v}).catch(() => { $("#dName").value = t.name; });
+  else if (t) $("#dName").value = t.name;
+});
+$("#dShot").onclick = async () => {
+  const t = tget(openId); if (!t) return;
+  $("#dShot").disabled = true;
+  try { await act(`/api/targets/${t.id}/capture`, {lid: t.kind === "target" ? dLid : null}, {quiet: true}); flash(); toast("사진을 추가했습니다"); }
+  catch {} finally { $("#dShot").disabled = false; }
+};
+$("#dFile").onchange = async e => { const t = tget(openId); if (t) await uploadFiles(t, [...e.target.files], t.kind === "target" ? dLid : null); e.target.value = ""; };
+$("#dPhotos").onclick = async e => {
+  const t = tget(openId); if (!t) return;
+  const d = e.target.closest("[data-del]");
+  if (d) { if (await ask("사진을 지울까요?", "지운 사진은 되돌릴 수 없습니다. 반영하면 비전 기억에서도 빠집니다.")) act(`/api/targets/${t.id}/images/${d.dataset.del}/delete`, {}).catch(() => {}); return; }
+  const l = e.target.closest("[data-lid-toggle]");
+  if (l) { const img = t.images.find(i => i.file === l.dataset.lidToggle); act(`/api/targets/${t.id}/images/${img.file}/lid`, {lid: !(img.lid === true)}, {quiet: true}).catch(() => {}); }
+};
+$("#dDelete").onclick = async () => {
+  const t = tget(openId); if (!t) return;
+  if (await ask(`'${t.name}' 을(를) 삭제할까요?`, `사진 ${t.images.length}장도 함께 지워지며 되돌릴 수 없습니다.`)) { await act(`/api/targets/${t.id}/delete`, {}).catch(() => {}); closeDrawer(); }
+};
+$("#dApply").onclick = applyVision;
+function flash() { const c = $("#drawer .capture .cam"); c.animate([{filter: "brightness(2.2)"}, {filter: "none"}], {duration: 260}); }
+
+async function uploadFiles(t, files, lid) {
+  let n = 0;
+  for (const f of files) {
+    try {
+      const blob = await toJpeg(f);
+      await api(`/api/targets/${t.id}/upload?lid=${lid === null ? "" : lid ? 1 : 0}`, blob, {quiet: true}); n++;
+    } catch (e) { toast(`${f.name}: ${e.message}`, true); }
+  }
+  if (n) toast(`사진 ${n}장을 추가했습니다`);
+  await refresh();
+}
+function toJpeg(file) {
+  return new Promise((res, rej) => {
+    const img = new Image(); img.onload = () => {
+      const W = 640, H = 480, c = document.createElement("canvas"); c.width = W; c.height = H;
+      const g = c.getContext("2d"), s = Math.max(W / img.width, H / img.height);
+      g.drawImage(img, (W - img.width * s) / 2, (H - img.height * s) / 2, img.width * s, img.height * s);
+      c.toBlob(b => b ? res(b) : rej(new Error("변환 실패")), "image/jpeg", .9); URL.revokeObjectURL(img.src);
+    };
+    img.onerror = () => rej(new Error("이미지를 읽지 못했습니다")); img.src = URL.createObjectURL(file);
+  });
+}
+
+/* ───────── 확인 창 ───────── */
+function openModal(s) { $(s).classList.add("on"); }
+function closeModal(s) { $(s).classList.remove("on"); }
+function ask(title, msg, yes = "삭제") {
+  return new Promise(r => {
+    $("#cTitle").textContent = title; $("#cMsg").textContent = msg; $("#cYes").textContent = yes; openModal("#confirm");
+    const done = v => { closeModal("#confirm"); $("#cYes").onclick = $("#cNo").onclick = null; r(v); };
+    $("#cYes").onclick = () => done(true); $("#cNo").onclick = () => done(false);
+  });
+}
+
+/* ───────── 등록 마법사 (이름 → 촬영 → 반영) ───────── */
+const W = {kind: "target", step: 0, id: null, lid: true};
+const SUGGEST = {target: ["오리지널 음료컵", "콜라보 한정컵", "시즌 디자인 컵", "콤보 세트 컵"], other: ["팝콘 통", "나초 트레이", "종이 봉투", "캔 음료"]};
+function openWizard(kind) {
+  Object.assign(W, {kind, step: 0, id: null, lid: true});
+  openModal("#wiz"); drawWizard();
+}
+function drawWizard() {
+  const isT = W.kind === "target", t = W.id && tget(W.id);
+  $$("#wDots i").forEach((d, i) => d.classList.toggle("on", i <= W.step));
+  $("#wBack").textContent = W.step === 0 ? "취소" : W.step === 1 ? "나중에 찍기" : "닫기";
+  if (W.step === 0) {
+    $("#wTitle").textContent = isT ? "타겟 컵 등록 · 이름 정하기" : "기타 쓰레기 등록 · 이름 정하기";
+    $("#wSub").textContent = isT ? "목록과 인식 결과에 보일 이름입니다. 언제든 바꿀 수 있어요." : "로봇이 집지 않고 그냥 보낼 물건입니다. 컵과 헷갈릴 만한 것만 등록하면 됩니다.";
+    $("#wBody").innerHTML = `<div class="field"><input id="wName" maxlength="30" placeholder="${isT ? "예: 2026 겨울 시즌 컵" : "예: 팝콘 통 (L)"}" autofocus></div>
+      <div class="chips">${SUGGEST[W.kind].map(s => `<button data-s="${esc(s)}">${esc(s)}</button>`).join("")}</div>`;
+    $("#wBody .chips").onclick = e => { const b = e.target.closest("button"); if (b) { $("#wName").value = b.dataset.s; $("#wName").focus(); } };
+    $("#wName").onkeydown = e => { if (e.key === "Enter") $("#wNext").click(); };
+    setTimeout(() => $("#wName").focus(), 60);
+    $("#wNext").textContent = "다음: 사진 찍기"; $("#wNext").disabled = false;
+  } else if (W.step === 1) {
+    const lidN = t.images.filter(i => i.lid === true).length, noN = t.images.filter(i => i.lid === false).length;
+    $("#wTitle").textContent = `'${t.name}' 사진 찍기`;
+    $("#wSub").textContent = "벨트 위 물체가 있을 자리에 놓고 '지금 찍기'를 누르세요. 조금씩 돌려 가며 여러 장 찍을수록 정확해집니다.";
+    if (!$("#wCam")) {
+      $("#wBody").innerHTML = `<div class="wiz-grid"><div><div class="cam"><img id="wCam" alt="촬영 화면"><div class="roi hidden" data-roi-for="wCam"><span>판별 구역</span></div></div>
+        <div class="capture-row">${isT ? `<div class="seg" id="wLid"><button data-lid="1">뚜껑 있음</button><button data-lid="0">뚜껑 없음</button></div>` : "<span></span>"}
+        <div style="display:flex;gap:6px"><label class="btn sm"><svg class="icon"><use href="#i-up"/></svg>파일<input type="file" accept="image/*" multiple hidden id="wFile"></label>
+        <button class="btn dark sm" id="wShot"><svg class="icon"><use href="#i-cam"/></svg>지금 찍기</button></div></div></div>
+        <div><ul class="guide">
+          <li><i>1</i><span>물체를 <b>판별 구역(흰 점선) 가운데</b>에 하나만 놓습니다. 사진은 판별 구역만 저장됩니다</span></li>
+          <li><i>2</i><span>손이나 다른 물건이 화면에 들어오지 않게 합니다</span></li>
+          ${isT ? `<li><i>3</i><span><b>뚜껑 있음</b>으로 3장, 뚜껑을 빼고 <b>뚜껑 없음</b>으로 3장 찍습니다</span></li>
+          <li><i>4</i><span>찍을 때마다 컵을 조금 돌리거나 2~3cm 옮깁니다</span></li>` : `<li><i>3</i><span>방향을 바꿔 가며 3장 이상 찍습니다</span></li>`}
+        </ul><div class="counter" id="wCnt" style="margin-top:14px"></div><div class="mini-photos" id="wPh"></div></div></div>`;
+      $("#wCam").src = "/api/stream?w=" + Date.now();
+      if (isT) $("#wLid").onclick = e => { const b = e.target.closest("button"); if (b) { W.lid = b.dataset.lid === "1"; drawWizard(); } };
+      $("#wShot").onclick = async () => { $("#wShot").disabled = true; try { await act(`/api/targets/${W.id}/capture`, {lid: isT ? W.lid : null}, {quiet: true}); toast("찰칵! 사진을 추가했습니다"); drawWizard(); } catch {} finally { $("#wShot").disabled = false; } };
+      $("#wFile").onchange = async e => { await uploadFiles(tget(W.id), [...e.target.files], isT ? W.lid : null); e.target.value = ""; drawWizard(); };
+    }
+    if (isT) $$("#wLid button").forEach(b => b.classList.toggle("on", (b.dataset.lid === "1") === W.lid));
+    $("#wCnt").innerHTML = isT ? `<span class="${lidN >= 3 ? "ok" : ""}">뚜껑 있음 ${lidN}/3</span><span class="${noN >= 3 ? "ok" : ""}">뚜껑 없음 ${noN}/3</span>` : `<span class="${t.images.length >= 3 ? "ok" : ""}">${t.images.length}/3장</span>`;
+    $("#wPh").innerHTML = t.images.slice(-8).reverse().map(i => `<span style="background-image:url('/api/img/${t.id}/${i.file}')"></span>`).join("");
+    $("#wNext").textContent = "다음: 비전에 반영"; $("#wNext").disabled = !t.images.length;
+  } else {
+    $("#wTitle").textContent = "등록 완료";
+    $("#wSub").textContent = "비전에 반영되어 지금부터 카메라가 이 물체를 알아봅니다.";
+    const next = isT ? "기타 쓰레기가 있다면 등록하고(건너뛰어도 됩니다), 오른쪽 '운전 시작'을 누르세요." : "이제 오른쪽 '운전 시작'을 누르면 벨트와 로봇팔이 움직입니다.";
+    $("#wBody").innerHTML = `<div class="empty-list" style="border-style:solid"><svg class="icon" style="width:28px;height:28px;color:var(--green)"><use href="#i-check"/></svg><br><b style="font-size:15px">${esc(t ? t.name : "")}</b><br>카메라 화면 아래 인식 결과에서 이름이 보이는지 확인해 보세요.<br><span class="muted">${next}</span></div>`;
+    $("#wNext").textContent = isT ? "기타 쓰레기 등록하기" : "완료";
+  }
+}
+$("#wBack").onclick = () => { closeModal("#wiz"); $("#wBody").innerHTML = ""; };
+$("#wNext").onclick = async () => {
+  if (W.step === 0) {
+    const name = ($("#wName").value || "").trim();
+    if (!name) { toast("이름을 입력해 주세요", true); return; }
+    try { const d = await api("/api/targets", {name, kind: W.kind}, {quiet: true}); W.id = d.target.id; await refresh(); tab = W.kind; W.step = 1; $("#wBody").innerHTML = ""; drawWizard(); }
+    catch (e) { toast(e.message, true); }
+  } else if (W.step === 1) {
+    $("#wNext").disabled = true;
+    try { await act("/api/apply", {}, {quiet: true}); W.step = 2; drawWizard(); } catch {} finally { $("#wNext").disabled = false; }
+  } else {
+    if (W.kind === "target") { $("#wBody").innerHTML = ""; openWizard("other"); } else closeModal("#wiz");
+  }
+};
+
+/* ───────── 처음 사용 안내 ───────── */
+const TOUR = [
+  {el: "#steps", k: "전체 순서", h: "이 순서대로 진행하세요", p: "위의 네 단계가 처음 쓰는 순서입니다. 끝난 단계는 초록색으로 바뀝니다. 단계를 누르면 해당 화면으로 이동합니다."},
+  {el: "#regCard", k: "1단계 · 타겟 컵 등록", h: "우리 영화관 컵을 등록합니다", p: "'새로 등록'을 누르고 이름을 정한 뒤, 컵을 카메라 앞에 놓고 뚜껑 있는/없는 사진을 3장씩 찍습니다. 목록에서 누르면 이름 수정, 사진 추가·삭제, 삭제를 할 수 있습니다.", tab: "target"},
+  {el: "#regCard", k: "2단계 · 기타 쓰레기 (건너뛰기 가능)", h: "헷갈릴 물건을 알려 줍니다", p: "팝콘 통처럼 벨트에 올라올 수 있는 다른 물건을 '기타 쓰레기' 탭에 등록하면 로봇이 집지 않고 통과시킵니다. 없으면 건너뛰어도 됩니다.", tab: "other"},
+  {el: "#camCard", k: "실시간 확인", h: "카메라가 보는 것", p: "벨트 카메라 화면과 비전이 무엇으로 인식했는지(이름·뚜껑·확신도)가 실시간으로 보입니다. 등록을 마치면 여기서 이름이 뜨는지 확인하세요."},
+  {el: "#runCard", k: "3단계 · 구동", h: "'운전 시작'을 누르세요", p: "벨트가 돌고, 등록한 컵이 오면 벨트가 멈춘 뒤 로봇팔이 컵을 집어 뚜껑을 열고, 거름망 통에 쏟고, 빈 컵을 버립니다. 그다음 벨트가 다시 돕니다."},
+  {el: "#armCard", k: "실시간 확인", h: "로봇팔이 지금 하는 일", p: "준비 → 컵 집기 → 뚜껑 열기 → 쏟기 → 버리기 → 마무리 중 어느 단계인지, 처리한 컵 수와 운전 시간을 보여 줍니다."},
+  {el: "#stopBtn", k: "4단계 · 정지", h: "끝나거나 위험하면 '정지'", p: "빨간 '정지'를 누르면 벨트가 멈추고 로봇팔은 그 자리에 멈춥니다. 이 안내는 오른쪽 위 '사용 안내'에서 다시 볼 수 있습니다."},
+];
+let tourI = -1;
+function startTour() { closeModal("#welcome"); tourI = 0; $("#tour").classList.add("on"); $("#spot").classList.remove("hidden"); $("#bubble").classList.remove("hidden"); showTour(); }
+function showTour() {
+  const s = TOUR[tourI]; if (s.tab) { tab = s.tab; S && render(); }
+  const el = $(s.el); el.scrollIntoView({block: "center", behavior: "instant"});
+  requestAnimationFrame(() => {
+    const r = el.getBoundingClientRect(), pad = 8, sp = $("#spot");
+    Object.assign(sp.style, {left: r.left - pad + "px", top: r.top - pad + "px", width: r.width + pad * 2 + "px", height: r.height + pad * 2 + "px"});
+    const b = $("#bubble");
+    b.innerHTML = `<div class="k">${s.k} · ${tourI + 1}/${TOUR.length}</div><h4>${s.h}</h4><p>${s.p}</p>
+      <div class="f"><button class="btn ghost sm" id="tSkip">안내 끝내기</button><div style="display:flex;gap:6px">${tourI ? `<button class="btn sm" id="tPrev">이전</button>` : ""}<button class="btn dark sm" id="tNext">${tourI === TOUR.length - 1 ? "시작하기" : "다음"}</button></div></div>`;
+    const bw = 340, bh = b.offsetHeight, vw = innerWidth, vh = innerHeight;
+    let left = r.right + 16, top = r.top;
+    if (left + bw > vw - 12) { left = r.left - bw - 16; }
+    if (left < 12) { left = Math.min(Math.max(12, r.left), vw - bw - 12); top = r.bottom + 16 > vh - bh - 12 ? r.top - bh - 16 : r.bottom + 16; }
+    b.style.left = left + "px"; b.style.top = Math.min(Math.max(12, top), vh - bh - 12) + "px";
+    $("#tSkip").onclick = () => endTour(true);
+    $("#tNext").onclick = () => { if (tourI === TOUR.length - 1) { endTour(true); tab = "target"; render(); if (!S.registry.targets.some(t => t.kind === "target")) openWizard("target"); } else { tourI++; showTour(); } };
+    if ($("#tPrev")) $("#tPrev").onclick = () => { tourI--; showTour(); };
+  });
+}
+function endTour(mark) {
+  if (tourI < 0) return; tourI = -1;
+  $("#tour").classList.remove("on"); $("#spot").classList.add("hidden"); $("#bubble").classList.add("hidden");
+  if (mark) api("/api/onboarded", {done: true}, {quiet: true}).catch(() => {});
+}
+addEventListener("resize", () => { if (tourI >= 0) showTour(); });
+$("#wcGo").onclick = startTour;
+$("#wcSkip").onclick = () => { closeModal("#welcome"); api("/api/onboarded", {done: true}, {quiet: true}).catch(() => {}); toast("오른쪽 위 '사용 안내'에서 언제든 다시 볼 수 있습니다"); };
+$("#helpBtn").onclick = () => openModal("#welcome");
+
+/* ───────── 시작 ───────── */
+(async () => {
+  const s = await fetch("/api/session").then(r => r.json()).catch(() => ({}));
+  if (s.logged_in) { await showApp(); if (!s.onboarded) openModal("#welcome"); } else showLogin();
+})();
+</script>
+</body>
+</html>

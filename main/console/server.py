@@ -1,0 +1,415 @@
+"""CGB 분리수거 로봇 콘솔 — 처음 쓰는 사람도 한 화면에서 컵 등록·벨트·로봇팔을 다루는 웹 패널.
+
+    python -m main.console                       # 실물: CAM 1(vision/config.yaml), Pi 팀 패널(interfaces 주소)
+    python -m main.console --fake                # 카메라·Pi 없이 화면과 흐름만 확인
+    python -m main.console --pi fake             # 카메라는 실물, Pi 만 가상
+    브라우저: http://127.0.0.1:8080   등록키 기본 0000 (환경변수 CONSOLE_KEY 로 바꿈)
+
+노트북(제어 PC)에서 실행한다. 벨트·팔은 Pi 팀 패널에 HTTP 로만 명령한다 (interfaces/README).
+끝낼 때(Ctrl+C): 벨트 끄기 → 팔 그 자리에서 멈춤. 대기 자세 → 토크 끄기는 Pi 팀 패널을 끌 때 패널이 한다.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from datetime import datetime
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from main.console.pi_link import PiError, make_pi  # noqa: E402
+from main.console.runner import Runner  # noqa: E402
+from main.console.store import Store, StoreError  # noqa: E402
+from main.console.vision_link import VisionLink  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+
+# ── 설정값 (CLAUDE.md 4.2) ───────────────────────────────────────────────
+HTTP_PORT = 8080
+REG_KEY = os.environ.get("CONSOLE_KEY", "0000")   # 로봇 키트에 적힌 등록키 (시연용 가상값)
+DATA_DIR = ROOT / "robot_state" / "console"      # .gitignore — 현장마다 다른 등록 기억
+BANK_FILE = DATA_DIR / "cup_bank.npz"            # 콘솔이 만든 컵 기억 (vision 기본 기억 파일과 따로 둔다)
+SESSION_HOURS = 12
+LOGIN_MAX_FAIL = 5                               # 이만큼 틀리면 LOGIN_LOCK_SEC 동안 막는다
+LOGIN_LOCK_SEC = 30
+PI_POLL_SEC = 1.0
+STREAM_FPS = 12
+UPLOAD_MAX = 4 * 1024 * 1024
+
+
+class Console:
+    def __init__(self, args):
+        self.log: deque = deque(maxlen=120)
+        self.store = Store(DATA_DIR)
+        cfg = self._vision_cfg()
+        cam = args.camera if args.camera is not None else int(cfg.get("camera", 2))
+        self.vision = VisionLink(cam, args.fake or args.cam == "fake", int(cfg.get("width", 640)),
+                                 int(cfg.get("height", 480)), BANK_FILE, fps=int(cfg.get("fps", 15)))
+        if self.vision.error:
+            self.note(self.vision.error)
+        reg = self.store.snapshot()
+        if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
+            self.vision.clear()          # 남아 있던 기억 파일이 지운 대상을 알아보지 않게
+        self.pi = make_pi("fake" if args.fake else args.pi)
+        self.pi_status: dict = {}
+        self.pi_error = ""
+        self.runner = Runner(self.pi, self.vision, self.store, self.note)
+        self.sessions: dict[str, float] = {}
+        self.fail = {"n": 0, "until": 0.0}
+        self.dev = bool(args.fake or args.pi == "fake")
+        self.apply_lock = threading.Lock()
+        self.last_apply: dict | None = None
+        self._stop = threading.Event()
+        threading.Thread(target=self._poll_pi, daemon=True).start()
+        self.note(f"콘솔 시작 (카메라 {'가상' if self.vision.fake else cam}, Pi {getattr(self.pi, 'base', '?')})")
+
+    @staticmethod
+    def _vision_cfg() -> dict:
+        try:
+            from vision.vision_client import load_runtime_config
+            return dict(load_runtime_config().get("cam1") or {})
+        except Exception:  # noqa: BLE001 — 설정을 못 읽어도 기본값으로 켠다
+            return {}
+
+    def note(self, msg: str) -> None:
+        line = {"t": datetime.now().strftime("%H:%M:%S"), "msg": msg}
+        self.log.appendleft(line)
+        print(f"{line['t']} {msg}", flush=True)
+
+    # ── Pi 상태는 따로 읽어 둔다 (화면 요청이 Pi 응답을 기다리지 않게) ─────
+    def _poll_pi(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.pi_status = self.pi.status()
+                if self.pi_error:
+                    self.note("Pi 팀 패널 다시 연결됨")
+                self.pi_error = ""
+            except Exception as e:  # noqa: BLE001
+                if not self.pi_error:
+                    self.note(f"Pi 팀 패널 연결 안 됨: {e}")
+                self.pi_error = str(e)
+                self.pi_status = {}
+            self._stop.wait(PI_POLL_SEC)
+
+    # ── 로그인 ──────────────────────────────────────────────────────────
+    def login(self, key: str) -> str:
+        now = time.time()
+        if now < self.fail["until"]:
+            raise PermissionError(f"여러 번 틀려서 잠시 막혔습니다. {int(self.fail['until'] - now) + 1}초 뒤 다시 시도해 주세요")
+        if not hmac.compare_digest(str(key or "").encode(), REG_KEY.encode()):
+            self.fail["n"] += 1
+            if self.fail["n"] >= LOGIN_MAX_FAIL:
+                self.fail = {"n": 0, "until": now + LOGIN_LOCK_SEC}
+            raise PermissionError("등록키가 맞지 않습니다. 로봇 키트 상자에 적힌 4자리 숫자를 확인해 주세요")
+        self.fail = {"n": 0, "until": 0.0}
+        token = secrets.token_urlsafe(24)
+        self.sessions[token] = now + SESSION_HOURS * 3600
+        self.note("로그인")
+        return token
+
+    def valid(self, token: str | None) -> bool:
+        exp = self.sessions.get(token or "")
+        if exp and exp > time.time():
+            return True
+        self.sessions.pop(token or "", None)
+        return False
+
+    # ── 화면 상태 한 번에 ───────────────────────────────────────────────
+    def state(self) -> dict:
+        reg = self.store.snapshot()
+        names = {t["id"]: t for t in reg["targets"]}
+        st = self.pi_status or {}
+        joints = st.get("arm", {}).get("joints") or []
+        return {
+            "registry": reg,
+            "vision": self.vision.recognition(names),
+            "pi": {"ok": not self.pi_error, "error": self.pi_error, "fake": getattr(self.pi, "base", "") == "fake",
+                   "belt": st.get("belt", {}), "sim": st.get("sim", {}),
+                   "arm_connected": bool(st.get("arm", {}).get("connected")),
+                   "joints_online": sum(1 for j in joints if j.get("online")), "joints": len(joints),
+                   "torque_on": _torque_state(joints)},
+            "run": self.runner.snapshot(),
+            "last_apply": self.last_apply,
+            "log": list(self.log)[:40],
+            "dev": self.dev,
+            "now": time.time(),
+        }
+
+    def load_rgb(self, tid: str, file: str):
+        import cv2
+        import numpy as np
+        buf = np.frombuffer(self.store.image_path(tid, file).read_bytes(), dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError("사진을 읽지 못했습니다")
+        # 크기를 바꾸지 않는다: 촬영 사진은 비전이 실시간으로 보는 '판별 구역' 크기 그대로라야 같은 특징이 나온다
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def apply(self) -> str:
+        if not self.apply_lock.acquire(blocking=False):
+            raise RuntimeError("이미 반영 중입니다")
+        try:
+            reg = self.store.snapshot()
+            if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
+                self.vision.clear()
+                self.store.mark_applied(reg["rev"])
+                self.last_apply = None
+                self.note("비전 기억 비움 (사진이 있는 타겟 컵이 없음)")
+                return "등록한 컵이 없어 비전 기억을 비웠습니다"
+            res = self.vision.apply(reg["targets"], self.load_rgb)
+            self.store.mark_applied(reg["rev"])
+            self.last_apply = {**res, "t": time.time()}
+            bad = [r for r in res["report"] if r.get("error") or not r["used"]]
+            self.note(f"비전에 반영: 기억 {res['slots']}개 ({res['sec']}초)" + (f", 확인 필요 {len(bad)}건" if bad else ""))
+            return "등록한 내용을 비전에 반영했습니다" + (f" (사진에서 물체를 못 찾은 항목 {len(bad)}개)" if bad else "")
+        finally:
+            self.apply_lock.release()
+
+    # ── 명령 ────────────────────────────────────────────────────────────
+    def post(self, path: str, body: dict, raw: bytes, query: dict) -> dict:
+        s = self.store
+        if path == "/api/onboarded":
+            s.set_onboarded(bool(body.get("done", True)))
+            return {"msg": "ok"}
+        if path == "/api/targets":
+            t = s.create(body.get("name", ""), body.get("kind", "target"))
+            self.note(f"{'타겟 컵' if t['kind'] == 'target' else '기타 쓰레기'} 추가: {t['name']}")
+            return {"msg": f"'{t['name']}' 을(를) 만들었습니다", "target": t}
+        m = re.fullmatch(r"/api/targets/([0-9a-z]+)/(rename|delete|capture|upload)", path)
+        if m:
+            tid, act = m.groups()
+            if act == "rename":
+                old = s.get(tid)["name"]
+                t = s.rename(tid, body.get("name", ""))
+                self.note(f"이름 바꿈: {old} → {t['name']}")
+                return {"msg": "이름을 바꿨습니다"}
+            if act == "delete":
+                name = s.get(tid)["name"]
+                s.delete(tid)
+                self.note(f"삭제: {name}")
+                if not any(t["kind"] == "target" and t["images"] for t in s.snapshot()["targets"]):
+                    self.apply()         # 마지막 컵을 지우면 바로 비전 기억도 비운다
+                return {"msg": f"'{name}' 을(를) 삭제했습니다"}
+            lid = _lid(body.get("lid") if act == "capture" else query.get("lid"))
+            if act == "capture":
+                img = s.add_image(tid, self.vision.raw_jpeg(), lid)
+            else:
+                if len(raw) > UPLOAD_MAX:
+                    raise StoreError("사진이 너무 큽니다 (4MB 이하)")
+                img = s.add_image(tid, raw, lid)
+            return {"msg": "사진을 추가했습니다", "image": img}
+        m = re.fullmatch(r"/api/targets/([0-9a-z]+)/images/([0-9a-f]+\.jpg)/(delete|lid)", path)
+        if m:
+            tid, file, act = m.groups()
+            if act == "delete":
+                s.delete_image(tid, file)
+                return {"msg": "사진을 지웠습니다"}
+            s.set_image_lid(tid, file, _lid(body.get("lid")))
+            return {"msg": "바꿨습니다"}
+        if path == "/api/apply":
+            return {"msg": self.apply()}
+        if path == "/api/run/start":
+            return {"msg": self.runner.start()}
+        if path == "/api/run/stop":
+            return {"msg": self.runner.stop()}
+        if path == "/api/run/inject":
+            if not self.dev:
+                raise PermissionError("시험 모드에서만 쓸 수 있습니다")
+            return {"msg": self.runner.inject(body.get("what", ""))}
+        if path == "/api/belt":
+            if self.runner.snapshot()["mode"] == "running":
+                raise RuntimeError("자동 운전 중에는 벨트를 따로 움직일 수 없습니다. 먼저 정지해 주세요")
+            msg = self.pi.belt_on() if body.get("on") else self.pi.belt_off()
+            self.note(msg)
+            return {"msg": msg}
+        if path == "/api/torque":
+            if self.runner.snapshot()["mode"] == "running":
+                raise RuntimeError("자동 운전 중에는 토크를 바꿀 수 없습니다. 먼저 정지해 주세요")
+            msg = self.pi.torque(bool(body.get("on")), "all")
+            self.note(msg)
+            return {"msg": "로봇팔 토크를 " + ("켰습니다" if body.get("on") else "껐습니다")}
+        if path == "/api/roi":
+            roi = body.get("roi")
+            if roi is not None:
+                roi = [min(1.0, max(0.0, float(v))) for v in roi][:4]
+                if len(roi) != 4 or roi[2] - roi[0] < 0.05 or roi[3] - roi[1] < 0.05:
+                    raise ValueError("판별 구역이 너무 작습니다. 다시 그려 주세요")
+            self.vision.set_roi(roi)
+            self.note("판별 구역 " + ("해제 (화면 전체)" if roi is None else "다시 지정"))
+            return {"msg": "판별 구역을 저장했습니다. 컵 사진을 다시 찍어야 할 수 있습니다" if roi else "판별 구역을 풀었습니다 (화면 전체)"}
+        if path == "/api/camera":
+            self.vision.switch_camera(int(body.get("index", 0)))
+            self.note(f"카메라 {body.get('index')}번으로 바꿈")
+            return {"msg": "카메라를 바꿨습니다"}
+        raise LookupError("없는 주소")
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        try:
+            if self.runner.snapshot()["mode"] == "running":
+                self.runner.stop("콘솔 종료")
+            elif not self.pi_error:          # Pi 가 이미 연결 안 된 상태면 응답을 기다리지 않고 바로 끝낸다
+                self.pi.belt_off()
+        except Exception as e:  # noqa: BLE001
+            print(f"끝내기: 벨트 끄기 실패 {e}")
+        self.vision.close()
+
+
+def _torque_state(joints: list) -> bool | None:
+    """모든 관절 토크가 켜져 있으면 True, 모두 꺼져 있으면 False, 섞여 있거나 모르면 None"""
+    vals = [j.get("torque_enabled", j.get("torque")) for j in joints if j.get("online")]
+    if not vals or any(v is None for v in vals):
+        return None
+    return True if all(vals) else False if not any(vals) else None
+
+
+def _lid(v):
+    if v in (True, "1", "true", 1):
+        return True
+    if v in (False, "0", "false", 0):
+        return False
+    return None
+
+
+def make_handler(con: Console):
+    page_path = HERE / "index.html"
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _token(self) -> str | None:
+            c = SimpleCookie(self.headers.get("Cookie") or "")
+            return c["cgb_session"].value if "cgb_session" in c else None
+
+        def _send(self, code: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, data: dict, headers: dict | None = None) -> None:
+            self._send(code, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", headers)
+
+        def do_GET(self):
+            path, _, qs = self.path.partition("?")
+            if path in ("/", "/index.html"):
+                return self._send(200, page_path.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/session":
+                return self._json(200, {"logged_in": con.valid(self._token()),
+                                        "onboarded": con.store.data["onboarded"]})
+            if not con.valid(self._token()):
+                return self._json(401, {"ok": False, "msg": "로그인이 필요합니다"})
+            if path == "/api/state":
+                return self._json(200, con.state())
+            if path == "/api/stream":
+                return self._stream()
+            m = re.fullmatch(r"/api/img/([0-9a-z]+)/([0-9a-f]+\.jpg)", path)
+            if m:
+                try:
+                    data = con.store.image_path(*m.groups()).read_bytes()
+                except (OSError, StoreError):
+                    return self._json(404, {"ok": False, "msg": "사진 없음"})
+                return self._send(200, data, "image/jpeg", {"Cache-Control": "max-age=86400"})
+            return self._json(404, {"ok": False, "msg": "없는 주소"})
+
+        def _stream(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while not con._stop.is_set():
+                    # 카메라 전체 화면을 보내고, 판별 구역·박스·이름은 화면(index.html)이 그린다
+                    jpg = con.vision.full_jpeg()
+                    if jpg:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                    time.sleep(1 / STREAM_FPS)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def do_POST(self):
+            path, _, qs = self.path.partition("?")
+            query = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            if path == "/api/login":
+                try:
+                    token = con.login(json.loads(raw or b"{}").get("key", ""))
+                except PermissionError as e:
+                    return self._json(401, {"ok": False, "msg": str(e)})
+                cookie = f"cgb_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_HOURS * 3600}"
+                return self._json(200, {"ok": True, "onboarded": con.store.data["onboarded"]},
+                                  {"Set-Cookie": cookie})
+            if path == "/api/logout":
+                con.sessions.pop(self._token() or "", None)
+                con.note("로그아웃")
+                return self._json(200, {"ok": True}, {"Set-Cookie": "cgb_session=; Path=/; Max-Age=0"})
+            if not con.valid(self._token()):
+                return self._json(401, {"ok": False, "msg": "로그인이 필요합니다"})
+            try:
+                ctype = self.headers.get("Content-Type", "")
+                body = json.loads(raw or b"{}") if "json" in ctype or not raw else {}
+                return self._json(200, {"ok": True, **con.post(path, body, raw, query)})
+            except LookupError as e:
+                return self._json(404, {"ok": False, "msg": str(e)})
+            except (StoreError, PiError, RuntimeError, ValueError, PermissionError) as e:
+                con.note(f"실패: {e}")
+                return self._json(400, {"ok": False, "msg": str(e)})
+
+    return H
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="CGB 분리수거 로봇 콘솔")
+    ap.add_argument("--fake", action="store_true", help="카메라·Pi 모두 가상")
+    ap.add_argument("--cam", default="real", choices=["real", "fake"], help="CAM 1 만 가상으로")
+    ap.add_argument("--camera", type=int, default=None, help="CAM 1 카메라 번호 (기본 vision/config.yaml)")
+    ap.add_argument("--pi", default="", help="Pi 주소 host[:port] 또는 fake (기본 interfaces 주소)")
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 와이파이의 다른 기기에서도 열기")
+    ap.add_argument("--port", type=int, default=HTTP_PORT)
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args(argv)
+
+    con = Console(args)
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(con))
+    srv.daemon_threads = True
+    url = f"http://127.0.0.1:{args.port}/"
+    print(f"콘솔: {url}   (끝내려면 Ctrl+C)", flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+
+    def _term(_s, _f):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        con.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
