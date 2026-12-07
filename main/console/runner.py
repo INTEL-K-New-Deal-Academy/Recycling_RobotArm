@@ -1,7 +1,11 @@
-"""자동 운전: 벨트 출발 → CAM 1 이 등록 컵을 보면 벨트 정지 → 팔이 정해 둔 자세를 차례로 → 벨트 다시 출발.
+"""자동 운전: 벨트 출발 → CAM 1 이 등록 컵을 보면 벨트 정지 → 팔이 티칭한 동작으로 분리 → 벨트 다시 출발.
 
-팔 동작은 지금 팀이 만들어 둔 자세 한 벌(panel/sim_sequence.json, Pi 패널 '전체 흐름 시뮬레이션')을
-Pi 패널 /api/sim 으로 한 단계씩 보낸다. 로봇팔캠 확인·재시도(docs/usecase.puml)는 아직 넣지 않았다.
+팔 동작은 Pi 의 팔 시험 패널(arm/arm_ui.py, :8001)에 단계 이름(pick → lid → pour → drop)만 보내 실행한다.
+자세·자세별 속도·전체 속도·그리퍼 힘·대기 시간은 모두 팔 시험 패널에 티칭·저장된 값 그대로다 (#108).
+벨트 순서는 팔 시험 패널의 「비전 자동 실행」과 같다:
+  - 등록 컵 확정 → 벨트를 조금 더 돌린 뒤(팔 시험 패널 자동 실행의 delay 값) 끄기 → 팔 실행
+  - 컵을 집으면(pick 끝) 벨트를 다시 켜고, 팔이 처리하는 동안 다음 컵이 오면 벨트를 끄고 기다리게 한다
+로봇팔캠 확인·재시도(docs/usecase.puml)는 아직 넣지 않았다.
 """
 from __future__ import annotations
 
@@ -10,28 +14,13 @@ import time
 from collections import deque
 from datetime import datetime
 
-# ── 실측해서 바꿀 값 (CLAUDE.md 4.2) ─────────────────────────────────────
-ARM_SPEED = 60              # Pi 패널 시뮬레이션 속도 (60 느리게 / 200 보통). 처음 시험은 느리게 (CLAUDE.md 4.3)
-BELT_SETTLE_SEC = 0.6       # 벨트를 멈춘 뒤 컵이 멈출 때까지 기다리는 시간  # TODO: 실기 확인 필요
-STEP_TIMEOUT_SEC = 30.0     # 한 자세가 이 시간 안에 끝나지 않으면 멈추고 알림
+from main.console.pi_link import GRIPPER_ID, POSE_KO, STEP_KO, moves_since_start, run_label
+
+# ── 콘솔 쪽 값 (팔 동작 값은 여기 두지 않는다 — 팔 시험 패널에 있다) ─────────
+BELT_DELAY_DEFAULT = 0.3      # 팔 시험 패널 자동 실행 delay 를 못 읽었을 때만 (2026-12-07 0.8 → 0.3)
+IGNORE_AFTER_PICK_SEC = 1.5   # 컵을 집은 직후 들고 있는 컵을 새 컵으로 착각하지 않게 (arm_ui 와 같음)  # TODO: 실기 확인 필요
+STEP_TIMEOUT_SEC = 90.0       # 단계 하나(pick 등)가 이 시간 안에 끝나지 않으면 멈추고 알림
 POLL_SEC = 0.2
-# sim_sequence.json 단계(1~12) → 화면에 보일 동작 이름. 2026-11-30 패널에서 맞춘 12장면 기준
-# TODO: 실기 확인 필요 — 자세가 바뀌면 이 표도 같이 고친다
-STEP_LABELS = {
-    1: ("준비", "준비 자세"),
-    2: ("컵 집기", "컵 쪽으로 내려가기"),
-    3: ("컵 집기", "컵 잡기"),
-    4: ("컵 집기", "컵 들어올리기"),
-    5: ("뚜껑 열기", "걸쇠 쪽으로 돌기"),
-    6: ("뚜껑 열기", "걸쇠에 뚜껑 걸기"),
-    7: ("뚜껑 열기", "뚜껑 열기"),
-    8: ("쏟기", "거름망 통 위로 이동"),
-    9: ("쏟기", "컵 기울여 쏟기"),
-    10: ("버리기", "쓰레기통 위로 이동"),
-    11: ("버리기", "빈 컵 놓기"),
-    12: ("마무리", "대기 자세로 돌아가기"),
-}
-PHASES = ["준비", "컵 집기", "뚜껑 열기", "쏟기", "버리기", "마무리"]
 
 
 class Stopped(Exception):
@@ -39,8 +28,8 @@ class Stopped(Exception):
 
 
 class Runner:
-    def __init__(self, pi, vision, store, note):
-        self.pi = pi
+    def __init__(self, arm, vision, store, note):
+        self.arm = arm
         self.vision = vision
         self.store = store
         self.note = note                     # 콘솔 활동 기록에 남기는 함수
@@ -49,18 +38,19 @@ class Runner:
         self._thread: threading.Thread | None = None
         self._inject: str | None = None      # --fake 시험용: 'cup' | 'trash'
         self.history: deque = deque(maxlen=30)
-        self.state = {"mode": "idle", "phase": "", "step": 0, "total": 0, "step_label": "",
+        self.state = {"mode": "idle", "phase": "", "step": 0, "total": 0, "step_label": "", "arm_phase": "",
                       "message": "정지됨", "cups_done": 0, "trash_passed": 0, "started_at": None,
-                      "current": None}
+                      "current": None, "queued": None}
+        self.phases = [STEP_KO["pick"], STEP_KO["lid"], STEP_KO["pour"], STEP_KO["drop"], "마무리"]
         self.last_seq = None
+        self.belt = False
 
     # ── 화면에 보낼 상태 ─────────────────────────────────────────────────
     def snapshot(self) -> dict:
         with self.lock:
             s = dict(self.state)
         s["history"] = list(self.history)
-        s["phases"] = PHASES
-        s["labels"] = {k: v for k, v in STEP_LABELS.items()}
+        s["phases"] = list(self.phases)
         return s
 
     def _set(self, **kw) -> None:
@@ -70,7 +60,9 @@ class Runner:
     # ── 시작 · 정지 ──────────────────────────────────────────────────────
     def start(self) -> str:
         if self._thread and self._thread.is_alive():
-            raise RuntimeError("이미 운전 중입니다")
+            raise RuntimeError("이미 운전 중이거나 로봇팔이 복귀 중입니다")
+        if self.snapshot()["mode"] == "releasing":
+            raise RuntimeError("컵 꺼내기 중입니다 (그리퍼 힘이 빠져 있음). 「컵 꺼냈어요 → 대기 자세로」를 먼저 눌러 주세요")
         reg = self.store.snapshot()
         if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
             raise RuntimeError("먼저 타겟 컵을 등록해 주세요 (1단계)")
@@ -78,17 +70,20 @@ class Runner:
             raise RuntimeError("등록한 컵을 아직 비전에 반영하지 않았습니다. '비전에 반영'을 눌러 주세요")
         if not self.vision.ok:
             raise RuntimeError(self.vision.error or "카메라가 준비되지 않았습니다")
-        st = self.pi.status()                       # 연결 안 되면 PiError
-        if not st.get("arm", {}).get("connected"):
-            raise RuntimeError("로봇팔이 연결되지 않았습니다. 로봇팔 전원과 USB를 확인해 주세요")
+        self.arm.ensure_connected()                 # 연결 안 되면 PiError
+        st = self.arm.status()
+        if st["arm"]["busy"]:
+            raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 다시 시작해 주세요")
+        if not st["steps"]:
+            raise RuntimeError("팔 시험 패널에서 실행할 단계를 읽지 못했습니다")
+        if st["teach"]["missing"]:
+            raise RuntimeError("팔 시험 패널에 아직 티칭하지 않은 자세가 있습니다: " + ", ".join(st["teach"]["missing"]))
+        self.phases = [STEP_KO.get(s, s) for s in st["steps"]] + ["마무리"]
         self._stop.clear()
-        self.pi.torque(True, "all")
-        self.pi.sim_reset()
-        self.pi.belt_on()
         self.last_seq = None
-        self._set(mode="running", phase="waiting", step=0, step_label="", current=None,
-                  started_at=time.time(), message="벨트 가동 중 — 컵을 기다리는 중")
-        self.note("운전 시작: 벨트 출발")
+        self._set(mode="running", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="준비",
+                  current=None, queued=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
+        self.note("운전 시작: 로봇팔 대기 자세로")
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return "운전을 시작했습니다"
@@ -96,22 +91,113 @@ class Runner:
     def stop(self, reason: str = "사용자가 정지") -> str:
         self._stop.set()
         errors = []
-        for fn in (self.pi.belt_off, self.pi.sim_cancel, self.pi.arm_stop):
+        for fn in (self.arm.belt_off, self.arm.arm_stop):
             try:
                 fn()
             except Exception as e:  # noqa: BLE001 — 정지는 끝까지 시도한다
                 errors.append(str(e))
+        self.belt = False
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=3)
-        self._set(mode="idle", phase="", message=f"정지됨 ({reason})")
+        self._set(mode="idle", phase="", queued=None, message=f"정지됨 ({reason})")
         self.note(f"정지: {reason}" + (f" — 일부 명령 실패: {errors[0]}" if errors else ""))
         return "벨트와 로봇팔을 멈췄습니다" + (" (일부 명령 실패, 기록을 확인해 주세요)" if errors else "")
+
+    def release_cup(self) -> str:
+        """정지했는데 컵을 쥐고 있을 때: 벨트 끄기 → 그리퍼만 토크 끄기. 나머지 관절은 그 자리를 잡고 있다.
+        사람이 그리퍼를 손으로 벌려 컵을 꺼낸 뒤 recover()(「대기 자세로」·「안전하게 끄기」)를 누르면
+        그리퍼 토크를 다시 켜고 대기 자세로 간다"""
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("운전·복귀 중입니다. 먼저 정지해 주세요")
+        self.arm.ensure_connected()
+        st = self.arm.status()
+        if st["arm"]["busy"]:
+            raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
+        if not st.get("torque_joint"):
+            # 옛 팔 시험 패널은 joint 를 무시하고 6개 관절 토크를 모두 꺼 팔이 처진다 — 보내지 않는다
+            raise RuntimeError("팔 시험 패널이 그리퍼만 힘 빼기를 지원하지 않는 옛 버전입니다. "
+                               "팔 시험 패널을 새로 켠 뒤 다시 눌러 주세요")
+        try:
+            self.arm.belt_off()
+        except Exception:  # noqa: BLE001
+            pass
+        self.belt = False
+        self.arm.torque(False, GRIPPER_ID)
+        self._set(mode="releasing", phase="", step=0, step_label="", arm_phase="", current=None, queued=None,
+                  message="그리퍼 힘을 뺐습니다. 손으로 그리퍼를 벌려 컵을 꺼낸 뒤 「컵 꺼냈어요 → 대기 자세로」를 눌러 주세요")
+        self.note("컵 꺼내기: 그리퍼만 토크 끔 (나머지 관절은 그 자리 유지)")
+        return "그리퍼 힘을 뺐습니다. 컵을 꺼낸 뒤 「컵 꺼냈어요 → 대기 자세로」를 눌러 주세요"
+
+    def recover(self, torque_off: bool) -> str:
+        """정지·오류 뒤 원상복구: 벨트 끄기 → 티칭한 대기 자세로 → (torque_off 면) 토크 끄기.
+        동작 값은 바꾸지 않는다 — 팔 시험 패널의 대기 자세(home)를 그대로 실행한다.
+        「컵 꺼내기」 뒤라면 그리퍼 토크를 먼저 다시 켠다 (벌린 그 자리에서 잠긴다)"""
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("운전·복귀 중입니다. 먼저 정지해 주세요")
+        self.arm.ensure_connected()
+        if self.snapshot()["mode"] == "releasing":
+            self.arm.torque(True, GRIPPER_ID)
+            self.note("컵 꺼냄: 그리퍼 토크 다시 켬")
+        st = self.arm.status()
+        if st["arm"]["busy"]:
+            raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
+        if "home" in st["teach"]["missing"]:
+            raise RuntimeError("팔 시험 패널에 대기 자세(home)가 티칭돼 있지 않습니다")
+        what = "대기 자세 → 토크 끄기" if torque_off else "대기 자세로"
+        self._stop.clear()
+        self._set(mode="recovering", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="복귀",
+                  current=None, queued=None, message=f"로봇팔을 {what} 옮기는 중" if not torque_off
+                  else "로봇팔을 대기 자세로 옮긴 뒤 토크를 끕니다")
+        self.note(f"원상복구 시작: {what}")
+        self._thread = threading.Thread(target=self._recover, args=(torque_off,), daemon=True)
+        self._thread.start()
+        return "로봇팔을 대기 자세로 옮깁니다" + (" (도착하면 토크를 끕니다)" if torque_off else "")
+
+    def _recover(self, torque_off: bool) -> None:
+        try:
+            try:
+                self.arm.belt_off()
+            except Exception:  # noqa: BLE001 — 벨트는 이미 꺼져 있을 수 있다
+                pass
+            self.belt = False
+            self._run_steps(["home"], [("복귀", "home")], 0)
+            if torque_off:
+                self.arm.torque(False)
+            msg = "대기 자세에서 토크를 껐습니다 — 손으로 움직일 수 있습니다" if torque_off else "대기 자세로 돌아왔습니다"
+            self._set(mode="idle", phase="", step=0, step_label="", arm_phase="", message=msg)
+            self.note("원상복구 끝: " + msg)
+        except Stopped:
+            pass
+        except Exception as e:  # noqa: BLE001
+            self._set(mode="error", phase="", message=f"원상복구를 끝내지 못했습니다: {e}")
+            self.note(f"원상복구 실패: {e}")
 
     def inject(self, what: str) -> str:
         if what not in ("cup", "trash"):
             raise ValueError("cup 또는 trash")
         self._inject = what
         return f"가상 {'컵' if what == 'cup' else '기타 쓰레기'} 도착"
+
+    # ── 벨트 ─────────────────────────────────────────────────────────────
+    def _belt(self, on: bool, why: str) -> None:
+        if self.belt == on:
+            return
+        (self.arm.belt_on if on else self.arm.belt_off)()
+        self.belt = on
+        self.note(f"벨트 {'출발' if on else '정지'} — {why}")
+
+    def _belt_delay(self) -> float:
+        d = self.arm.status()["teach"].get("belt_delay")
+        try:
+            return max(0.0, min(5.0, float(d)))
+        except (TypeError, ValueError):
+            return BELT_DELAY_DEFAULT
+
+    def _stop_belt_for_cup(self, ev: dict) -> None:
+        """새 컵: 벨트가 돌고 있으면 팔 시험 패널과 같은 시간만큼 더 돌린 뒤 끈다"""
+        if self.belt:
+            self._wait(self._belt_delay())
+        self._belt(False, f"'{ev['label']}' 도착")
 
     # ── 운전 반복 ────────────────────────────────────────────────────────
     def _wait(self, sec: float) -> None:
@@ -120,26 +206,39 @@ class Runner:
 
     def _loop(self) -> None:
         try:
+            self._run_steps(["home"], [("준비", "home")], 0)       # 티칭한 대기 자세에서 출발
+            self._belt(True, "컵 받기")
+            self._set(phase="waiting", step=0, step_label="", arm_phase="", message="벨트 가동 중 — 컵을 기다리는 중")
+            pending = None
             while not self._stop.is_set():
-                ev = self._next_event()
+                ev = pending or self._next_event()
+                pending = None
                 if ev and ev["kind"] == "target":
-                    self._handle_cup(ev)
+                    if self.belt:
+                        self._stop_belt_for_cup(ev)
+                    pending = self._handle_cup(ev)
+                    if pending is None:
+                        self._belt(True, "다음 컵 받기")
                 elif ev and ev["kind"] == "other":
-                    with self.lock:
-                        self.state["trash_passed"] += 1
-                    self.history.appendleft({"t": time.time(), "name": ev["label"], "kind": "other",
-                                             "result": "통과"})
-                    self.note(f"기타 쓰레기 통과: {ev['label']}")
+                    self._count_other(ev)
+                    self._belt(True, "기타 쓰레기 통과")
                 self._wait(POLL_SEC)
         except Stopped:
             pass
         except Exception as e:  # noqa: BLE001 — 멈추고 작업자에게 알린다
             try:
-                self.pi.belt_off()
+                self.arm.belt_off()
             except Exception:  # noqa: BLE001
                 pass
-            self._set(mode="error", phase="", message=f"문제가 생겨 멈췄습니다: {e}")
+            self.belt = False
+            self._set(mode="error", phase="", queued=None, message=f"문제가 생겨 멈췄습니다: {e}")
             self.note(f"운전 중 오류로 정지: {e}")
+
+    def _count_other(self, ev: dict) -> None:
+        with self.lock:
+            self.state["trash_passed"] += 1
+        self.history.appendleft({"t": time.time(), "name": ev["label"], "kind": "other", "result": "통과"})
+        self.note(f"기타 쓰레기 통과: {ev['label']}")
 
     def _next_event(self) -> dict | None:
         if self._inject:
@@ -164,42 +263,80 @@ class Runner:
             return {"kind": "other", "label": rec["label"], "seq": cup.get("seq")}
         return None
 
-    def _handle_cup(self, ev: dict) -> None:
-        self.pi.belt_off()
-        self.note(f"등록 컵 도착: {ev['label']} → 벨트 정지")
-        self._set(phase="arm", current=ev["label"], message=f"'{ev['label']}' 분리수거 중")
-        self._wait(BELT_SETTLE_SEC)
-        total = self.pi.status().get("sim", {}).get("total") or len(STEP_LABELS)
+    def _handle_cup(self, ev: dict) -> dict | None:
+        """컵 하나 처리. 처리하는 동안 다음 등록 컵이 오면 그 이벤트를 돌려준다 (벨트는 꺼 둔 채)"""
+        st = self.arm.status()
+        steps = st["steps"]
+        plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
+        self.note(f"등록 컵 도착: {ev['label']} → 분리수거 ({' → '.join(steps)})")
+        self._set(phase="arm", current=ev["label"], total=len(plan), queued=None,
+                  message=f"'{ev['label']}' 분리수거 중")
         t0 = time.time()
-        for i in range(1, total + 1):
-            phase, label = STEP_LABELS.get(i, ("동작", f"{i}단계"))
-            self._set(step=i, total=total, step_label=label, arm_phase=phase)
-            self.pi.sim_step(1, ARM_SPEED)
-            deadline = time.time() + STEP_TIMEOUT_SEC
-            while True:
-                self._wait(POLL_SEC)
-                st = self.pi.status()
-                sim = st.get("sim", {})
-                if not sim.get("running") and sim.get("step") == i:
-                    # Pi 패널은 이동이 실패해도 running 을 내린다 → 토크가 풀린 관절이 있으면 실패로 본다
-                    # (예: 그리퍼가 컵을 세게 쥐어 과부하 보호로 토크가 꺼짐, 2026-12-07 실물 시험)
-                    off = [j.get("name", j.get("id")) for j in st.get("arm", {}).get("joints", [])
-                           if j.get("online") and j.get("torque_enabled") is False]
-                    if off:
-                        raise RuntimeError(f"'{label}' 중 토크가 꺼진 관절이 있습니다 ({', '.join(map(str, off))}). "
-                                           "팔을 확인한 뒤 다시 시작해 주세요")
-                    break
-                if time.time() > deadline:
-                    raise RuntimeError(f"'{label}' 동작이 {STEP_TIMEOUT_SEC:.0f}초 안에 끝나지 않았습니다")
-        self.pi.sim_reset()
+        done = 0
+        watch = {"picked_at": None, "next": None}
+        for s in steps:
+            run = [s] + (["home"] if s == "drop" else [])
+            n = len(st["step_poses"].get(s, [])) + (1 if s == "drop" else 0)
+            self._run_steps(run, plan[done:done + n], done, watch)
+            done += n
+            if s == "pick":
+                watch["picked_at"] = time.time()
+                if watch["next"] is None:
+                    self._belt(True, "컵을 집음, 다음 컵 받기")
         with self.lock:
             self.state["cups_done"] += 1
         self.history.appendleft({"t": time.time(), "name": ev["label"], "kind": "target",
                                  "result": "분리수거 완료", "sec": round(time.time() - t0, 1)})
-        self.note(f"분리수거 완료: {ev['label']} ({time.time() - t0:.0f}초) → 벨트 출발")
-        self.pi.belt_on()
-        self._set(phase="waiting", step=0, step_label="", arm_phase="", current=None,
+        self.note(f"분리수거 완료: {ev['label']} ({time.time() - t0:.0f}초)")
+        self._set(phase="waiting", step=0, step_label="", arm_phase="", current=None, queued=None,
                   message="벨트 가동 중 — 다음 컵을 기다리는 중")
+        return watch["next"]
+
+    def _run_steps(self, run: list[str], plan: list[tuple[str, str]], offset: int, watch: dict | None = None) -> None:
+        """팔 시험 패널에 단계 실행을 보내고 끝날 때까지 진행을 화면에 옮긴다"""
+        label = run_label(run)
+        self.arm.run(run)
+        deadline = time.time() + STEP_TIMEOUT_SEC
+        while True:
+            self._wait(POLL_SEC)
+            st = self.arm.status()
+            k = min(max(moves_since_start(st["log"], label), 1), len(plan)) if plan else 0
+            if plan:
+                phase, pose = plan[k - 1]
+                self._set(step=offset + k, step_label=POSE_KO.get(pose, pose), arm_phase=phase)
+            if watch is not None:
+                self._watch_next(watch)
+            if not st["arm"]["busy"]:
+                break
+            if time.time() > deadline:
+                self.arm.arm_stop()
+                raise RuntimeError(f"'{label}' 동작이 {STEP_TIMEOUT_SEC:.0f}초 안에 끝나지 않았습니다")
+        end = (st.get("last_run") or {}).get("end", "끝")
+        if end != "끝":
+            raise RuntimeError(f"로봇팔이 '{label}' 을(를) 끝까지 하지 못했습니다 ({end}). 팔·컵을 확인한 뒤 다시 시작해 주세요")
+        # 그리퍼 과부하 보호 등으로 토크가 풀린 관절이 있으면 실패로 본다 (2026-12-07 실물 시험)
+        off = [j.get("name") or j.get("id") for j in st["arm"]["joints"]
+               if j.get("online") and j.get("torque_enabled") is False]
+        if off:
+            raise RuntimeError(f"'{label}' 뒤 토크가 꺼진 관절이 있습니다 ({', '.join(map(str, off))}). "
+                               "팔을 확인한 뒤 다시 시작해 주세요")
+
+    def _watch_next(self, watch: dict) -> None:
+        """팔이 컵을 처리하는 동안 다음 컵이 오면 벨트를 세워 둔다 (컵을 집은 뒤에만)"""
+        if watch["picked_at"] is None or watch["next"] is not None:
+            return
+        if time.time() - watch["picked_at"] < IGNORE_AFTER_PICK_SEC:
+            return
+        ev = self._next_event()
+        if ev is None:
+            return
+        if ev["kind"] == "other":
+            self._count_other(ev)
+            return
+        self._stop_belt_for_cup(ev)
+        watch["next"] = ev
+        self._set(queued=ev["label"])
+        self.note(f"다음 컵 대기: {ev['label']}")
 
 
 def stamp() -> str:

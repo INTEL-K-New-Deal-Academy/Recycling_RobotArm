@@ -229,6 +229,7 @@ class ArmUI:
             "joints": [{"id": s, "name": JOINT_KO[s], "deg": angles.get(s), "torque": torque.get(s),
                         "load": load.get(s), "temp": temp.get(s)} for s in JOINT_IDS],
             "gripper_pct": grip, "gripper_cfg": self.cfg["gripper"],
+            "torque_joint": True,   # torque 명령이 joint(관절 하나)를 받는다 — 콘솔 「컵 꺼내기」가 이 표시를 보고 쓴다 (#108)
             "poses": poses, "step_poses": {s: STEP_POSES[s] for s in RUN_STEPS},
             "log": list(self.logs),
             "last_run": self.last_run, "jog_steps": JOG_STEPS,
@@ -282,6 +283,12 @@ class ArmUI:
             return self._follow()
         if name == "torque":
             on = bool(body.get("on"))
+            joint = body.get("joint")       # 없으면 6개 모두. 6 = 그리퍼만 (사용자 콘솔 「컵 꺼내기」, #108)
+            if joint not in (None, "all"):
+                joint = int(joint)
+                self.bot.torque(on, joint)
+                self.note(f"{JOINT_KO.get(joint, joint)} 토크 {'켬' if on else '끔'}")
+                return "ok"
             self.bot.torque(on)
             self.note("토크 켬 (지금 자세 그대로 잠금)" if on else "토크 끔 — 팔을 손으로 받쳐 주세요")
             return "ok"
@@ -806,7 +813,7 @@ import urllib.request as _urlreq
 
 AUTO_FILE = Path(R.POSES_FILE).parent / "auto_vision.json"      # 마지막에 쓴 비전 주소·지연 (재시작해도 남음)
 AUTO_DEFAULT = {"url": "http://192.168.0.61:8765/cup",         # 2026-12-04 승준 님 노트북 CAM 1. IP 는 바뀔 수 있음
-                "delay": 0.8}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기, 벨트 끝까지)
+                "delay": 0.3}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기 0.8 → 2026-12-07 C 요청 0.3)
 AUTO_POLL_SEC = 0.2
 AUTO_MAX_AGE_SEC = 1.5            # 비전 결과가 이보다 오래되면 판단하지 않음 (vision_client 와 같은 기준)
 AUTO_MAX_VISION_ERRORS = 10       # 연속 이만큼(약 2초) 비전이 응답 없으면 멈춤

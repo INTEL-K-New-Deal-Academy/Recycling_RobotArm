@@ -1,12 +1,13 @@
 """CGB 분리수거 로봇 콘솔 — 처음 쓰는 사람도 한 화면에서 컵 등록·벨트·로봇팔을 다루는 웹 패널.
 
-    python -m main.console                       # 실물: CAM 1(vision/config.yaml), Pi 팀 패널(interfaces 주소)
+    python -m main.console                       # 실물: CAM 1(vision/config.yaml), Pi 팔 시험 패널(:8001, interfaces 주소)
     python -m main.console --fake                # 카메라·Pi 없이 화면과 흐름만 확인
-    python -m main.console --pi fake             # 카메라는 실물, Pi 만 가상
+    python -m main.console --arm fake            # 카메라는 실물, 팔·벨트만 가상
     브라우저: http://127.0.0.1:8080   등록키 기본 0000 (환경변수 CONSOLE_KEY 로 바꿈)
 
-노트북(제어 PC)에서 실행한다. 벨트·팔은 Pi 팀 패널에 HTTP 로만 명령한다 (interfaces/README).
-끝낼 때(Ctrl+C): 벨트 끄기 → 팔 그 자리에서 멈춤. 대기 자세 → 토크 끄기는 Pi 팀 패널을 끌 때 패널이 한다.
+노트북(제어 PC)에서 실행한다. 팔·벨트는 Pi 의 팔 시험 패널(arm/arm_ui.py, :8001)에 HTTP 로만 명령한다.
+팔 동작(자세·자세별 속도·그리퍼 힘)은 팔 시험 패널에 티칭한 값 그대로 쓰고, 이 콘솔에서는 바꿀 수 없다 (#108).
+끝낼 때(Ctrl+C): 벨트 끄기 → 팔 그 자리에서 멈춤. 토크 끄기·팔 놓기는 화면의 「토크 끄기」나 팔 시험 패널에서 한다.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from main.console.pi_link import PiError, make_pi  # noqa: E402
+from main.console.pi_link import PiError, make_arm  # noqa: E402
 from main.console.runner import Runner  # noqa: E402
 from main.console.store import Store, StoreError  # noqa: E402
 from main.console.vision_link import VisionLink  # noqa: E402
@@ -64,18 +65,18 @@ class Console:
         reg = self.store.snapshot()
         if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
             self.vision.clear()          # 남아 있던 기억 파일이 지운 대상을 알아보지 않게
-        self.pi = make_pi("fake" if args.fake else args.pi)
+        self.pi = make_arm("fake" if args.fake else args.arm)
         self.pi_status: dict = {}
         self.pi_error = ""
         self.runner = Runner(self.pi, self.vision, self.store, self.note)
         self.sessions: dict[str, float] = {}
         self.fail = {"n": 0, "until": 0.0}
-        self.dev = bool(args.fake or args.pi == "fake")
+        self.dev = bool(args.fake or args.arm == "fake")
         self.apply_lock = threading.Lock()
         self.last_apply: dict | None = None
         self._stop = threading.Event()
         threading.Thread(target=self._poll_pi, daemon=True).start()
-        self.note(f"콘솔 시작 (카메라 {'가상' if self.vision.fake else cam}, Pi {getattr(self.pi, 'base', '?')})")
+        self.note(f"콘솔 시작 (카메라 {'가상' if self.vision.fake else cam}, 팔 시험 패널 {getattr(self.pi, 'base', '?')})")
 
     @staticmethod
     def _vision_cfg() -> dict:
@@ -88,7 +89,10 @@ class Console:
     def note(self, msg: str) -> None:
         line = {"t": datetime.now().strftime("%H:%M:%S"), "msg": msg}
         self.log.appendleft(line)
-        print(f"{line['t']} {msg}", flush=True)
+        try:
+            print(f"{line['t']} {msg}", flush=True)
+        except (UnicodeError, OSError):    # Windows 터미널(cp949)에 못 찍는 글자가 있어도 운전은 계속
+            pass
 
     # ── Pi 상태는 따로 읽어 둔다 (화면 요청이 Pi 응답을 기다리지 않게) ─────
     def _poll_pi(self) -> None:
@@ -96,11 +100,11 @@ class Console:
             try:
                 self.pi_status = self.pi.status()
                 if self.pi_error:
-                    self.note("Pi 팀 패널 다시 연결됨")
+                    self.note("팔 시험 패널 다시 연결됨")
                 self.pi_error = ""
             except Exception as e:  # noqa: BLE001
                 if not self.pi_error:
-                    self.note(f"Pi 팀 패널 연결 안 됨: {e}")
+                    self.note(f"팔 시험 패널 연결 안 됨: {e}")
                 self.pi_error = str(e)
                 self.pi_status = {}
             self._stop.wait(PI_POLL_SEC)
@@ -138,8 +142,9 @@ class Console:
             "registry": reg,
             "vision": self.vision.recognition(names),
             "pi": {"ok": not self.pi_error, "error": self.pi_error, "fake": getattr(self.pi, "base", "") == "fake",
-                   "belt": st.get("belt", {}), "sim": st.get("sim", {}),
-                   "arm_connected": bool(st.get("arm", {}).get("connected")),
+                   "belt": st.get("belt", {}), "busy": st.get("arm", {}).get("busy"),
+                   "arm_connected": bool(st.get("arm", {}).get("connected")), "panel": st.get("panel"),
+                   "teach": st.get("teach", {}),
                    "joints_online": sum(1 for j in joints if j.get("online")), "joints": len(joints),
                    "torque_on": _torque_state(joints)},
             "run": self.runner.snapshot(),
@@ -226,20 +231,24 @@ class Console:
             return {"msg": self.runner.start()}
         if path == "/api/run/stop":
             return {"msg": self.runner.stop()}
+        if path == "/api/run/recover":          # 정지 뒤 원상복구 (대기 자세로, torque_off 면 토크까지 끄기)
+            return {"msg": self.runner.recover(bool(body.get("torque_off")))}
+        if path == "/api/run/release":          # 정지 뒤 컵을 쥐고 있을 때: 그리퍼만 힘 빼기
+            return {"msg": self.runner.release_cup()}
         if path == "/api/run/inject":
             if not self.dev:
                 raise PermissionError("시험 모드에서만 쓸 수 있습니다")
             return {"msg": self.runner.inject(body.get("what", ""))}
         if path == "/api/belt":
-            if self.runner.snapshot()["mode"] == "running":
-                raise RuntimeError("자동 운전 중에는 벨트를 따로 움직일 수 없습니다. 먼저 정지해 주세요")
+            if self.runner.snapshot()["mode"] in ("running", "recovering", "releasing"):
+                raise RuntimeError("운전·복귀·컵 꺼내기 중에는 벨트를 따로 움직일 수 없습니다. 끝나거나 정지한 뒤 눌러 주세요")
             msg = self.pi.belt_on() if body.get("on") else self.pi.belt_off()
             self.note(msg)
             return {"msg": msg}
         if path == "/api/torque":
-            if self.runner.snapshot()["mode"] == "running":
-                raise RuntimeError("자동 운전 중에는 토크를 바꿀 수 없습니다. 먼저 정지해 주세요")
-            msg = self.pi.torque(bool(body.get("on")), "all")
+            if self.runner.snapshot()["mode"] in ("running", "recovering", "releasing"):
+                raise RuntimeError("운전·복귀·컵 꺼내기 중에는 토크를 바꿀 수 없습니다. 끝나거나 정지한 뒤 눌러 주세요")
+            msg = self.pi.torque(bool(body.get("on")))
             self.note(msg)
             return {"msg": "로봇팔 토크를 " + ("켰습니다" if body.get("on") else "껐습니다")}
         if path == "/api/roi":
@@ -262,7 +271,7 @@ class Console:
         try:
             if self.runner.snapshot()["mode"] == "running":
                 self.runner.stop("콘솔 종료")
-            elif not self.pi_error:          # Pi 가 이미 연결 안 된 상태면 응답을 기다리지 않고 바로 끝낸다
+            elif not self.pi_error and self.pi_status.get("belt", {}).get("on"):   # 연결 안 됐으면 기다리지 않음
                 self.pi.belt_off()
         except Exception as e:  # noqa: BLE001
             print(f"끝내기: 벨트 끄기 실패 {e}")
@@ -384,7 +393,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fake", action="store_true", help="카메라·Pi 모두 가상")
     ap.add_argument("--cam", default="real", choices=["real", "fake"], help="CAM 1 만 가상으로")
     ap.add_argument("--camera", type=int, default=None, help="CAM 1 카메라 번호 (기본 vision/config.yaml)")
-    ap.add_argument("--pi", default="", help="Pi 주소 host[:port] 또는 fake (기본 interfaces 주소)")
+    ap.add_argument("--arm", "--pi", default="", help="팔 시험 패널 주소 host[:port] 또는 fake (기본 interfaces 주소 :8001)")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 와이파이의 다른 기기에서도 열기")
     ap.add_argument("--port", type=int, default=HTTP_PORT)
     ap.add_argument("--no-browser", action="store_true")
