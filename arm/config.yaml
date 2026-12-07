@@ -2,7 +2,8 @@
 # 숫자 옆 "TODO: 실기 확인 필요" 는 아직 실제 팔로 확인하지 않은 임시값이다.
 
 # 연결 포트. "fake" = 실물 없이 가상 팔로 실행
-# Raspberry Pi 컨테이너는 "/dev/ttyACM0", Windows 는 "COM4" 같은 이름
+# Pi 는 by-id 경로 "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00" (Docker 안 씀).
+# Pi 에서는 팀 패널이 이 포트를 연다 — 다른 프로그램으로 쓰려면 패널을 먼저 끈다. Windows 는 "COM4" 같은 이름
 port: fake            # TODO: 실기 확인 필요
 
 speed:

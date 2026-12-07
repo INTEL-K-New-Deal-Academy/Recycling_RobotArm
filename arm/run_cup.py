@@ -78,7 +78,7 @@ def main(argv=None) -> int:
                         datefmt="%H:%M:%S")
     log = logging.getLogger("arm")
 
-    # docker stop 등 SIGTERM 도 Ctrl+C 와 같게 처리
+    # kill 등 SIGTERM 도 Ctrl+C 와 같게 처리
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     arm = CupArm.from_config(args.port, slow=args.slow)

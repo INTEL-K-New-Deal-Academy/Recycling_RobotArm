@@ -4,7 +4,8 @@
     python teach.py --port COM4 --only pour_tilt   # 자세 하나만 다시 저장
     python teach.py --port COM4 --list       # 저장된 자세 목록
 
-저장 위치: data/poses.json (팀이 같은 값을 쓰도록 Git 에 올린다)
+저장 위치: data/poses.json (아직 Git 에 없음 — #37 티칭을 마친 뒤 팀이 같은 값을 쓰도록 올린다)
+Pi 에서는 팀 패널을 먼저 끄고 by-id 포트로 실행한다 (README.md 사용법 참고)
 그리퍼 값은 자세와 함께 저장되지만, 동작 중에는 config.yaml gripper 값을 쓴다.
 """
 from __future__ import annotations
