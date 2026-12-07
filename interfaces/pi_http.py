@@ -83,6 +83,16 @@ class PiClient:
     def reconnect_arm(self) -> str:
         return self._call(RECONNECT, {})["msg"]
 
+    # 전체 흐름 시뮬레이션 (panel/sim_sequence.json 의 자세를 한 단계씩)
+    def sim_step(self, direction: int = 1, speed: int = 60) -> str:
+        return self._call(SIM, {"action": "step", "dir": direction, "speed": speed})["msg"]
+
+    def sim_reset(self) -> str:
+        return self._call(SIM, {"action": "reset"})["msg"]
+
+    def sim_cancel(self) -> str:
+        return self._call(SIM, {"action": "cancel"})["msg"]
+
 
 def _summary(st: dict) -> str:
     belt, arm = st["belt"], st["arm"]

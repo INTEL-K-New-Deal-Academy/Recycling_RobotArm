@@ -26,7 +26,7 @@
 Pi에서 실행 중인 팀 패널(`panel/panel.py`)에 HTTP로 명령합니다.
 
 - 주소: `http://192.168.0.114:8000` — 바뀌면 환경변수 `PI_HOST`, `PI_PORT`로 덮어씁니다.
-- 코드에서는 [pi_http.py](pi_http.py)의 `PiClient`만 씁니다 (`belt_on()`, `belt_off()`, `arm_stop()`, `torque()`, `status()`).
+- 코드에서는 [pi_http.py](pi_http.py)의 `PiClient`만 씁니다 (`belt_on()`, `belt_off()`, `arm_stop()`, `torque()`, `status()`, 시뮬레이션 `sim_step()`·`sim_reset()`·`sim_cancel()`).
 - 벨트 속도는 고정입니다. 켜기/끄기만 있습니다.
 
 | 방법 | 주소 | 본문 | 하는 일 |
