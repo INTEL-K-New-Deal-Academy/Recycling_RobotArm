@@ -440,6 +440,7 @@ class ArmUI:
                 self.bot.stop()
                 self.note(f"오류로 멈춤: {e}")
             finally:
+                self.cancel.clear()          # 「멈춤」 신호를 풀어 둔다 — 안 그러면 다음 미세 조정·저장 이동이 빈 메시지로 거절됨 (2026-12-07)
                 if record:
                     self.last_run = {"time": started, "steps": " → ".join(steps), "slow": slow, "end": end}
                 self.busy = None
@@ -589,7 +590,22 @@ import importlib.util as _ilu
 
 MOTOR_MIN_SPEED = 20      # 틱/초. 0% 일 때
 MOTOR_MAX_SPEED = 3000    # 틱/초. 100% 일 때. STS3215 무부하 최대 추정  # TODO: 실기 확인 필요
-_SPEED = {"pct": None}    # None 이면 config.yaml 속도 그대로 (재시작하면 None)
+SPEED_FILE = DATA_DIR / "speed.json"   # 전체 속도(%) — 재시작해도 남게 (2026-12-07)
+
+
+def _load_speed_pct():
+    try:
+        v = json.loads(SPEED_FILE.read_text(encoding="utf-8")).get("pct")
+        return None if v is None else max(0, min(100, int(v)))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _save_speed_pct(pct) -> None:
+    SPEED_FILE.write_text(json.dumps({"pct": pct, "time": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+
+
+_SPEED = {"pct": _load_speed_pct()}    # None 이면 config.yaml 속도 그대로. data/speed.json 에 남는다
 _orig_cuparm_init = CupArm.__init__
 
 
@@ -659,10 +675,12 @@ def _cmd_with_speed_belt(self, name, body):
         raw = body.get("pct")
         if raw is None or raw == "config":
             _SPEED["pct"] = None
+            _save_speed_pct(None)
             msg = "로봇팔 속도: 기본(config) 으로 (다음 실행부터)"
         else:
             pct = max(0, min(100, int(raw)))
             _SPEED["pct"] = pct
+            _save_speed_pct(pct)
             msg = f"로봇팔 속도 {pct}% = {_pct_to_ticks(pct)} 틱/초 (다음 실행부터)"
     elif name == "belt_set":
         msg = belt_set(bool(body.get("on")))
@@ -1025,6 +1043,446 @@ def _state_with_auto(self):
 
 ArmUI.state = _state_with_auto
 # ===== 비전 자동 실행 끝 =====
+
+
+# ===== 두 팔 캘리브레이션 (추가, 2026-12-07) =====
+# 리드암 따라하기가 "시작한 순간 대비 움직인 양"이라, 시작 자세가 한계 근처면 바로 한계에 걸리고
+# 관절 방향이 반대면 거꾸로 간다. 그래서 두 팔을 같은 자세(기준 자세)로 한 번 맞춰 기록해 두고,
+# 따라하기는 "기준 자세에서 리드암이 움직인 만큼(같은 각도) 로봇팔도 기준 자세에서 움직인다"로 바꾼다.
+# 로봇팔 가동범위(data/calibration.json min/max)도 이때 다시 잴 수 있다 (자세를 전부 다시 티칭할 때만).
+import shutil as _cal_shutil
+
+LEADER_CAL_FILE = DATA_DIR / "leader_calibration.json"   # 기준 자세·방향 (재시작해도 남음)
+CAL_JOINTS = (1, 2, 3, 4, 5, 6)
+CAL_RANGE_JOINTS = (1, 2, 3, 4)   # 로봇팔 가동범위를 다시 재는 관절. 손목 회전(5)은 한 바퀴 그대로, 그리퍼(6)는 % 값(#72)이 바뀌므로 안 잰다
+CAL_MARGIN = 20                   # 잰 끝에서 이만큼(틱, 약 1.8°) 안쪽까지만 쓴다 — 기계 끝에 대고 밀지 않게
+CAL_MIN_SPAN = 600                # 이보다 좁게 움직였으면(약 53°) 끝까지 안 움직인 것으로 보고 저장하지 않는다
+CAL_MAX_JUMP_TICKS = 340          # 따라하기 시작 때 두 팔 차이가 이보다 크면(약 30°) 거절 — 갑자기 크게 움직이지 않게
+CAL_HZ = 20
+_CAL = {"active": False, "f": {}, "l": {}, "mid": None, "now_f": {}, "now_l": {}}
+
+
+def _tick_deg(t) -> float:
+    return round(t * 360 / 4096, 1)
+
+
+def load_leader_cal():
+    try:
+        d = json.loads(LEADER_CAL_FILE.read_text(encoding="utf-8"))
+        if d.get("follower_mid") and d.get("leader_mid"):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_leader_cal(d: dict) -> None:
+    tmp = LEADER_CAL_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(LEADER_CAL_FILE)
+
+
+def _cal_loop(ui) -> None:
+    try:
+        while _CAL["active"] and not ui.cancel.is_set():
+            f = ui.bot.positions()
+            l = ui.leader.get_all_positions()
+            _CAL["now_f"], _CAL["now_l"] = f, l
+            for side, cur in (("f", f), ("l", l)):
+                for s in CAL_JOINTS:
+                    v = cur.get(s)
+                    if v is None:
+                        continue
+                    lo, hi = _CAL[side].get(s, (v, v))
+                    _CAL[side][s] = (min(lo, v), max(hi, v))
+            time.sleep(1 / CAL_HZ)
+    except Exception as e:
+        ui.note(f"캘리브레이션 읽기 오류로 멈춤: {e}")
+    finally:
+        if _CAL["active"]:
+            _CAL["active"] = False
+            ui.note("=== 캘리브레이션 끝 (저장 안 함) ===")
+        ui.cancel.clear()
+        ui.busy = None
+
+
+def _cal_start(ui) -> str:
+    if ui.bot is None:
+        raise RobotError("팔이 연결돼 있지 않습니다. 위의 「팔 연결」을 먼저 누르세요")
+    if ui.leader is None:
+        raise RobotError("리드암이 연결돼 있지 않습니다")
+    if ui.busy:
+        raise RobotError(f"'{ui.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
+    ui.bot.torque(False)
+    _CAL.update(active=True, f={}, l={}, mid=None, now_f={}, now_l={})
+    ui.cancel.clear()
+    ui.busy = "캘리브레이션"
+    threading.Thread(target=_cal_loop, args=(ui,), daemon=True).start()
+    ui.note("=== 캘리브레이션 시작 — 로봇팔 토크를 껐습니다. 팔을 손으로 받쳐 주세요 ===")
+    return "캘리브레이션 시작"
+
+
+def _cal_mid(ui) -> str:
+    if not _CAL["active"]:
+        raise RobotError("먼저 「캘리브레이션 시작」을 누르세요")
+    f, l = ui.bot.positions(), ui.leader.get_all_positions()
+    miss = [JOINT_KO[s] for s in CAL_JOINTS if f.get(s) is None or l.get(s) is None]
+    if miss:
+        raise RobotError("응답하지 않는 관절이 있습니다: " + ", ".join(miss))
+    _CAL["mid"] = {"f": {s: f[s] for s in CAL_JOINTS}, "l": {s: l[s] for s in CAL_JOINTS}}
+    ui.note("기준 자세 기록: 두 팔이 지금 같은 자세라고 보고 기준으로 삼습니다")
+    return "기준 자세 기록"
+
+
+def _cal_save(ui, body: dict) -> str:
+    if not _CAL["active"]:
+        raise RobotError("먼저 「캘리브레이션 시작」을 누르세요")
+    if not _CAL["mid"]:
+        raise RobotError("먼저 두 팔을 같은 자세로 맞추고 「기준 자세 기록」을 누르세요")
+    old = load_leader_cal() or {}
+    inv = {str(s): bool((old.get("invert") or {}).get(str(s))) for s in CAL_JOINTS}
+    msgs = []
+    if body.get("ranges"):
+        short = []
+        new = {}
+        for s in CAL_RANGE_JOINTS:
+            lo, hi = _CAL["f"].get(s, (0, 0))
+            if hi - lo < CAL_MIN_SPAN:
+                short.append(f"{JOINT_KO[s]} {_tick_deg(hi - lo)}°")
+            else:
+                new[s] = (lo + CAL_MARGIN, hi - CAL_MARGIN)
+        if short:
+            raise RobotError("로봇팔을 끝까지 움직이지 않은 관절이 있어 저장하지 않았습니다: " + ", ".join(short)
+                             + " — 각 관절을 양쪽 끝까지 천천히 움직인 뒤 다시 저장하세요")
+        cal_file = DATA_DIR / "calibration.json"
+        cal = json.loads(cal_file.read_text(encoding="utf-8"))
+        backup = cal_file.with_name(f"calibration.json.bak-{time.strftime('%m%d-%H%M%S')}")
+        _cal_shutil.copy2(cal_file, backup)
+        for s, (lo, hi) in new.items():
+            cal["joints"][str(s)]["min"], cal["joints"][str(s)]["max"] = int(lo), int(hi)
+            JOINT_LIMITS[s]["min"], JOINT_LIMITS[s]["max"] = int(lo), int(hi)   # 다시 켜지 않아도 바로 쓰게
+        cal["source"] = f"arm_ui 두 팔 캘리브레이션 ({time.strftime('%Y-%m-%d %H:%M')}), 이전: {cal.get('source', '')}"[:300]
+        cal_file.write_text(json.dumps(cal, ensure_ascii=False, indent=2), encoding="utf-8")
+        msgs.append(f"로봇팔 가동범위 저장 (이전 값: {backup.name}) — 저장된 자세는 새 범위 기준이라 다시 티칭하세요")
+    _save_leader_cal({
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "follower_mid": {str(s): v for s, v in _CAL["mid"]["f"].items()},
+        "leader_mid": {str(s): v for s, v in _CAL["mid"]["l"].items()},
+        "leader_range": {str(s): list(v) for s, v in _CAL["l"].items()},
+        "follower_range": {str(s): list(v) for s, v in _CAL["f"].items()},
+        "invert": inv,
+    })
+    msgs.insert(0, "기준 자세 저장 — 이제 따라하기는 이 기준으로 같은 각도를 따라 합니다")
+    _CAL["active"] = False
+    ui.cancel.set()                   # 읽기 반복 끝내기 (끝나면 busy 를 푼다)
+    for m in msgs:
+        ui.note(m)
+    return " / ".join(msgs)
+
+
+def _cal_invert(ui, body: dict) -> str:
+    d = load_leader_cal()
+    if not d:
+        raise RobotError("저장된 기준 자세가 없습니다. 캘리브레이션부터 하세요")
+    s = int(body["joint"])
+    if s not in CAL_JOINTS:
+        raise RobotError(f"관절 번호는 1~6: {s}")
+    d.setdefault("invert", {})[str(s)] = bool(body.get("on"))
+    _save_leader_cal(d)
+    msg = f"{JOINT_KO[s]} 방향 {'반대로' if body.get('on') else '그대로'} (다음 「따라하기 시작」부터)"
+    ui.note(msg)
+    return msg
+
+
+def _cal_goal(cal: dict, now: dict) -> dict:
+    """리드암 지금 위치 → 로봇팔 목표 (기준 자세에서 같은 각도만큼). 그리퍼 제외"""
+    goal = {}
+    for s in FOLLOW_JOINTS:
+        lm, fm, v = cal["leader_mid"].get(str(s)), cal["follower_mid"].get(str(s)), now.get(s)
+        if lm is None or fm is None or v is None:
+            continue
+        d = wrap_delta(v, lm)
+        goal[s] = fm - d if (cal.get("invert") or {}).get(str(s)) else fm + d
+    return goal
+
+
+_orig_follow_cal = ArmUI._follow
+
+
+def _follow_with_cal(self) -> str:
+    cal = load_leader_cal()
+    if not cal:
+        return _orig_follow_cal(self)          # 캘리브레이션 전에는 예전 방식 (시작 순간 대비)
+    if self.leader is None:
+        raise RobotError("리드암이 연결돼 있지 않습니다")
+    l0 = self.leader.get_all_positions()
+    if any(l0.get(s) is None for s in FOLLOW_JOINTS):
+        raise RobotError(f"리드암 관절이 응답하지 않습니다: {l0}")
+    f_now = self.bot.positions()
+    first = _cal_goal(cal, l0)
+    far = [f"{JOINT_KO[s]} {_tick_deg(abs(self.bot._clamp(s, g) - f_now[s]))}°" for s, g in first.items()
+           if f_now.get(s) is not None and abs(self.bot._clamp(s, g) - f_now[s]) > CAL_MAX_JUMP_TICKS]
+    if far:
+        raise RobotError("리드암과 로봇팔 자세가 많이 달라 시작하지 않았습니다: " + ", ".join(far)
+                         + " — 리드암을 로봇팔과 비슷한 자세로 옮긴 뒤 다시 시작하세요")
+    self.bot.torque(True)
+    lim6 = JOINT_LIMITS.get(6)
+    a = position_from_fraction(float(self.cfg["gripper"]["hold"]) / 100, lim6)
+    b = position_from_fraction(GRIP_OPEN_MAX_PCT / 100, lim6)
+    grip_lo, grip_hi = min(a, b), max(a, b)
+    g_inv = bool((cal.get("invert") or {}).get("6"))
+    lg, fg = cal["leader_mid"].get("6"), cal["follower_mid"].get("6")
+    self.cancel.clear()
+    self.busy, self.following = "리드암 따라하기", True
+
+    def loop():
+        self.note("=== 리드암 따라하기 시작 (기준 자세 방식) — 같은 각도로 따라 합니다 ===")
+        limited: set = set()
+        try:
+            while not self.cancel.is_set():
+                t0 = time.time()
+                now = self.leader.get_all_positions()
+                goal = _cal_goal(cal, now)
+                hit = {s for s, g in goal.items() if self.bot._clamp(s, g) != g}
+                if hit - limited:
+                    self.note("한계에 닿아 거기서 멈춤: " + ", ".join(JOINT_KO[s] for s in sorted(hit - limited)))
+                limited = hit
+                if now.get(6) is not None and lg is not None and fg is not None:
+                    d = wrap_delta(now[6], lg)
+                    goal[6] = min(max(fg - d if g_inv else fg + d, grip_lo), grip_hi)
+                self.bot._move_positions(goal, FOLLOW_SPEED)
+                time.sleep(max(0.0, 1 / FOLLOW_HZ - (time.time() - t0)))
+        except Exception as e:
+            self.note(f"따라하기 오류로 멈춤: {e}")
+        finally:
+            self.cancel.clear()
+            self.busy, self.following = None, False
+            self.note("=== 리드암 따라하기 멈춤 — 로봇팔은 그 자리에서 버팁니다 ===")
+
+    threading.Thread(target=loop, daemon=True).start()
+    return "따라하기 시작 (기준 자세 방식)"
+
+
+ArmUI._follow = _follow_with_cal
+
+_orig_cmd_cal = ArmUI.cmd
+
+
+def _cmd_with_cal(self, name, body):
+    if name == "cal_start":
+        return _cal_start(self)
+    if name == "cal_mid":
+        return _cal_mid(self)
+    if name == "cal_save":
+        return _cal_save(self, body or {})
+    if name == "cal_cancel":
+        if _CAL["active"]:
+            _CAL["active"] = False
+            self.cancel.set()
+            self.note("=== 캘리브레이션 취소 (저장 안 함) ===")
+        return "캘리브레이션 취소"
+    if name == "cal_invert":
+        return _cal_invert(self, body or {})
+    if name == "cal_reset":
+        if LEADER_CAL_FILE.exists():
+            LEADER_CAL_FILE.replace(LEADER_CAL_FILE.with_name(f"leader_calibration.json.bak-{time.strftime('%m%d-%H%M%S')}"))
+        self.note("기준 자세 지움 — 따라하기는 예전 방식(시작 순간 대비)으로 돌아갑니다")
+        return "기준 자세 지움"
+    if name == "stop" and _CAL["active"]:
+        _CAL["active"] = False
+    return _orig_cmd_cal(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_cal
+
+_orig_state_cal = ArmUI.state
+
+
+def _state_with_cal(self):
+    d = _orig_state_cal(self)
+    try:
+        cal = load_leader_cal()
+        rows = []
+        mid = _CAL["mid"]
+        inv = (cal or {}).get("invert") or {}
+        for s in CAL_JOINTS:
+            nf, nl = _CAL["now_f"].get(s), _CAL["now_l"].get(s)
+            fr, lr = _CAL["f"].get(s), _CAL["l"].get(s)
+            diff = None
+            if mid and nf is not None and nl is not None:
+                dl = wrap_delta(nl, mid["l"][s])
+                diff = _tick_deg(wrap_delta(nf, mid["f"][s]) - (-dl if inv.get(str(s)) else dl))
+            rows.append({"id": s, "name": JOINT_KO[s],
+                         "f_span": _tick_deg(fr[1] - fr[0]) if fr else None,
+                         "l_span": _tick_deg(lr[1] - lr[0]) if lr else None,
+                         "diff": diff, "range": s in CAL_RANGE_JOINTS, "invert": bool(inv.get(str(s)))})
+        d["calib"] = {"active": _CAL["active"], "mid_set": bool(mid), "saved": bool(cal),
+                      "saved_at": (cal or {}).get("created"), "rows": rows, "min_span": _tick_deg(CAL_MIN_SPAN)}
+    except Exception as e:
+        d["calib"] = {"error": str(e)}
+    return d
+
+
+ArmUI.state = _state_with_cal
+# ===== 두 팔 캘리브레이션 끝 =====
+
+
+# ===== 자세 추가·삭제 (추가, 2026-12-07) =====
+# 단계(pick·lid·pour·drop)마다 지나가는 자세 목록을 화면에서 늘리거나 줄인다. data/step_sequence.json 에 남는다.
+# 그리퍼 동작은 정해진 자세에 붙어 있다: grip_cup 뒤에 잡기, paper_bin 뒤에 놓기, pour_tilt 에서 쏟는 시간만큼 기다림.
+# 그래서 이 네 자세와 home 은 지울 수 없다. 지운 자세의 값은 poses.json 에 그대로 남는다 (다시 추가하면 되살아남).
+import re as _seq_re
+
+SEQ_FILE = DATA_DIR / "step_sequence.json"
+SEQ_STEPS = ("pick", "lid", "pour", "drop")
+SEQ_PROTECTED = {"home", "grip_cup", "pour_tilt", "paper_bin"}
+SEQ_DEFAULT = {s: list(STEP_POSES[s]) for s in SEQ_STEPS}
+_SEQ_NAME = _seq_re.compile(r"^[\w가-힣-]{1,40}$")
+
+
+def _seq_load() -> dict:
+    seq = {s: list(v) for s, v in SEQ_DEFAULT.items()}
+    try:
+        raw = json.loads(SEQ_FILE.read_text(encoding="utf-8"))
+        for s in SEQ_STEPS:
+            if isinstance(raw.get(s), list) and all(isinstance(k, str) for k in raw[s]):
+                seq[s] = raw[s]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return seq
+
+
+def _seq_apply(ui, seq: dict) -> None:
+    """실행·화면이 보는 STEP_POSES 와 자세 이름표(cfg poses)에 반영"""
+    for s in SEQ_STEPS:
+        STEP_POSES[s] = list(seq[s])
+        for k in seq[s]:
+            ui.cfg["poses"].setdefault(k, k)    # 새 자세는 key 와 저장 이름이 같다
+
+
+def _seq_save(ui, seq: dict) -> None:
+    tmp = SEQ_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(seq, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(SEQ_FILE)
+    _seq_apply(ui, seq)
+
+
+def _step_pick(self) -> None:
+    self.grip("open")
+    holding = False
+    for k in STEP_POSES["pick"]:
+        self.go(k, speed=self.speed_carry if holding else None)
+        if k == "grip_cup":
+            self.grip("hold")
+            holding = True
+
+
+def _step_lid(self) -> None:
+    for i, k in enumerate(STEP_POSES["lid"]):
+        self.go(k, speed=self.speed_carry if i == 0 else self.speed_hook)   # 첫 자세까지는 컵 든 속도, 그 뒤는 걸쇠 속도
+    time.sleep(self.cfg["wait"]["lid_drop_sec"])
+
+
+def _step_pour(self) -> None:
+    seq = STEP_POSES["pour"]
+    for k in seq:
+        self.go(k, speed=self.speed_carry)
+        if k == "pour_tilt":
+            time.sleep(self.cfg["wait"]["pour_sec"])
+    if seq and seq[-1] != seq[0]:
+        self.go(seq[0])                         # 처음 자세(pour_ready)로 돌아와 컵을 세운다 (예전과 같음)
+
+
+def _step_drop(self) -> None:
+    for k in STEP_POSES["drop"]:
+        self.go(k)
+        if k == "paper_bin":
+            self.grip("release")
+
+
+for _s, _fn in (("pick", _step_pick), ("lid", _step_lid), ("pour", _step_pour), ("drop", _step_drop)):
+    STEPS[_s] = _fn
+
+_orig_init_seq = ArmUI.__init__
+
+
+def _init_with_seq(self, *a, **k):
+    _orig_init_seq(self, *a, **k)
+    _seq_apply(self, _seq_load())
+
+
+ArmUI.__init__ = _init_with_seq
+
+
+def _seq_cmd(ui, name: str, body: dict) -> str:
+    if ui.busy and not ui.following:
+        raise RobotError(f"'{ui.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
+    seq = _seq_load()
+    if name == "seq_add":
+        key = str(body.get("name") or "").strip()
+        step = str(body.get("step") or "")
+        after = str(body.get("after") or "")
+        if step not in SEQ_STEPS:
+            raise RobotError(f"단계는 {', '.join(SEQ_STEPS)} 중 하나: {step}")
+        if not _SEQ_NAME.match(key):
+            raise RobotError("자세 이름은 글자·숫자·_·- 로 40자까지 (띄어쓰기 안 됨)")
+        if key == "home" or key in seq[step]:
+            raise RobotError(f"'{key}' 는 이미 이 단계에 있습니다")
+        if any(key in seq[s] for s in SEQ_STEPS):
+            raise RobotError(f"'{key}' 는 다른 단계에 이미 있습니다. 다른 이름을 쓰세요")
+        lst = seq[step]
+        pos = lst.index(after) + 1 if after in lst else len(lst)
+        lst.insert(pos, key)
+        _seq_save(ui, seq)
+        where = f"{after} 다음" if after in lst else "맨 끝"
+        msg = f"자세 추가: {step} 단계 {where}에 '{key}' — 이제 「지금 자세 저장」으로 티칭하세요"
+    elif name == "seq_delete":
+        keys = [str(k) for k in (body.get("keys") or [])]
+        if not keys:
+            raise RobotError("지울 자세를 체크하세요")
+        bad = [k for k in keys if k in SEQ_PROTECTED]
+        if bad:
+            raise RobotError(f"{', '.join(bad)} 는 그리퍼·쏟기 동작이 붙어 있어 지울 수 없습니다")
+        gone = []
+        for s in SEQ_STEPS:
+            for k in keys:
+                if k in seq[s]:
+                    seq[s].remove(k)
+                    gone.append(k)
+        if not gone:
+            raise RobotError("목록에 없는 자세입니다")
+        _seq_save(ui, seq)
+        msg = f"자세 삭제: {', '.join(gone)} (값은 poses.json 에 남겨 둠)"
+    else:   # seq_reset
+        _seq_save(ui, {s: list(v) for s, v in SEQ_DEFAULT.items()})
+        msg = "자세 목록을 처음(기본)으로 되돌림"
+    ui.note(msg)
+    return msg
+
+
+_orig_cmd_seq = ArmUI.cmd
+
+
+def _cmd_with_seq(self, name, body):
+    if name in ("seq_add", "seq_delete", "seq_reset"):
+        return _seq_cmd(self, name, body or {})
+    return _orig_cmd_seq(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_seq
+
+_orig_state_seq = ArmUI.state
+
+
+def _state_with_seq(self):
+    d = _orig_state_seq(self)
+    d["seq"] = {"steps": list(SEQ_STEPS), "protected": sorted(SEQ_PROTECTED),
+                "custom": SEQ_FILE.exists(), "lists": {s: STEP_POSES[s] for s in SEQ_STEPS}}
+    return d
+
+
+ArmUI.state = _state_with_seq
+# ===== 자세 추가·삭제 끝 =====
 
 
 def main(argv=None) -> int:
