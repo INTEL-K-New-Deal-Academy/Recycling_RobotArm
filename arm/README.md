@@ -86,6 +86,30 @@ python -m pytest tests -q                  # 시험
 > 실물로 처음 돌릴 때는 물로 시험하고, Pi·배선을 배수통에서 멀리 두세요 (CLAUDE.md 4.3).
 > `safe_stop` 은 토크를 끄므로 팔이 힘이 빠져 내려옵니다. 대기 자세(home)를 팔이 내려와도 안전한 자세로 저장하세요.
 
+### 시험 화면 (`arm_ui.py`, 브라우저 :8001)
+
+`teach.py`·`run_cup.py` 와 같은 일을 브라우저 버튼으로 합니다 (#89, #100, #102).
+
+| 파일 | 내용 |
+|---|---|
+| `arm_ui.py`, `arm_ui.html` | 시험 화면. 화면 파일은 요청마다 다시 읽으므로 화면만 고칠 때는 다시 켤 필요가 없습니다 |
+| `arm-ui.service` | Pi 가 켜질 때 시험 화면을 자동으로 켜는 systemd 서비스 |
+| `restart_ui.sh` | Pi 에서 시험 화면 다시 켜기 (토크가 켜져 있거나 실행 중이면 하지 않음) |
+
+```bash
+python arm_ui.py --port fake --leader fake   # 노트북에서 가상 팔로 화면만 확인 → http://localhost:8001
+# Pi: 처음 한 번 서비스 등록. 이후 Pi 가 켜지면 자동으로 켜지고, 같은 와이파이에서 http://192.168.0.114:8001
+sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now arm-ui
+./restart_ui.sh                              # 코드를 고친 뒤 다시 켜기
+```
+
+- **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 팀 패널을 다시 켭니다. 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
+- **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
+- **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
+- **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다. 판자 통과는 `config.yaml` `board.enabled` 가 true 일 때만 보입니다.
+- **결과 기록**: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl` 에 쌓습니다.
+- 그 밖에 그리퍼 버튼, 컨베이어 벨트 버튼, 비전 자동 실행이 있습니다 (#100).
+
 ## 가져온 코드
 
 `soarm/`(SDK)과 `model/`(kinematics.json, so101.urdf)은 이전 실습 저장소 `th2102da/so101-lab` 의 커밋 `c3c3cec` 에서 수정 없이 복사했습니다 (CLAUDE.md 4.6). 고칠 일이 생기면 이 저장소에서 고친 내용을 커밋 메시지에 적습니다.

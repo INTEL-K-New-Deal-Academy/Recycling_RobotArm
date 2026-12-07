@@ -155,3 +155,23 @@ def test_slow_option_never_speeds_up_hook():
     arm = CupArm(robot=None, config=cfg, slow=True)
     assert arm.speed_hook == 50                 # --slow 여도 hook 속도보다 빨라지지 않음
     assert arm.speed_board == 40                # 판자 통과도 마찬가지
+
+
+def test_timeout_grows_with_distance(make_arm):
+    """느린 속도로 멀리 가면 고정 10초보다 오래 기다린다 (2026-12-03: 도착 전에 다음 자세로 넘어감)"""
+    arm = make_arm()
+    now = arm.bot.angles()
+    far = {s: (a + 90 if s == 1 else a) for s, a in now.items()}
+    assert arm._move_timeout(far, 60) == pytest.approx(90 / 360 * 4095 / 60 * 1.5 + 2, abs=0.5)
+    assert arm._move_timeout(now, 60) == arm.timeout              # 가까우면 최소값
+
+
+def test_go_stops_when_not_arrived(make_arm, monkeypatch):
+    """제시간에 도착하지 못하면 다음 자세로 가지 않고 그 자리에서 멈춘다"""
+    arm = make_arm()
+    stopped = []
+    monkeypatch.setattr(arm.bot, "wait_until_settled", lambda **_: False)
+    monkeypatch.setattr(arm.bot, "stop", lambda: stopped.append(True))
+    with pytest.raises(cup_arm.RobotError, match="도착하지 못해"):
+        arm.go("approach_cup")
+    assert stopped
