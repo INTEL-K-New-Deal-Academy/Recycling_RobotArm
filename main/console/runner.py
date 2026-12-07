@@ -60,7 +60,7 @@ class Runner:
     # ── 시작 · 정지 ──────────────────────────────────────────────────────
     def start(self) -> str:
         if self._thread and self._thread.is_alive():
-            raise RuntimeError("이미 운전 중입니다")
+            raise RuntimeError("이미 운전 중이거나 로봇팔이 복귀 중입니다")
         reg = self.store.snapshot()
         if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
             raise RuntimeError("먼저 타겟 컵을 등록해 주세요 (1단계)")
@@ -100,6 +100,46 @@ class Runner:
         self._set(mode="idle", phase="", queued=None, message=f"정지됨 ({reason})")
         self.note(f"정지: {reason}" + (f" — 일부 명령 실패: {errors[0]}" if errors else ""))
         return "벨트와 로봇팔을 멈췄습니다" + (" (일부 명령 실패, 기록을 확인해 주세요)" if errors else "")
+
+    def recover(self, torque_off: bool) -> str:
+        """정지·오류 뒤 원상복구: 벨트 끄기 → 티칭한 대기 자세로 → (torque_off 면) 토크 끄기.
+        동작 값은 바꾸지 않는다 — 팔 시험 패널의 대기 자세(home)를 그대로 실행한다"""
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("운전·복귀 중입니다. 먼저 정지해 주세요")
+        self.arm.ensure_connected()
+        st = self.arm.status()
+        if st["arm"]["busy"]:
+            raise RuntimeError(f"팔 시험 패널에서 '{st['arm']['busy']}' 실행 중입니다. 끝난 뒤 눌러 주세요")
+        if "home" in st["teach"]["missing"]:
+            raise RuntimeError("팔 시험 패널에 대기 자세(home)가 티칭돼 있지 않습니다")
+        what = "대기 자세 → 토크 끄기" if torque_off else "대기 자세로"
+        self._stop.clear()
+        self._set(mode="recovering", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="복귀",
+                  current=None, queued=None, message=f"로봇팔을 {what} 옮기는 중" if not torque_off
+                  else "로봇팔을 대기 자세로 옮긴 뒤 토크를 끕니다")
+        self.note(f"원상복구 시작: {what}")
+        self._thread = threading.Thread(target=self._recover, args=(torque_off,), daemon=True)
+        self._thread.start()
+        return "로봇팔을 대기 자세로 옮깁니다" + (" (도착하면 토크를 끕니다)" if torque_off else "")
+
+    def _recover(self, torque_off: bool) -> None:
+        try:
+            try:
+                self.arm.belt_off()
+            except Exception:  # noqa: BLE001 — 벨트는 이미 꺼져 있을 수 있다
+                pass
+            self.belt = False
+            self._run_steps(["home"], [("복귀", "home")], 0)
+            if torque_off:
+                self.arm.torque(False)
+            msg = "대기 자세에서 토크를 껐습니다 — 손으로 움직일 수 있습니다" if torque_off else "대기 자세로 돌아왔습니다"
+            self._set(mode="idle", phase="", step=0, step_label="", arm_phase="", message=msg)
+            self.note("원상복구 끝: " + msg)
+        except Stopped:
+            pass
+        except Exception as e:  # noqa: BLE001
+            self._set(mode="error", phase="", message=f"원상복구를 끝내지 못했습니다: {e}")
+            self.note(f"원상복구 실패: {e}")
 
     def inject(self, what: str) -> str:
         if what not in ("cup", "trash"):

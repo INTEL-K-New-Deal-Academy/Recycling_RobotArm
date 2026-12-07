@@ -210,6 +210,8 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
 .counter span.ok{background:var(--green-soft);color:var(--green)}
 
 /* ── 모달 ── */
+.run-btns.recover{margin-top:8px}
+.run-btns.recover .btn{font-size:13px}
 .modal{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:20px;background:rgba(15,17,21,.35);opacity:0;pointer-events:none;transition:opacity .2s}
 .modal.on{opacity:1;pointer-events:auto}
 .dialog{width:100%;max-width:560px;max-height:calc(100vh - 40px);overflow:auto;background:#fff;border-radius:20px;box-shadow:0 30px 80px rgba(0,0,0,.25);transform:translateY(8px);transition:transform .2s}
@@ -374,6 +376,10 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
             <div class="run-btns">
               <button class="btn dark lg" id="startBtn"><svg class="icon"><use href="#i-play"/></svg>운전 시작</button>
               <button class="btn red lg" id="stopBtn"><svg class="icon"><use href="#i-stop"/></svg>정지</button>
+            </div>
+            <div class="run-btns recover" title="정지한 뒤 로봇팔을 원래 자리로 돌려놓습니다 (팔 시험 패널에 티칭한 대기 자세)">
+              <button class="btn" id="homeBtn">대기 자세로 돌아가기</button>
+              <button class="btn" id="safeOffBtn">안전하게 끄기 <small class="muted">(대기 자세 → 토크 끄기)</small></button>
             </div>
             <div class="manual"><span>벨트만 따로 움직이기 <small class="muted">(정지 상태에서)</small></span><button class="switch" id="beltSw" aria-label="벨트 켜기/끄기"></button></div>
             <div class="manual" style="margin-top:0;border-top:0;padding-top:10px"><span>로봇팔 힘(토크) <small class="muted" id="tqTxt">-</small></span><button class="btn sm" id="tqBtn">토크 끄기</button></div>
@@ -613,12 +619,14 @@ function render() {
   $("#runMsg").textContent = !pi.ok && !running ? "Pi 팔 시험 패널(8001)에 연결되지 않았습니다" : run.message;
   const tc = pi.teach || {}, ps = Object.keys(tc.pose_speeds || {}).length, g = tc.gripper || {};
   $("#teach").innerHTML = !pi.ok ? "" : `<svg class="i" style="width:14px;height:14px;flex:none;margin-top:2px"><use href="#i-key"/></svg><span>동작은 <b>팔 시험 패널에서 티칭한 값</b> 그대로 실행합니다 · 전체 속도 <b>${tc.speed_pct == null ? "기본" : tc.speed_pct + "%"}</b> · 구간 속도 <b>${ps}곳</b> · 잡는 힘 <b>${g.hold ?? "-"}%</b>${tc.missing && tc.missing.length ? ` · <b style="color:var(--red)">티칭 안 된 자세 ${tc.missing.length}개</b>` : ""}</span>`;
-  $("#startBtn").disabled = running;
+  const busyRun = running || run.mode === "recovering";
+  $("#startBtn").disabled = busyRun;
+  $("#homeBtn").disabled = $("#safeOffBtn").disabled = busyRun || !pi.ok || !!pi.busy;
   $("#stopBtn").disabled = false;
   const tq = $("#tqBtn"), tqOn = pi.torque_on;
   $("#tqTxt").textContent = !pi.ok || !pi.arm_connected ? "(연결 안 됨)" : tqOn === true ? "켜짐 · 자세를 잡고 있음" : tqOn === false ? "꺼짐 · 손으로 움직일 수 있음" : "일부만 켜짐";
   tq.textContent = tqOn === false ? "토크 켜기" : "토크 끄기";
-  tq.disabled = running || !pi.ok || !pi.arm_connected;
+  tq.disabled = busyRun || !pi.ok || !pi.arm_connected;
   const sw = $("#beltSw"); sw.classList.toggle("on", !!pi.belt.on); sw.disabled = running || !pi.ok;
   $("#devRow").classList.toggle("hidden", !(S.dev && running));
 
@@ -688,6 +696,14 @@ $("#tqBtn").onclick = async () => {
   const on = S.pi.torque_on === false;
   if (!on && !(await ask("로봇팔 토크를 끌까요?", "모터 힘이 빠져 팔이 아래로 처집니다. 컵을 쥐고 있으면 떨어집니다. 팔을 손으로 받친 뒤 눌러 주세요.", "토크 끄기"))) return;
   act("/api/torque", {on}).catch(() => {});
+};
+$("#homeBtn").onclick = async () => {
+  if (!(await ask("로봇팔을 대기 자세로 돌릴까요?", "벨트를 끄고, 팔 시험 패널에 티칭한 대기 자세로 돌아갑니다. 팔 주변에 손이나 물건이 없는지 확인해 주세요.", "대기 자세로"))) return;
+  act("/api/run/recover", {torque_off: false}).catch(() => {});
+};
+$("#safeOffBtn").onclick = async () => {
+  if (!(await ask("로봇팔을 안전하게 끌까요?", "벨트를 끄고 대기 자세로 돌아간 뒤 토크를 끕니다. 컵을 쥐고 있으면 먼저 빼 주세요. 팔 주변에 손이나 물건이 없는지 확인해 주세요.", "안전하게 끄기"))) return;
+  act("/api/run/recover", {torque_off: true}).catch(() => {});
 };
 $("#beltSw").onclick = () => act("/api/belt", {on: !S.pi.belt.on}).catch(() => {});
 $$("[data-inject]").forEach(b => b.onclick = () => act("/api/run/inject", {what: b.dataset.inject}).catch(() => {}));
