@@ -21,7 +21,10 @@ Roi = Tuple[float, float, float, float]      # (x0, y0, x1, y1), 화면 비율 0
 MIN_SIZE = 0.08                              # 너무 작은 구역은 거절 (화면의 8% 미만)
 
 
-def roi_path(cam_index: int) -> Path:
+def roi_path(cam_index: int, zone: str = "") -> Path:
+    z = str(zone or "").strip()
+    if z:
+        return ROI_DIR / f"roi_cam{int(cam_index)}_{z}.json"
     return ROI_DIR / f"roi_cam{int(cam_index)}.json"
 
 
@@ -36,8 +39,8 @@ def normalize(roi) -> Optional[Roi]:
     return (x0, y0, x1, y1)
 
 
-def load_roi(cam_index: int) -> Optional[Roi]:
-    p = roi_path(cam_index)
+def load_roi(cam_index: int, zone: str = "") -> Optional[Roi]:
+    p = roi_path(cam_index, zone=zone)
     if not p.exists():
         return None
     try:
@@ -46,9 +49,9 @@ def load_roi(cam_index: int) -> Optional[Roi]:
         return None
 
 
-def save_roi(cam_index: int, roi) -> Optional[Roi]:
+def save_roi(cam_index: int, roi, zone: str = "") -> Optional[Roi]:
     """roi=None 이면 구역 해제 (화면 전체)."""
-    p = roi_path(cam_index)
+    p = roi_path(cam_index, zone=zone)
     r = normalize(roi)
     if r is None:
         p.unlink(missing_ok=True)

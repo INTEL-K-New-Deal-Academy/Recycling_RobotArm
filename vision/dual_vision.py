@@ -1,22 +1,24 @@
 """CAM 1(벨트 고정 웹캠 :8765) + 암캠(로봇팔 부착 카메라 :8766) 듀얼 비전 통합 모듈 (`vision/dual_vision.py`).
 
-담당: D (승준, @5Color). `main/`·`arm/`을 수정하지 않고 표준 HTTP `GET /cup` (12키)만으로
-두 대의 카메라 판별 결과를 융합해 파지 확인·뚜껑 존재/제거 확인·다음 행동 결정을 제공한다.
+담당: D (승준, @5Color). `main/`·`arm/`을 수정하지 않고 표준 HTTP 계약으로 시점별 역할을 분리한다:
+  - CAM 1 주 ROI (`GET /cup`, 12키): 벨트 위 컵 도착·등록 컵·뚜껑 유무 판별
+  - 암캠 (`GET /cup`, 12키): 초근접 손목 카메라로 **컵 존재 유무(파지 성공 vs 빈손)** 전용 판별
+  - CAM 1 보조 ROI (`GET /check-lid`): 걸쇠 해제 후 **뚜껑 닫힘 vs 해제됨** 전용 판별 (초근접 암캠 FoV 한계 해결)
 
 메인 콘솔(C) · 제어(A) 연동 예:
     from vision.dual_vision import DualVisionClient
 
     dv = DualVisionClient.from_config()
-    arr = dv.poll_belt_arrival(last_seq=0)       # CAM 1: 등록 컵 도착 + 뚜껑 O/X + 픽업 오차
+    arr = dv.poll_belt_arrival(last_seq=0)       # CAM 1 주 ROI: 등록 컵 도착 + 뚜껑 O/X
     if arr["action"] in ("PICK_WITH_LID", "PICK_NO_LID"):
         # ... 로봇팔 pick 실행 ...
-        grasp = dv.verify_grasp(timeout_sec=1.5) # 암캠: 파지 성공 여부 + 뚜껑 유무 재확인
+        grasp = dv.verify_grasp(cam1_has_lid=arr["has_lid"], timeout_sec=1.5)  # 암캠: 컵 존재(파지) 확인
         if not grasp["grasped"]:
             # 재시도 (최대 3회)
             ...
         if grasp["has_lid"] is not False:
             # ... 걸쇠로 뚜껑 열기 ...
-            lid = dv.verify_lid_removed(timeout_sec=1.5)  # 암캠: 뚜껑 떨어짐 최종 확인
+            lid = dv.verify_lid_removed(timeout_sec=1.5)  # CAM 1 보조 ROI(/check-lid): 뚜껑 해제 확인
 
 CLI 실시간 듀얼 모니터:
     python -m vision.dual_vision --watch
@@ -167,6 +169,87 @@ def evaluate_lid_removed_snapshot(arm_snap: Mapping[str, Any]) -> Dict[str, Any]
     }
 
 
+def evaluate_cam1_check_lid(
+    check_lid: Mapping[str, Any],
+    max_age_sec: float = 0.6,
+) -> Dict[str, Any]:
+    """CAM 1 보조 `check_lid` ROI(`GET /check-lid`) 응답으로 뚜껑 해제 여부를 판정한다."""
+    has_roi = bool(check_lid.get("has_roi", False))
+    status = str(check_lid.get("status", "UNKNOWN"))
+    conf = float(check_lid.get("confidence", 0.0) or 0.0)
+    has_lid = check_lid.get("has_lid")
+    is_cup = bool(check_lid.get("is_cup", False))
+    age = check_lid.get("age_sec")
+    fresh = (age is not None) and (float(age) <= float(max_age_sec))
+    stable = bool(check_lid.get("stable", False))
+
+    if not has_roi:
+        return {
+            "ready": False,
+            "removed": False,
+            "dropped": False,
+            "has_lid": None,
+            "action": "NO_CHECK_LID_ROI",
+            "status": status,
+            "confidence": conf,
+            "source": "cam1_check_lid",
+        }
+    if not (fresh and stable):
+        return {
+            "ready": False,
+            "removed": False,
+            "dropped": False,
+            "has_lid": has_lid,
+            "action": "WAIT_CHECK_LID",
+            "status": status,
+            "confidence": conf,
+            "source": "cam1_check_lid",
+        }
+    if not is_cup:
+        return {
+            "ready": True,
+            "removed": False,
+            "dropped": True,
+            "has_lid": None,
+            "action": "NO_CUP_IN_LID_ROI",
+            "status": status,
+            "confidence": conf,
+            "source": "cam1_check_lid",
+        }
+    if bool(check_lid.get("lid_removed", False)) or has_lid is False:
+        return {
+            "ready": True,
+            "removed": True,
+            "dropped": False,
+            "has_lid": False,
+            "action": "PROCEED_POUR",
+            "status": status,
+            "confidence": conf,
+            "source": "cam1_check_lid",
+        }
+    if has_lid is True:
+        return {
+            "ready": True,
+            "removed": False,
+            "dropped": False,
+            "has_lid": True,
+            "action": "RETRY_LID",
+            "status": status,
+            "confidence": conf,
+            "source": "cam1_check_lid",
+        }
+    return {
+        "ready": True,
+        "removed": False,
+        "dropped": False,
+        "has_lid": None,
+        "action": "LID_UNKNOWN",
+        "status": status,
+        "confidence": conf,
+        "source": "cam1_check_lid",
+    }
+
+
 class DualVisionClient:
     """`cam1`(:8765) + `arm_cam`(:8766) 듀얼 비전 표준 통합 클라이언트 (PyTorch 0)."""
 
@@ -268,22 +351,35 @@ class DualVisionClient:
         self,
         timeout_sec: float = 1.5,
         poll_sec: float = 0.08,
+        source: str = "cam1_check_lid",
     ) -> Dict[str, Any]:
-        """걸쇠 해제/거름망 쏟기 직후 암캠으로 뚜껑 제거 성공(`has_lid=False`) 여부를 확정 판정한다."""
+        """걸쇠 해제 직후 뚜껑 제거/해제 여부를 확정 판정한다.
+
+        - `source="cam1_check_lid"` (기본값): CAM 1 보조 뚜껑 확인 구역(`GET /check-lid`)으로 판정.
+          초근접 손목 암캠의 FoV 한계를 피하고 고정 광각 구도에서 뚜껑 닫힘/해제를 안정적으로 구분한다.
+        - `source="arm_cam"`: 레거시 호환용으로 암캠 `GET /cup`에서 판정.
+        """
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        use_cam1 = str(source or "cam1_check_lid").strip().lower() != "arm_cam"
         last_res: Dict[str, Any] = {
             "ready": False,
             "removed": False,
             "dropped": False,
             "has_lid": None,
-            "action": "WAIT_ARM_CAM",
+            "action": "WAIT_CHECK_LID" if use_cam1 else "WAIT_ARM_CAM",
             "status": "UNKNOWN",
             "confidence": 0.0,
+            "source": "cam1_check_lid" if use_cam1 else "arm_cam",
         }
         while True:
             try:
-                snap = self._poll_fresh_arm()
-                last_res = evaluate_lid_removed_snapshot(snap)
+                if use_cam1:
+                    raw = self.cam1.get_check_lid()
+                    last_res = evaluate_cam1_check_lid(raw, max_age_sec=self.max_arm_age_sec)
+                else:
+                    snap = self._poll_fresh_arm()
+                    last_res = evaluate_lid_removed_snapshot(snap)
+                    last_res["source"] = "arm_cam"
                 if last_res["ready"]:
                     return last_res
             except VisionError:
@@ -293,14 +389,21 @@ class DualVisionClient:
             time.sleep(max(0.01, float(poll_sec)))
 
     def summary(self) -> Dict[str, Any]:
-        """두 카메라(`cam1`, `arm_cam`) 실시간 상태 및 융합 판단 요약 JSON을 반환한다."""
+        """두 카메라(`cam1` 주/보조 ROI, `arm_cam` 파지 확인) 실시간 상태 및 융합 판단 요약을 반환한다."""
         c1_ok, ac_ok = False, False
         c1_snap: Dict[str, Any] = {}
+        c1_lid_raw: Optional[Dict[str, Any]] = None
         ac_snap: Dict[str, Any] = {}
         c1_err, ac_err = "", ""
         try:
             c1_snap = self.cam1.poll_cup()
             c1_ok = True
+            get_cl = getattr(self.cam1, "get_check_lid", None)
+            if callable(get_cl):
+                try:
+                    c1_lid_raw = get_cl()
+                except VisionError:
+                    c1_lid_raw = None
         except VisionError as e:
             c1_err = str(e)
         try:
@@ -310,10 +413,23 @@ class DualVisionClient:
             ac_err = str(e)
 
         belt_action = decide_belt_action(c1_snap) if c1_ok else "CAM1_OFFLINE"
+        cam1_lid_eval = (
+            evaluate_cam1_check_lid(c1_lid_raw, max_age_sec=self.max_arm_age_sec)
+            if isinstance(c1_lid_raw, Mapping)
+            else None
+        )
         grasp_eval = evaluate_grasp_snapshot(ac_snap, cam1_has_lid=c1_snap.get("has_lid")) if ac_ok else None
-        lid_eval = evaluate_lid_removed_snapshot(ac_snap) if ac_ok else None
+        lid_eval = cam1_lid_eval if (cam1_lid_eval is not None and c1_lid_raw and c1_lid_raw.get("has_roi")) else (
+            evaluate_lid_removed_snapshot(ac_snap) if ac_ok else None
+        )
         return {
-            "cam1": {"online": c1_ok, "error": c1_err, "snap": c1_snap, "belt_action": belt_action},
+            "cam1": {
+                "online": c1_ok,
+                "error": c1_err,
+                "snap": c1_snap,
+                "belt_action": belt_action,
+                "check_lid": cam1_lid_eval,
+            },
             "arm_cam": {"online": ac_ok, "error": ac_err, "snap": ac_snap, "grasp": grasp_eval, "lid_check": lid_eval},
         }
 
@@ -322,16 +438,18 @@ def _fmt_dual_line(s: Dict[str, Any]) -> str:
     c1 = s["cam1"]
     ac = s["arm_cam"]
     c1_s = (
-        f"OFFLINE"
+        "OFFLINE"
         if not c1["online"]
         else f"{_raw_field(c1['snap'], 'status')} lid={c1['snap'].get('has_lid')} seq={c1['snap'].get('seq')} -> {c1['belt_action']}"
     )
+    cl = c1.get("check_lid")
+    cl_s = "-" if not cl else f"{cl.get('action')} (lid={cl.get('has_lid')})"
     ac_s = (
-        f"OFFLINE"
+        "OFFLINE"
         if not ac["online"]
-        else f"{_raw_field(ac['snap'], 'status')} lid={ac['snap'].get('has_lid')} -> grasp={ac['grasp']['action']} / lid={ac['lid_check']['action']}"
+        else f"{_raw_field(ac['snap'], 'status')} -> grasp={ac['grasp']['action']}"
     )
-    return f"[CAM1] {c1_s:46s} | [ARM_CAM] {ac_s}"
+    return f"[CAM1] {c1_s:44s} | [CAM1_LID] {cl_s:26s} | [ARM_CAM] {ac_s}"
 
 
 def main(argv: Optional[list[str]] = None) -> int:

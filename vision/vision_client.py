@@ -174,6 +174,15 @@ class VisionClient:
         """`POST /bg` — 빈 화면을 다시 기억하도록 패널에 요청한다 (컵을 치운 상태에서 호출)."""
         self._request("/bg", method="POST")
 
+    def get_check_lid(self) -> Dict[str, Any]:
+        """CAM 1 보조 뚜껑 확인 구역(`GET /check-lid`) 판별 결과를 조회한다."""
+        return self._request("/check-lid")
+
+    def set_check_lid_roi(self, roi: Optional[Tuple[float, float, float, float]]) -> Dict[str, Any]:
+        """CAM 1 보조 뚜껑 확인 구역(`POST /check-lid-roi`)을 설정하거나 해제한다 (`None`=해제)."""
+        payload = {"roi": None if roi is None else [float(v) for v in roi]}
+        return self._request("/check-lid-roi", method="POST", body=payload)
+
     # ── 제어기용 간편 헬퍼 ──────────────────────────────────────────────
     def _is_fresh_stable(self, d: Dict[str, Any]) -> bool:
         age = d.get("age_sec")
@@ -264,12 +273,37 @@ class FakeVisionClient(VisionClient):
         }
         if initial:
             self._state.update(initial)
+        self._check_lid: Dict[str, Any] = {
+            "has_roi": False,
+            "roi": None,
+            "status": "UNKNOWN",
+            "is_cup": False,
+            "has_lid": None,
+            "lid_removed": False,
+            "stable": False,
+            "confidence": 0.0,
+            "seq": 0,
+            "age_sec": 0.05,
+            "using_dedicated_bank": False,
+        }
 
     def set(self, **fields: Any) -> None:
         self._state.update(fields)
 
+    def set_check_lid(self, **fields: Any) -> None:
+        self._check_lid.update(fields)
+
     def get_cup(self) -> Dict[str, Any]:
         return dict(self._state)
+
+    def get_check_lid(self) -> Dict[str, Any]:
+        return dict(self._check_lid)
+
+    def set_check_lid_roi(self, roi: Optional[Tuple[float, float, float, float]]) -> Dict[str, Any]:
+        r = None if roi is None else [float(v) for v in roi]
+        self._check_lid["has_roi"] = r is not None
+        self._check_lid["roi"] = r
+        return {"ok": True, "roi": r}
 
     def reset_bg(self) -> None:
         self.set(status="EMPTY", is_cup=False, has_lid=None, stable=False, bbox=None, center_px=None, center_norm=None)
