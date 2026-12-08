@@ -1053,7 +1053,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <div class="bar" style="margin-top:0">
 <button class="btn-lid" id="btnLid" onclick="enrollLive('paper_cup_with_lid')">+ 뚜껑O 컵</button>
 <button class="btn-nolid" id="btnNoLid" onclick="enrollLive('paper_cup_no_lid')">+ 뚜껑X 컵</button>
-<button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (파지 O)</button>
+<button class="btn-lid" id="btnCupOnly" onclick="enrollLive('cup_present')" style="display:none">+ 컵 있음 (뚜껑무관)</button>
 <button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님</button></div>
 <div id="slotInfo" class="dim msg"></div>
 <div id="learnInfo" class="dim msg"></div></div>
@@ -1103,8 +1103,8 @@ const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 �
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{};
 if(s.role){document.title=`[${s.role}] 비전 실시간 패널`;
 const isArm=s.role==='arm_cam';
-document.getElementById('btnLid').style.display=isArm?'none':'';
-document.getElementById('btnNoLid').style.display=isArm?'none':'';
+document.getElementById('btnLid').style.display='';
+document.getElementById('btnNoLid').style.display='';
 document.getElementById('btnCupOnly').style.display=isArm?'':'none';
 document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';}
 document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · ROI':'');
