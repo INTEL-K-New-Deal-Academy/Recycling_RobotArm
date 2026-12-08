@@ -17,7 +17,9 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from vision import roi as roi_mod
-from vision.cam_panel import PAGE, Panel, make_handler
+from vision.cam_panel import CHECK_LID_MIN_CONF, PAGE, Panel, make_handler
+from vision.camera import render_synthetic_frame
+from vision.check_lid_head import CheckLidHead
 from vision.dual_vision import (
     DualVisionClient,
     decide_belt_action,
@@ -253,6 +255,148 @@ class TestDualVisionIntegration(unittest.TestCase):
         self.assertIn("document.getElementById('btnLid').style.display=isArm?'none':'';", PAGE)
         self.assertIn("document.getElementById('lidCard').style.display=isArm?'none':'';", PAGE)
         self.assertIn("/check-lid-roi", PAGE)
+        self.assertIn("이동 중", PAGE)
+
+    def test_check_lid_closed_form_ridge_head_recoil_robustness_and_motion_gate(self) -> None:
+        """보조 `check_lid` 닫힌해 Ridge 헤드(공통 흰 그리퍼 배경 무시·반동 이동 내성·저장/복원) + 움직임 게이트 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_gripper_scene(kind: str, shift_xy=(0, 0), seed: int = 0) -> np.ndarray:
+            """75%가 고정 흰 그리퍼·나무 받침인 실기 유사 LID ROI 합성 RGB(160x160)."""
+            rng = np.random.default_rng(seed)
+            img = np.full((160, 160, 3), (182, 152, 112), dtype=np.uint8)  # 나무 받침
+            # 고정 흰 3D프린팅 그리퍼(전체 ROI 대부분 공유)
+            cv2.circle(img, (80, 92), 54, (238, 240, 242), 18)
+            cv2.rectangle(img, (18, 118), (142, 156), (232, 235, 238), -1)
+            cv2.rectangle(img, (64, 88), (96, 116), (40, 42, 46), -1)  # 검은 서보모터
+
+            dx, dy = int(shift_xy[0]), int(shift_xy[1])
+            cx, cy = 80 + dx, 78 + dy
+            if kind in ("closed", "open"):
+                # 빨간 컵 몸통 + 상단 입구
+                cv2.ellipse(img, (cx, cy + 16), (34, 24), 0, 0, 360, (185, 42, 36), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (120, 26, 22), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (245, 245, 245), 3)
+            if kind == "closed":
+                # 반투명 흰 돔 뚜껑 + 검은 빨대
+                cv2.ellipse(img, (cx, cy - 2), (38, 24), 0, 0, 360, (230, 234, 238), -1)
+                cv2.ellipse(img, (cx, cy - 2), (38, 24), 0, 0, 360, (195, 202, 210), 2)
+                cv2.line(img, (cx, cy - 2), (cx + 3, cy - 34), (25, 25, 28), 6)
+            if seed > 0:
+                noise = rng.normal(0.0, 2.5, size=img.shape)
+                img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+            return img
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 75% 공통 흰 그리퍼 배경 위에서도 닫힌해 Ridge 헤드가 3상태를 하드코딩 없이 분리
+            head = CheckLidHead()
+            empty_frames = [_make_gripper_scene("empty", seed=10 + i) for i in range(4)]
+            closed_frames = [_make_gripper_scene("closed", seed=20 + i) for i in range(4)]
+            open_frames = [_make_gripper_scene("open", seed=30 + i) for i in range(4)]
+
+            head.enroll("not_cup", empty_frames, replace=True)
+            head.enroll("paper_cup_with_lid", closed_frames, replace=True)
+            info = head.enroll("paper_cup_no_lid", open_frames, replace=True)
+
+            self.assertTrue(info["trained_head"])
+            self.assertIsNotNone(info["cv_acc"])
+            self.assertGreaterEqual(float(info["cv_acc"]), 0.99)
+
+            # 빈 그리퍼 -> OTHER_TRASH (is_cup=False)
+            p_empty = head.predict(_make_gripper_scene("empty", seed=99))
+            self.assertEqual(p_empty.status, "OTHER_TRASH")
+            self.assertFalse(p_empty.is_cup)
+            self.assertFalse(p_empty.lid_removed)
+
+            # 닫힘 / 해제됨 정상 판별 + 걸쇠 반동으로 컵이 (±6px, -4px) 틀어진 외란에서도 유지
+            for shift in ((0, 0), (6, -4), (-5, 3)):
+                p_cl = head.predict(_make_gripper_scene("closed", shift_xy=shift, seed=101))
+                self.assertEqual(p_cl.status, "paper_cup_with_lid", f"shift={shift} probs={p_cl.probs}")
+                self.assertTrue(p_cl.is_cup and p_cl.has_lid is True)
+
+                p_op = head.predict(_make_gripper_scene("open", shift_xy=shift, seed=102))
+                self.assertEqual(p_op.status, "paper_cup_no_lid", f"shift={shift} probs={p_op.probs}")
+                self.assertTrue(p_op.is_cup and p_op.lid_removed)
+
+            # 2) 저장/복원 + 구형 npz 호환(크래시 없이 False 반환)
+            bank_path = Path(td) / "check_lid_head.npz"
+            head.save(bank_path)
+            head2 = CheckLidHead()
+            self.assertTrue(head2.load(bank_path))
+            self.assertTrue(head2.is_trained)
+            self.assertTrue(head2.predict(_make_gripper_scene("open", seed=105)).lid_removed)
+
+            legacy_path = Path(td) / "legacy.npz"
+            np.savez(legacy_path, dummy=np.array([1, 2, 3]))
+            self.assertFalse(CheckLidHead().load(legacy_path))
+
+            # 3) Panel 통합: 1클릭 버스트 등록 + 움직임 게이트(MOVING -> WAIT_CHECK_LID) + 정지 복구
+            panel = Panel(
+                cam_index=2,
+                fake=True,
+                width=320,
+                height=240,
+                bank=Path(td) / "cup_bank.npz",
+                bg_free=True,
+                role="cam1",
+                lid_bank=Path(td) / "check_lid_bank.npz",
+            )
+            roi = (0.50, 0.15, 0.95, 0.85)
+            panel.set_check_lid_roi(roi)
+            self.assertAlmostEqual(panel.lid_voter.min_conf, CHECK_LID_MIN_CONF, places=4)
+            # 주 벨트 clf(0.90)는 무변경 유지
+            self.assertAlmostEqual(panel.clf.cfg.neg_encroachment_ceiling, 0.90, places=4)
+
+            for i, f in enumerate(empty_frames[:2]):
+                panel._recent_lid_rgb.append(f)
+                r_e = panel.enroll_live("not_cup", zone="check_lid", replace=(i == 0))
+                self.assertEqual(r_e["added_samples"], 1)
+
+            for i, f in enumerate(closed_frames[:2]):
+                panel._recent_lid_rgb.append(f)
+                panel.enroll_live("paper_cup_with_lid", zone="check_lid", replace=(i == 0))
+
+            for i, f in enumerate(open_frames[:2]):
+                panel._recent_lid_rgb.append(f)
+                r_o = panel.enroll_live("paper_cup_no_lid", zone="check_lid", replace=(i == 0))
+            self.assertEqual(r_o["added_samples"], 1)
+            self.assertEqual(r_o["num_samples"], 2)
+            self.assertTrue(r_o["trained_head"])
+            self.assertGreaterEqual(float(r_o["cv_acc"]), 0.99)
+
+            # 정지 해제됨 컵 4틱 -> stable=True, lid_removed=True
+            open_static = _make_gripper_scene("open", seed=0)
+            panel.lid_voter.reset()
+            panel._prev_lid_small = None
+            for _ in range(4):
+                panel._process_check_lid_frame(open_static, roi=roi)
+            st_static = panel.check_lid_state()
+            self.assertFalse(st_static["moving"])
+            self.assertTrue(st_static["stable"])
+            self.assertTrue(st_static["lid_removed"])
+            self.assertTrue(st_static["trained_head"])
+
+            # 급격한 프레임 변화(팔이 LID ROI 왕복) -> MOVING + 투표 리셋 + WAIT_CHECK_LID
+            moved_rgb = cv2.cvtColor(
+                render_synthetic_frame("empty", width=160, height=160, noise_std=0.0, seed=2),
+                cv2.COLOR_BGR2RGB,
+            )
+            res_mov = panel._process_check_lid_frame(moved_rgb, roi=roi)
+            self.assertIsNone(res_mov)
+            st_mov = panel.check_lid_state()
+            self.assertTrue(st_mov["moving"])
+            self.assertEqual(st_mov["status"], "MOVING")
+            self.assertFalse(st_mov["stable"])
+            self.assertEqual(evaluate_cam1_check_lid(st_mov)["action"], "WAIT_CHECK_LID")
+
+            # 다시 정지 상태 4틱 유지 시 정상 복구
+            for _ in range(4):
+                panel._process_check_lid_frame(open_static, roi=roi)
+            st_rec = panel.check_lid_state()
+            self.assertFalse(st_rec["moving"])
+            self.assertTrue(st_rec["stable"])
+            self.assertTrue(st_rec["lid_removed"])
 
 
 if __name__ == "__main__":

@@ -93,12 +93,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmds = build_dual_panel_cmds()
         procs = []
         try:
-            for c in cmds:
+            import time
+
+            for idx, c in enumerate(cmds):
+                if idx > 0:
+                    # Windows DirectShow / 공용 USB 허브 동시 오픈 충돌 방지용 시차 기동
+                    time.sleep(1.5)
                 print("실행:", " ".join(c))
                 procs.append(subprocess.Popen(c))
             while all(p.poll() is None for p in procs):
-                import time
-
                 time.sleep(0.3)
             return next((p.returncode for p in procs if p.returncode not in (None, 0)), 0)
         except KeyboardInterrupt:

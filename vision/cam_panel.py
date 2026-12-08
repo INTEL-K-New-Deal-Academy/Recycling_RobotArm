@@ -36,6 +36,9 @@ CHECK_LID_BANK = Path("robot_state/memory/check_lid_bank.npz")
 RECORD_DIR = Path("raw_data/recordings")
 RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
+CHECK_LID_MIN_CONF = 0.55      # 닫힌해 Ridge 헤드 소프트맥스 확률 최소 확신도 (자동 보정 확률 공간)
+CHECK_LID_BURST_FRAMES = 1     # 보조 구역 1클릭당 1장 저장 (내부 ±4px 5방향 이동 증강은 자동 적용)
+CHECK_LID_MOTION_THRESH = 4.0  # 보조 구역 내 팔 왕복(왔다갔다) 감지 64x64 평균 픽셀 변화 임계값
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
 STATUS_KO = {
@@ -77,9 +80,13 @@ def _unknown_check_lid(
         "has_lid": None,
         "lid_removed": False,
         "stable": False,
+        "moving": False,
         "confidence": 0.0,
         "seq": int(seq),
         "using_dedicated_bank": bool(using_dedicated_bank),
+        "trained_head": False,
+        "cv_acc": None,
+        "probs": {},
     }
 
 
@@ -234,12 +241,14 @@ class Panel:
         self.roi_note = ""
         self.lid_roi = None
         self.lid_roi_note = ""
-        self.lid_voter = StableVoter(n=3, min_conf=0.5)
+        self.lid_voter = StableVoter(n=3, min_conf=CHECK_LID_MIN_CONF)
         self._lid_seq: int = 0
         self._lid_active_obj: bool = False
         self._lid_last_status: str = "UNKNOWN"
+        self._prev_lid_small: Optional[np.ndarray] = None
+        self._lid_motion_thresh: float = CHECK_LID_MOTION_THRESH
         self.lid_bank = Path(lid_bank) if lid_bank is not None else CHECK_LID_BANK
-        self.lid_clf = None
+        self.lid_head = None
         self.check_lid: dict = _unknown_check_lid(has_roi=False, roi=None, seq=0, using_dedicated_bank=False)
         self._lid_ts: float = time.time()
         if follow:                      # 구동 프로그램(run_dtra_arm --see)이 연 카메라 화면·판별을 받아 보여 줌
@@ -275,23 +284,20 @@ class Panel:
                 self.recog = {"state": "구형 기억 파일 — 아래 버튼으로 새로 학습하세요", "hint": self.bank_error}
         self.clf = clf
         if self.role != "arm_cam":
-            lid_clf = Stage0CupClassifier(
-                cfg=CupClassifierConfig(
-                    enable_bg_free_resonance=True,
-                    detect_other_trash=False,
-                )
-            )
+            from vision.check_lid_head import CheckLidHead
+
+            lid_head = CheckLidHead(stage0=clf.np_stage0)
             if (not fake) and self.lid_bank.exists():
                 try:
-                    lid_clf.load_bank(self.lid_bank)
-                except ValueError:
+                    lid_head.load(self.lid_bank)
+                except (OSError, ValueError, KeyError):
                     pass
-            self.lid_clf = lid_clf
+            self.lid_head = lid_head
             self.check_lid = _unknown_check_lid(
                 has_roi=self.lid_roi is not None,
                 roi=self.lid_roi,
                 seq=0,
-                using_dedicated_bank=bool(lid_clf.keys),
+                using_dedicated_bank=bool(lid_head.is_ready),
             )
 
     def _invalidate_cup_locked(self, clear_active: bool = False) -> None:
@@ -467,6 +473,8 @@ class Panel:
                 lid_box = (lox, loy, lid_rgb.shape[1], lid_rgb.shape[0])
             else:
                 lid_res = None
+                with self._state_lock:
+                    self._prev_lid_small = None
             with self._state_lock:
                 self._recent_rgb.append(rgb.copy())
                 if lid_rgb is not None:
@@ -559,29 +567,11 @@ class Panel:
                     dets = []
                     with self._state_lock:
                         self.recog = {"state": "판별 오류", "hint": str(e)}
-            # CAM 1 보조 ROI(`check_lid`): 지정된 경우에만 10Hz 독립 추론 (미지정 시 0ms)
+            # CAM 1 보조 ROI(`check_lid`): 지정된 경우에만 10Hz 독립 추론 + 움직임 게이트 (미지정 시 0ms)
             if lid_rgb is not None and (time.time() - last_lid_rec > 0.1):
                 last_lid_rec = time.time()
                 try:
-                    with self._clf_lock:
-                        dedicated = bool(self.lid_clf is not None and self.lid_clf.keys)
-                        active_lid_clf = self.lid_clf if dedicated else (
-                            self.clf if (self.clf is not None and self.clf.keys) else None
-                        )
-                        if active_lid_clf is not None:
-                            lid_dets = active_lid_clf.predict_bg_free(lid_rgb)
-                            lid_res = lid_dets[0] if lid_dets else None
-                        else:
-                            lid_res = None
-                    if lid_res is not None:
-                        self._update_check_lid(
-                            lid_res.status,
-                            lid_res.has_lid,
-                            float(lid_res.confidence),
-                            bool(lid_res.is_cup),
-                            roi=cur_lid_roi,
-                            using_dedicated_bank=dedicated,
-                        )
+                    lid_res = self._process_check_lid_frame(lid_rgb, roi=cur_lid_roi)
                 except Exception:  # noqa: BLE001 — 보조 구역 오류가 주 벨트 루프를 멈추지 않음
                     lid_res = None
             self._draw(
@@ -674,22 +664,23 @@ class Panel:
             lry0 = max(2, lry1 - lrh - lrbase - 4)
             cv2.rectangle(disp, (lrx0, lry0), (lrx1, lry1), (210, 170, 25), -1)
             cv2.putText(disp, lroi_lbl, (lrx0 + 4, lry1 - lrbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (15, 15, 15), 1, cv2.LINE_AA)
-            if lid_res is not None and lid_res.is_cup and any(lid_res.bbox):
-                lsx, lsy = dl_cw / 128.0, dl_ch / 128.0
-                lu0, lv0, lu1, lv1 = lid_res.bbox
-                lp0 = (dl_ox + int(lu0 * lsx), dl_oy + int(lv0 * lsy))
-                lp1 = (dl_ox + int(lu1 * lsx), dl_oy + int(lv1 * lsy))
+            if (
+                lid_res is not None
+                and lid_res.is_cup
+                and float(lid_res.confidence) >= self.lid_voter.min_conf
+            ):
                 if lid_res.has_lid is False:
                     lcol, lbg, llbl = (240, 200, 40), (165, 130, 15), f"LID OPEN {lid_res.confidence:.2f}"
                 elif lid_res.has_lid is True:
-                    lcol, lbg, llbl = (40, 165, 255), (20, 105, 195), f"LID CLOSED {lid_res.confidence:.2f}"
+                    suffix = " (RETRY)" if getattr(lid_res, "ambiguous_lid", False) else ""
+                    lcol, lbg, llbl = (40, 165, 255), (20, 105, 195), f"LID CLOSED {lid_res.confidence:.2f}{suffix}"
                 else:
                     lcol, lbg, llbl = (60, 210, 80), (22, 130, 52), f"{lid_res.status} {lid_res.confidence:.2f}"
-                cv2.rectangle(disp, lp0, lp1, lcol, 2)
+                cv2.rectangle(disp, (dl_ox + 2, dl_oy + 2), (dl_ox + dl_cw - 3, dl_oy + dl_ch - 3), lcol, 2)
                 (ltw, lth), ltbase = cv2.getTextSize(llbl, cv2.FONT_HERSHEY_SIMPLEX, 0.54, 2)
                 lpw, lph = ltw + 12, lth + ltbase + 8
-                llx0 = max(2, min(lp0[0], w - lpw - 2))
-                lly0 = lp0[1] - lph - 4 if (lp0[1] - lph - 4 >= 2) else min(h - lph - 2, lp0[1] + 4)
+                llx0 = max(2, min(dl_ox, w - lpw - 2))
+                lly0 = dl_oy - lph - 4 if (dl_oy - lph - 4 >= 2) else min(h - lph - 2, dl_oy + 4)
                 lly1 = lly0 + lph
                 cv2.rectangle(disp, (llx0, lly0), (llx0 + lpw, lly1), lbg, -1)
                 cv2.putText(disp, llbl, (llx0 + 6, lly1 - 4 - ltbase + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255), 2, cv2.LINE_AA)
@@ -820,6 +811,83 @@ class Panel:
                 )
         return {"roi": saved}
 
+    def _detect_lid_motion(self, lid_rgb: np.ndarray) -> tuple[bool, float]:
+        """보조 `check_lid` ROI 내부 프레임 변화량으로 팔 왕복(이동 중)을 감지한다."""
+        small = cv2.resize(lid_rgb, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+        with self._state_lock:
+            prev = self._prev_lid_small
+            self._prev_lid_small = small
+        if prev is None:
+            return False, 0.0
+        motion = float(np.abs(small - prev).mean())
+        return (motion > self._lid_motion_thresh), motion
+
+    def _mark_check_lid_moving(
+        self,
+        *,
+        roi=None,
+        using_dedicated_bank: bool = False,
+        trained_head: bool = False,
+        cv_acc: Optional[float] = None,
+    ) -> None:
+        """보조 `check_lid` 구역에 팔 움직임이 감지되면 투표를 비우고 MOVING(미확정)으로 표시한다."""
+        with self._state_lock:
+            self.lid_voter.reset()
+            self.check_lid = {
+                "has_roi": roi is not None,
+                "roi": list(roi) if roi is not None else None,
+                "status": "MOVING",
+                "is_cup": False,
+                "has_lid": None,
+                "lid_removed": False,
+                "stable": False,
+                "moving": True,
+                "confidence": 0.0,
+                "seq": int(self._lid_seq),
+                "using_dedicated_bank": bool(using_dedicated_bank),
+                "trained_head": bool(trained_head),
+                "cv_acc": cv_acc,
+                "probs": {},
+            }
+            self._lid_ts = time.time()
+
+    def _process_check_lid_frame(self, lid_rgb: np.ndarray, *, roi=None):
+        """보조 `check_lid` 구역 1틱 처리: 움직임 게이트 통과(정지 상태) 시 닫힌해 Ridge 헤드 추론·투표."""
+        moving, _ = self._detect_lid_motion(lid_rgb)
+        with self._clf_lock:
+            head = self.lid_head
+            dedicated = bool(head is not None and head.is_ready)
+            trained = bool(head is not None and head.is_trained)
+            cv_acc = head.cv_acc if head is not None else None
+            if moving:
+                lid_res = None
+            elif dedicated and head is not None:
+                lid_res = head.predict(lid_rgb)
+            else:
+                lid_res = None
+        if moving:
+            self._mark_check_lid_moving(
+                roi=roi,
+                using_dedicated_bank=dedicated,
+                trained_head=trained,
+                cv_acc=cv_acc,
+            )
+            return None
+        if lid_res is not None:
+            self._update_check_lid(
+                lid_res.status,
+                lid_res.has_lid,
+                float(lid_res.confidence),
+                bool(lid_res.is_cup),
+                roi=roi,
+                using_dedicated_bank=dedicated,
+                moving=False,
+                trained_head=bool(lid_res.trained_head),
+                cv_acc=cv_acc,
+                probs=lid_res.probs,
+            )
+        return lid_res
+
     def _update_check_lid(
         self,
         status: str,
@@ -829,6 +897,10 @@ class Panel:
         *,
         roi=None,
         using_dedicated_bank: bool = False,
+        moving: bool = False,
+        trained_head: bool = False,
+        cv_acc: Optional[float] = None,
+        probs: Optional[dict] = None,
     ) -> None:
         """CAM 1 보조 `check_lid` ROI 전용 투표·상태 갱신 (`GET /cup`과 완전 분리)."""
         conf_f = float(conf)
@@ -861,9 +933,13 @@ class Panel:
                 "has_lid": eff_has_lid,
                 "lid_removed": lid_removed,
                 "stable": is_stable,
+                "moving": bool(moving),
                 "confidence": round(conf_f, 3),
                 "seq": int(self._lid_seq),
                 "using_dedicated_bank": bool(using_dedicated_bank),
+                "trained_head": bool(trained_head),
+                "cv_acc": cv_acc,
+                "probs": dict(probs) if probs else {},
             }
             self._lid_ts = time.time()
 
@@ -875,9 +951,13 @@ class Panel:
             c = dict(self.check_lid)
             ts = self._lid_ts
             seq = self._lid_seq
-        dedicated = bool(self.lid_clf is not None and self.lid_clf.keys)
+        dedicated = bool(self.lid_head is not None and self.lid_head.is_ready)
+        trained = bool(self.lid_head is not None and self.lid_head.is_trained)
+        cv_acc = self.lid_head.cv_acc if self.lid_head is not None else None
         if cur_roi is None:
             out = _unknown_check_lid(has_roi=False, roi=None, seq=seq, using_dedicated_bank=dedicated)
+            out["trained_head"] = trained
+            out["cv_acc"] = cv_acc
             out["age_sec"] = 0.0
             return out
         age = max(0.0, now - ts)
@@ -886,6 +966,8 @@ class Panel:
         c["has_roi"] = True
         c["roi"] = list(cur_roi)
         c["using_dedicated_bank"] = dedicated
+        c["trained_head"] = trained
+        c["cv_acc"] = cv_acc
         c["age_sec"] = round(age, 2)
         return c
 
@@ -901,8 +983,9 @@ class Panel:
             self.lid_voter.reset()
             self._lid_active_obj = False
             self._lid_last_status = "UNKNOWN"
+            self._prev_lid_small = None
             self._recent_lid_rgb.clear()
-            dedicated = bool(self.lid_clf is not None and self.lid_clf.keys)
+            dedicated = bool(self.lid_head is not None and self.lid_head.is_ready)
             self.check_lid = _unknown_check_lid(
                 has_roi=saved is not None,
                 roi=saved,
@@ -913,7 +996,7 @@ class Panel:
             self.lid_roi_note = (
                 "보조 구역 해제됨"
                 if saved is None
-                else "뚜껑 확인 구역 저장됨 — 팔이 든 컵을 넣고 [+ 뚜껑 닫힘 / + 뚜껑 해제됨]을 눌러주세요"
+                else "뚜껑 확인 구역 저장됨 — [닫힘 / 해제됨 / 빈 구역]을 각 1클릭하면 10ms 자동 보정됩니다"
             )
         return {"ok": True, "roi": list(saved) if saved is not None else None}
 
@@ -944,25 +1027,17 @@ class Panel:
 
         target_zone = str(zone or "main").strip().lower()
         if target_zone == "check_lid":
-            if self.role == "arm_cam" or self.lid_clf is None:
+            if self.role == "arm_cam" or self.lid_head is None:
                 raise ValueError("보조 뚜껑 확인 구역은 CAM 1에서만 지원합니다.")
             with self._state_lock:
                 if self.lid_roi is None:
                     raise ValueError("먼저 '뚜껑 확인 구역 지정'으로 오른쪽 작업 구역을 지정해 주세요.")
-                frames = list(self._recent_lid_rgb)[-1:]
+                frames = list(self._recent_lid_rgb)[-CHECK_LID_BURST_FRAMES:]
             if not frames:
                 raise ValueError("보조 구역 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 눌러주세요.")
             with self._clf_lock:
-                info = self.lid_clf.enroll_class(
-                    label,
-                    frames,
-                    cup_type=cup_type,
-                    is_cup=is_cup,
-                    is_transparent=is_trans,
-                    has_lid=has_lid,
-                    replace=bool(replace),
-                )
-                saved_path = self.lid_clf.save_bank(self.lid_bank)
+                info = self.lid_head.enroll(key, frames, replace=bool(replace))
+                saved_path = self.lid_head.save(self.lid_bank)
             with self._state_lock:
                 self.lid_voter.reset()
             return {
@@ -970,11 +1045,15 @@ class Panel:
                 "zone": "check_lid",
                 "label": info["label"],
                 "num_samples": int(info["num_samples"]),
+                "added_samples": int(info["added_samples"]),
                 "self_sim": float(info["self_sim"]),
                 "is_cup": bool(info["is_cup"]),
+                "trained_head": bool(info["trained_head"]),
+                "cv_acc": info["cv_acc"],
+                "fit_ms": float(info["fit_ms"]),
                 "replace": bool(replace),
                 "saved": str(saved_path),
-                "skipped_encroaching": int(info.get("skipped_encroaching", 0)),
+                "skipped_encroaching": 0,
             }
 
         with self._state_lock:
@@ -1241,12 +1320,9 @@ class Panel:
                 if has_keys
                 else {}
             )
-            has_lid_keys = bool(self.lid_clf and self.lid_clf.keys)
-            lid_slot_counts = (
-                {n: int(len(self.lid_clf.val_queries[i])) for i, n in enumerate(self.lid_clf.class_names)}
-                if has_lid_keys
-                else {}
-            )
+            lid_slot_counts = self.lid_head.slot_counts() if self.lid_head is not None else {}
+            lid_cv_acc = self.lid_head.cv_acc if self.lid_head is not None else None
+            lid_trained = bool(self.lid_head is not None and self.lid_head.is_trained)
             bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
         return {
             "fps": round(self.fps, 1),
@@ -1260,6 +1336,8 @@ class Panel:
             "lid_roi": lid_roi,
             "lid_roi_note": lid_roi_note,
             "lid_slot_counts": lid_slot_counts,
+            "lid_cv_acc": lid_cv_acc,
+            "lid_trained": lid_trained,
             "cam_index": cam_index,
             "cam_error": cam_error,
             "recording": recording,
@@ -1401,7 +1479,7 @@ async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const 
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep,zone:zone||'main'})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}
+if(res.ok){el.className='oktxt';if(isLid){const cv=d.cv_acc!=null?`, 분리도 ${Math.round(d.cv_acc*100)}%`:'';const ft=d.trained_head?` · ${Number(d.fit_ms||0).toFixed(1)}ms 헤드 자동 보정${cv}`:' (다른 상태도 등록하면 자동 보정)';el.textContent=`✓ 저장됨 (누적 ${d.num_samples}장)${ft}`;}else{const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 function enrollLid(slot){return enrollLive(slot,'check_lid');}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
@@ -1436,10 +1514,11 @@ document.getElementById('rHint').textContent=r.hint||'';
 const sc=s.slot_counts||{};const ks=Object.keys(sc);
 document.getElementById('slotInfo').textContent=ks.length?('기억: '+ks.map(k=>k==='not_cup_live'?`오답 ${sc[k]}/48`:`${k} ${sc[k]}`).join(' · ')):'등록된 기억 없음';
 const lsc=s.lid_slot_counts||{};const lks=Object.keys(lsc);
-document.getElementById('lidSlotInfo').textContent=lks.length?('보조 기억: '+lks.map(k=>k==='paper_cup_with_lid'?`닫힘 ${lsc[k]}`:(k==='paper_cup_no_lid'?`해제됨 ${lsc[k]}`:(k==='not_cup_live'?`빈구역 ${lsc[k]}`:`${k} ${lsc[k]}`))).join(' · ')):'보조 기억 없음 (지정 후 닫힘/해제됨 등록 권장)';
-const lBg=!cl.has_roi?'#2b3440':(cl.stable?(cl.lid_removed?'var(--ok)':(cl.has_lid===true?'var(--warn)':'#2b3440')):'#2b3440');
-const lFg=(cl.has_roi&&cl.stable&&(cl.lid_removed||cl.has_lid===true))?'#09110c':'var(--fg)';
-const lTxt=!cl.has_roi?'구역 미지정':(cl.stable?(cl.lid_removed?`해제됨 ${cl.confidence}`:(cl.has_lid===true?`닫힘 ${cl.confidence}`:'컵 없음')):'대기');
+const lcv=s.lid_cv_acc!=null?` · 분리도 ${Math.round(s.lid_cv_acc*100)}% (자동 보정)`:(s.lid_trained?' · 자동 보정 완료':'');
+document.getElementById('lidSlotInfo').textContent=lks.length?('보조 기억: '+lks.map(k=>k==='paper_cup_with_lid'?`닫힘 ${lsc[k]}`:(k==='paper_cup_no_lid'?`해제됨 ${lsc[k]}`:(k==='not_cup_live'?`빈구역 ${lsc[k]}`:`${k} ${lsc[k]}`))).join(' · ')+lcv):'보조 기억 없음 ([닫힘 / 해제됨 / 빈 구역] 각 1클릭 → 자동 보정)';
+const lBg=!cl.has_roi?'#2b3440':((cl.moving||cl.status==='MOVING')?'#3b4252':(cl.stable?(cl.lid_removed?'var(--ok)':(cl.has_lid===true?'var(--warn)':'#2b3440')):'#2b3440'));
+const lFg=(cl.has_roi&&!cl.moving&&cl.status!=='MOVING'&&cl.stable&&(cl.lid_removed||cl.has_lid===true))?'#09110c':'var(--fg)';
+const lTxt=!cl.has_roi?'구역 미지정':((cl.moving||cl.status==='MOVING')?'이동 중':(cl.stable?(cl.lid_removed?`해제됨 ${cl.confidence}`:(cl.has_lid===true?`닫힘 ${cl.confidence}`:'빈 구역')):'대기'));
 document.getElementById('lidBadge').innerHTML=`<span class="pill" style="background:${lBg};color:${lFg}">${escHtml(lTxt)}</span>`;
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
