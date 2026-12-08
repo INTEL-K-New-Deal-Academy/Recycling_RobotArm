@@ -175,3 +175,91 @@ def test_go_stops_when_not_arrived(make_arm, monkeypatch):
     with pytest.raises(cup_arm.RobotError, match="도착하지 못해"):
         arm.go("approach_cup")
     assert stopped
+
+
+# ── 자세 사이 이동 (#120) ─────────────────────────────────────────────────
+def test_sync_speeds_proportional(make_arm):
+    """가장 많이 도는 관절이 speed, 나머지는 회전량에 비례. 아주 조금 도는 관절도 0(=최고 속도)이 되지 않는다"""
+    arm = make_arm()
+    now = arm.bot.positions()
+    goals = {1: now[1] + 1000, 2: now[2] - 250, 3: now[3] + 1, 4: now[4]}
+    sp = arm.bot._sync_speeds(goals, 200)
+    assert sp[1] == 200 and sp[2] == 50
+    assert sp[3] == soarm_robot.SYNC_MIN_SPEED and sp[4] == soarm_robot.SYNC_MIN_SPEED
+
+
+def test_sync_move_arrives_together(make_arm):
+    """sync 이동: 도중에 재 보면 관절마다 간 비율이 비슷하다 (예전 방식은 조금 도는 관절이 먼저 끝남)"""
+    import time
+    arm = make_arm()
+    start = arm.bot.positions()
+    goals = {1: start[1] + 800, 2: start[2] + 200, 3: start[3] - 400}
+    arm.bot._move_positions(goals, 400, sync=True)
+    time.sleep(1.0)                                   # 800틱 / 400틱·초 = 2초 중 절반쯤
+    mid = arm.bot.positions()
+    frac = [abs(mid[s] - start[s]) / abs(goals[s] - start[s]) for s in goals]
+    assert 0.2 < min(frac) and max(frac) - min(frac) < 0.15
+    assert arm.bot.wait_until_settled(timeout=5)
+
+
+def test_go_uses_sync_from_config(make_arm, monkeypatch):
+    arm = make_arm()
+    assert load_config()["motion"]["sync_joints"] is True
+    got = {}
+    real = arm.bot.go_pose
+
+    def spy(name, *a, **k):
+        got[name] = k.get("sync")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(arm.bot, "go_pose", spy)
+    arm.go("pour_tilt")
+    assert got["pour_tilt"] is True
+    arm.sync = False
+    arm.go("pour_ready")
+    assert got["pour_ready"] is False
+
+
+def test_home_folds_arm_before_base(make_arm, monkeypatch):
+    """대기 자세: 베이스는 그대로 두고 팔을 먼저 접은 뒤(1단계) 대기 자세로 (2단계)"""
+    arm = make_arm()
+    arm.go("paper_bin")
+    base_before = arm.bot.angles()[1]
+    home = arm.bot.poses()["home"]["angles"]
+    assert abs(home[1] - base_before) >= arm.fold_min_base_deg
+    calls = []
+    real_move_all, real_go = arm.bot.move_all, arm.bot.go_pose
+    monkeypatch.setattr(arm.bot, "move_all", lambda ang, *a, **k: (
+        calls.append(("fold", set(ang), arm.bot.angles()[1])), real_move_all(ang, *a, **k)))
+    monkeypatch.setattr(arm.bot, "go_pose", lambda n, *a, **k: (
+        calls.append(("go", n, arm.bot.angles())), real_go(n, *a, **k)))
+    arm.home()
+    assert [c[0] for c in calls] == ["fold", "go"]
+    assert 1 not in calls[0][1]                       # 1단계에서 베이스는 안 움직임
+    folded = calls[1][2]                              # 2단계 직전: 베이스는 그대로, 팔은 대기 자세 값
+    assert folded[1] == pytest.approx(base_before, abs=1.0)
+    for sid in arm.fold_joints:
+        assert folded[sid] == pytest.approx(home[sid], abs=1.0)
+    now = arm.bot.angles()
+    for sid in range(1, 6):
+        assert now[sid] == pytest.approx(home[sid], abs=1.0)
+
+
+def test_home_goes_at_once_when_base_close(make_arm, monkeypatch):
+    arm = make_arm()
+    arm.go("approach_cup")
+    arm.fold_min_base_deg = 360                       # 베이스가 거의 안 도는 경우와 같게
+    folded = []
+    monkeypatch.setattr(arm.bot, "move_all", lambda *a, **k: folded.append(True))
+    arm.home()
+    assert not folded
+
+
+def test_safe_stop_also_folds(make_arm, monkeypatch):
+    arm = make_arm()
+    arm.go("paper_bin")
+    folded = []
+    real = arm.bot.move_all
+    monkeypatch.setattr(arm.bot, "move_all", lambda ang, *a, **k: (folded.append(set(ang)), real(ang, *a, **k)))
+    arm.safe_stop()
+    assert folded and 1 not in folded[0]

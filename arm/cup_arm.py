@@ -55,6 +55,13 @@ class CupArm:
         self.timeout = float(config.get("pose_timeout_sec", 10.0))
         # 판자 통과를 할지 (config.yaml board.enabled, 12/4 회의로 일단 끔). 없으면 예전처럼 한다
         self.use_board = bool(config.get("board", {}).get("enabled", True))
+        # 자세 사이 이동 (#120). config.yaml motion 이 없으면(예전 설정 파일) 아래 기본값
+        motion = config.get("motion") or {}
+        self.sync = bool(motion.get("sync_joints", True))       # 모든 관절이 같은 때 도착
+        fold = motion.get("home_fold") or {}
+        self.fold_home = bool(fold.get("enabled", True))        # 대기 자세: 팔 먼저 접고 베이스는 나중에
+        self.fold_joints = [int(j) for j in fold.get("joints", [2, 3, 4, 5])]
+        self.fold_min_base_deg = float(fold.get("min_base_deg", 10.0))
 
     @classmethod
     def from_config(cls, port: Optional[str] = None, *, slow: bool = False,
@@ -87,12 +94,37 @@ class CupArm:
             # 가상 팔: 아직 저장 안 한 자세는 건너뛰고 흐름만 확인한다
             log.warning("[가상 팔] 자세 '%s' 가 아직 없어 건너뜁니다", name)
             return
-        timeout = self._move_timeout(saved.get(name, {}).get("angles", {}), speed)
-        self.bot.go_pose(name, speed=speed, wait=False)       # 자세가 없으면 RobotError
+        target = saved.get(name, {}).get("angles", {})
+        if key == "home" and target:
+            self._fold_before_home(name, target, speed)
+        timeout = self._move_timeout(target, speed)
+        self.bot.go_pose(name, speed=speed, wait=False, sync=self.sync)   # 자세가 없으면 RobotError
+        self._wait_arrived(name, timeout)
+
+    def _fold_before_home(self, name: str, target: dict, speed: int) -> None:
+        """대기 자세 1단계 (#120): 베이스는 그대로 두고 어깨·팔꿈치·손목을 대기 자세 값으로 먼저 접는다.
+
+        한 번에 가면 베이스가 도는 동안 팔이 펴진 채(또는 처진 채) 벨트 위를 지나간다.
+        접은 뒤 go() 가 베이스만 돌린다 (나머지 관절은 이미 도착해 있음). 베이스가 조금만 돌면 건너뛴다.
+        """
+        if not self.fold_home:
+            return
+        now = self.bot.angles()
+        if target.get(1) is None or now.get(1) is None or abs(target[1] - now[1]) < self.fold_min_base_deg:
+            return
+        fold = {sid: target[sid] for sid in self.fold_joints if sid != 1 and target.get(sid) is not None}
+        if not fold:
+            return
+        log.info("자세 이동: %s 1단계 — 팔 먼저 접기 (베이스 %.0f° 는 다음에)", name, target[1] - now[1])
+        timeout = self._move_timeout(fold, speed)
+        self.bot.move_all(fold, speed=speed, sync=self.sync)
+        self._wait_arrived(f"{name} (팔 접기)", timeout)
+
+    def _wait_arrived(self, label: str, timeout: float) -> None:
         if not self.bot.wait_until_settled(timeout=timeout):
             # 도착 전에 다음 자세로 넘어가면 팔이 엉뚱한 경로로 지름길을 간다 — 그 자리에서 멈춘다
             self.bot.stop()
-            raise RobotError(f"자세 '{name}' 에 {timeout:.0f}초 안에 도착하지 못해 멈췄습니다 "
+            raise RobotError(f"자세 '{label}' 에 {timeout:.0f}초 안에 도착하지 못해 멈췄습니다 "
                              "(무언가에 걸렸거나 토크가 약함)")
 
     def _move_timeout(self, target_deg: dict, speed: int) -> float:
