@@ -7,8 +7,8 @@ Wants=network-online.target
 
 [Service]
 User=intel
-# 지금 Pi 는 시험 복사본(~/arm-test)에서 돈다. 저장소 checkout 에서 돌리려면 이 경로를 바꾼다 (예: /home/intel/Recycling_RobotArm/arm)
-WorkingDirectory=/home/intel/arm-test
+# 저장소 checkout 에서 바로 돈다 (#122). 예전 시험 복사본 ~/arm-test 는 백업으로만 남겨 둔다
+WorkingDirectory=/home/intel/Recycling_RobotArm/arm
 ExecStart=/usr/bin/python3 -u arm_ui.py
 Restart=on-failure
 RestartSec=5

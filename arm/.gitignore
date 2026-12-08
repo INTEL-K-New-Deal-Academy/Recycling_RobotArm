@@ -4,3 +4,16 @@ __pycache__/
 # 녹화 데이터는 팀 공유 드라이브에 (CLAUDE.md 4.5). 캘리브레이션은 Git 에 올리고,
 # 자세(data/poses.json)는 #37 티칭을 마친 뒤 올린다 (아직 없음)
 data/recordings/
+# 시험 화면(arm_ui)이 Pi 에서 실행 중에 쓰는 실측값·기록 (#122). Pi 가 저장소 checkout 에서 돌므로
+# git pull·checkout 이 이 값을 덮지 않게, 실수로 커밋되지 않게 뺀다. 올릴 때는 따로 PR 로
+data/poses.json
+data/pose_sets/
+data/pose_speeds.json
+data/speed.json
+data/step_sequence.json
+data/leader_calibration.json
+data/auto_vision.json
+data/trials.jsonl
+*.bak
+*.bak-*
+arm_ui.log
