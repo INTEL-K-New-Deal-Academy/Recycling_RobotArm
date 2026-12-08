@@ -58,6 +58,8 @@ class CupArm:
         # 자세 사이 이동 (#120). config.yaml motion 이 없으면(예전 설정 파일) 아래 기본값
         motion = config.get("motion") or {}
         self.sync = bool(motion.get("sync_joints", True))       # 모든 관절이 같은 때 도착
+        # 이 자세로 갈 때만 예전 방식(관절마다 같은 속도). 뚜껑 열기는 예전 방식으로 티칭·시험했다
+        self.no_sync = set(motion.get("no_sync_poses", ["hook_ready", "hook_engage", "hook_pull", "hook_clear"]) or [])
         fold = motion.get("home_fold") or {}
         self.fold_home = bool(fold.get("enabled", True))        # 대기 자세: 팔 먼저 접고 베이스는 나중에
         self.fold_joints = [int(j) for j in fold.get("joints", [2, 3, 4, 5])]
@@ -98,7 +100,8 @@ class CupArm:
         if key == "home" and target:
             self._fold_before_home(name, target, speed)
         timeout = self._move_timeout(target, speed)
-        self.bot.go_pose(name, speed=speed, wait=False, sync=self.sync)   # 자세가 없으면 RobotError
+        sync = self.sync and key not in self.no_sync and name not in self.no_sync
+        self.bot.go_pose(name, speed=speed, wait=False, sync=sync)        # 자세가 없으면 RobotError
         self._wait_arrived(name, timeout)
 
     def _fold_before_home(self, name: str, target: dict, speed: int) -> None:

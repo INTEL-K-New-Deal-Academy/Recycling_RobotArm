@@ -263,3 +263,14 @@ def test_safe_stop_also_folds(make_arm, monkeypatch):
     monkeypatch.setattr(arm.bot, "move_all", lambda ang, *a, **k: (folded.append(set(ang)), real(ang, *a, **k)))
     arm.safe_stop()
     assert folded and 1 not in folded[0]
+
+
+def test_lid_moves_keep_old_style(make_arm, monkeypatch):
+    """뚜껑 열기(걸쇠) 자세는 예전 방식(관절마다 같은 속도)으로 간다 (#120, 12/8)"""
+    arm = make_arm()
+    assert set(load_config()["motion"]["no_sync_poses"]) == {"hook_ready", "hook_engage", "hook_pull", "hook_clear"}
+    got = {}
+    real = arm.bot.go_pose
+    monkeypatch.setattr(arm.bot, "go_pose", lambda n, *a, **k: (got.__setitem__(n, k.get("sync")), real(n, *a, **k)))
+    arm.remove_lid()
+    assert got == {"hook_ready": False, "hook_engage": False, "hook_pull": False, "hook_clear": False}
