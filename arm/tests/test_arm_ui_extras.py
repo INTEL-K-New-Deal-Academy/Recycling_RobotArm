@@ -180,3 +180,39 @@ def test_stop_during_run_does_not_block_jog(ui):
     assert not ui.cancel.is_set()
     ui.cmd("torque", {"on": True})
     assert "목표" in ui.cmd("jog", {"joint": 1, "deg": 1})
+
+
+def _make_set(ui, tmp_path, name="세트A"):
+    ui.bot.save_pose("home")
+    ui.bot.save_pose("lift_cup")
+    d = tmp_path / "pose_sets"
+    d.mkdir(exist_ok=True)
+    shutil.copy(tmp_path / "poses.json", d / f"{name}.json")
+    return d
+
+
+def test_set_edit_saves_only_changed_joint_as_new_set(ui, tmp_path):
+    """세트 자세 관절각 고치기 (#130): 바꾼 관절만 바뀌고, 원래 세트·poses.json 은 그대로"""
+    d = _make_set(ui, tmp_path)
+    before = A.set_detail("세트A")["poses"]
+    lift = next(p for p in before if p["name"] == "lift_cup")
+    new_deg = round(lift["deg"]["3"] + 5.0, 1)
+    msg = ui.cmd("set_edit_save", {"name": "세트A", "changes": {"lift_cup": {"3": new_deg}}, "save_as": "세트A_수정"})
+    assert "세트A_수정" in msg
+    after = {p["name"]: p for p in A.set_detail("세트A_수정")["poses"]}
+    assert after["lift_cup"]["deg"]["3"] == pytest.approx(new_deg, abs=0.2)
+    for sid in ("1", "2", "4", "5", "6"):
+        assert after["lift_cup"]["deg"][sid] == lift["deg"][sid]
+    assert after["lift_cup"]["edited"]
+    assert A.set_detail("세트A")["poses"] == before                 # 원래 세트 그대로
+    assert json.loads((d / "세트A.json").read_text(encoding="utf-8")) == \
+        json.loads((tmp_path / "poses.json").read_text(encoding="utf-8"))
+
+
+def test_set_edit_overwrite_backs_up_and_protected_refused(ui, tmp_path):
+    d = _make_set(ui, tmp_path)
+    ui.cmd("set_edit_save", {"name": "세트A", "changes": {"home": {"2": 1.0}}})
+    assert list(d.glob("세트A.json.bak-edit-*"))
+    _make_set(ui, tmp_path, name="새시도4_2단계_후크_개선_")
+    with pytest.raises(ValueError, match="보호"):
+        ui.cmd("set_edit_save", {"name": "새시도4_2단계_후크_개선_", "changes": {"home": {"2": 1.0}}})

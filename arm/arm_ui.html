@@ -239,6 +239,111 @@ psRefresh();
 <!-- ===== 자세 세트 끝 ===== -->
 
  
+<!-- ===== 세트 자세 관절각 편집 (추가, 2026-12-09) ===== -->
+<section id="setEdit" style="margin:16px 0;padding:12px;border:1px solid #ccc;border-radius:10px">
+  <h3 style="margin:0 0 8px">세트 자세 관절각 고치기</h3>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+    <select id="seList" style="padding:6px;min-width:260px"></select>
+    <button onclick="seOpen()">열기</button>
+    <span id="seInfo" style="font-size:14px;color:#555"></span>
+  </div>
+  <div id="seTable" style="margin-top:8px;overflow-x:auto"></div>
+  <div id="seSave" style="display:none;margin-top:8px">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <label><input type="radio" name="seMode" value="new" checked onchange="seMark()"> 새 이름으로 저장</label>
+      <input id="seNewName" style="padding:6px;min-width:220px">
+      <label><input type="radio" name="seMode" value="over" onchange="seMark()"> 이 세트에 덮어쓰기</label>
+      <button onclick="seSaveGo()" style="font-weight:700">고친 값 저장</button>
+      <button onclick="seOpen(SE.name)">되돌리기 (다시 읽기)</button>
+    </div>
+    <div style="font-size:13px;color:#777;margin-top:4px">각도는 위 「관절」 칸에 보이는 값(°)과 같은 기준입니다. 노란 칸이 바뀐 값이고, 바꾼 관절만 저장됩니다.
+      덮어쓰면 이전 파일은 <code>pose_sets/&lt;세트&gt;.json.bak-edit-…</code> 로 남습니다.
+      지금 동작(<code>poses.json</code>)은 바뀌지 않으니, 저장한 세트를 위 「불러오기」로 적용하세요.</div>
+  </div>
+  <div id="seMsg" style="margin-top:6px;font-size:14px"></div>
+</section>
+<style>
+  #seTable table { border-collapse: collapse; font-size: 14px; }
+  #seTable th, #seTable td { border-bottom: 1px solid #e5e5e5; padding: 3px 6px; text-align: right; white-space: nowrap; }
+  #seTable th:first-child, #seTable td:first-child { text-align: left; }
+  #seTable input { width: 72px; padding: 3px; text-align: right; font: inherit; }
+  #seTable input.chg { background: #fff3c4; border-color: #d9a400; }
+  #seTable td.ts { color: #888; font-size: 12px; text-align: left; }
+</style>
+<script>
+const SE_J = {1: '베이스', 2: '어깨', 3: '팔꿈치', 4: '손목 굽힘', 5: '손목 회전', 6: '그리퍼'};
+let SE = null;   // 열어 둔 세트 {name, protected, poses:[{name, deg:{id:도}}]}
+async function seApi(name, body) {
+  const r = await fetch('/api/' + name, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  return r.json();
+}
+function seMsg(t, ok) { const m = document.getElementById('seMsg'); m.textContent = (ok ? '' : '⚠ ') + t; m.style.color = ok ? '#1f9d55' : '#d64545'; }
+async function seRefresh() {
+  try {
+    const s = await (await fetch('/api/state')).json();
+    const sel = document.getElementById('seList'), cur = sel.value;
+    const sets = s.pose_sets || [];
+    sel.innerHTML = sets.length ? sets.map(p => `<option value="${p.name}">${p.name} · ${p.count}개 · ${p.time}</option>`).join('')
+                                : '<option value="">저장된 세트 없음</option>';
+    if (cur) sel.value = cur;
+  } catch (e) {}
+}
+async function seOpen(name) {
+  const n = name || document.getElementById('seList').value;
+  if (!n) return;
+  const d = await seApi('set_detail', {name: n});
+  if (!d.ok) return seMsg(d.msg, false);
+  SE = d.msg; seDraw(); seMsg(`'${SE.name}' 자세 ${SE.poses.length}개를 열었어요`, true);
+}
+function seDraw() {
+  const ids = Object.keys(SE_J);
+  document.getElementById('seInfo').textContent = SE.protected ? `'${SE.name}' 은 보호된 세트라 새 이름으로만 저장됩니다` : '';
+  document.getElementById('seTable').innerHTML = `<table><thead><tr><th>자세</th>${ids.map(i => `<th>${SE_J[i]}</th>`).join('')}<th>저장 시각</th></tr></thead><tbody>` +
+    SE.poses.map((p, r) => `<tr><td><b>${p.name}</b></td>${ids.map(i => `<td><input type="number" step="0.1" data-r="${r}" data-j="${i}" value="${p.deg[i] ?? ''}" ${p.deg[i] == null ? 'disabled' : ''} oninput="seMark()"></td>`).join('')}<td class="ts">${p.edited ? '고침 ' + p.edited : (p.timestamp || '')}</td></tr>`).join('') +
+    '</tbody></table>';
+  document.getElementById('seSave').style.display = '';
+  const now = new Date(), pad = x => String(x).padStart(2, '0');
+  document.getElementById('seNewName').value = `${SE.name}_수정_${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  document.querySelector('input[name=seMode][value=over]').disabled = SE.protected;
+  if (SE.protected) document.querySelector('input[name=seMode][value=new]').checked = true;
+  seMark();
+}
+function seChanges() {
+  const out = {};
+  document.querySelectorAll('#seTable input[data-r]').forEach(inp => {
+    const p = SE.poses[+inp.dataset.r], old = p.deg[inp.dataset.j], v = inp.value.trim();
+    const changed = v !== '' && old != null && Math.abs(parseFloat(v) - old) >= 0.05;
+    inp.classList.toggle('chg', changed);
+    if (changed) (out[p.name] = out[p.name] || {})[inp.dataset.j] = parseFloat(v);
+  });
+  return out;
+}
+function seMark() {
+  const c = seChanges(), n = Object.values(c).reduce((a, j) => a + Object.keys(j).length, 0);
+  document.getElementById('seNewName').disabled = document.querySelector('input[name=seMode]:checked').value !== 'new';
+  if (SE) seMsg(n ? `바뀐 값 ${n}개 (자세 ${Object.keys(c).length}개)` : '바뀐 값 없음', true);
+}
+async function seSaveGo() {
+  if (!SE) return;
+  const changes = seChanges();
+  if (!Object.keys(changes).length) return seMsg('바뀐 값이 없어요', false);
+  const over = document.querySelector('input[name=seMode]:checked').value === 'over';
+  const saveAs = over ? '' : document.getElementById('seNewName').value.trim();
+  if (!over && !saveAs) return seMsg('새 세트 이름을 적어 주세요', false);
+  const lines = Object.entries(changes).map(([p, j]) => `${p}: ` + Object.entries(j).map(([i, v]) => `${SE_J[i]} ${v}°`).join(', ')).join('\n');
+  if (!confirm(`${over ? `'${SE.name}' 세트에 덮어쓸까요?` : `'${saveAs}' 새 세트로 저장할까요?`}\n\n${lines}`)) return;
+  const d = await seApi('set_edit_save', {name: SE.name, changes, save_as: saveAs});
+  seMsg(d.msg, d.ok);
+  if (d.ok) {
+    await seRefresh(); if (typeof psRefresh === 'function') psRefresh();
+    const target = over ? SE.name : saveAs.replace(/[^0-9A-Za-z가-힣_-]+/g, '_').slice(0, 40);
+    document.getElementById('seList').value = target;
+    const keep = d.msg; await seOpen(target); seMsg(keep, true);
+  }
+}
+seRefresh(); setInterval(seRefresh, 5000);
+</script>
+<!-- ===== 세트 자세 관절각 편집 끝 ===== -->
 <!-- ===== 속도·벨트 (추가) ===== -->
 <section id="speedBelt" style="margin:16px 0;padding:12px;border:1px solid #ccc;border-radius:10px">
   <h3 style="margin:0 0 8px">로봇팔 속도 · 컨베이어</h3>
