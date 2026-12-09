@@ -15,13 +15,18 @@ if str(_REPO) not in sys.path:
 from vision.cam_panel import Panel, make_handler
 from vision.pickup_offset import (
     PICKUP_JOINTS,
+    CmScaleConfig,
     PickupOffsetRLS,
     PickupRef,
     PickupRLSConfig,
+    calibrate_scale_from_shift,
+    compute_offset_payload,
+    load_cm_scale,
     load_pickup_ref,
+    save_cm_scale,
     save_pickup_ref,
 )
-from vision.vision_client import CUP_KEYS, VisionClient
+from vision.vision_client import CUP_KEYS, FakeVisionClient, VisionClient
 
 
 class TestPickupOffsetAndRLS(unittest.TestCase):
@@ -125,6 +130,132 @@ class TestPickupOffsetAndRLS(unittest.TestCase):
             fb_rst = cli.report_pickup_feedback(None, reset=True)
             self.assertTrue(fb_rst["reset"])
             self.assertEqual(cli.get_offset()["suggested_delta_deg"]["1"], 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_issue110_cm_scale_calibration_range_and_arm_cam_http_contract(self) -> None:
+        """이슈 #110: 팔캠 컵 위치 차이(cm) 산출, 2cm 1클릭 보정, ±3cm 초과 차단, config.yaml 로드, HTTP 계약 검증."""
+        import json
+        import urllib.request
+
+        # 1) vision/config.yaml 에서 arm_cam / cam1 offset_cm 설정 로드 검증
+        arm_cfg = load_cm_scale("arm_cam", use_override=False)
+        cam1_cfg = load_cm_scale("cam1", use_override=False)
+        self.assertGreater(arm_cfg.px_per_cm_x, 5.0)
+        self.assertAlmostEqual(arm_cfg.max_offset_cm, 3.0, places=2)
+        self.assertGreater(cam1_cfg.px_per_cm_x, 5.0)
+
+        # 2) 픽셀 이동으로 px_per_cm + 축 부호 + swap_xy 자동 보정 검증
+        sc_norm = calibrate_scale_from_shift((160.0, 120.0), (208.0, 121.0), known_dx_cm=2.0)
+        self.assertAlmostEqual(sc_norm.px_per_cm_x, 24.0, places=2)
+        self.assertEqual(sc_norm.sign_x, 1)
+        self.assertFalse(sc_norm.swap_xy)
+        self.assertTrue(sc_norm.calibrated)
+        self.assertEqual(sc_norm.pixels_to_cm(24.0, -12.0), (1.0, -0.5))
+
+        # 세로축 이동(swap_xy=True) 및 음수 부호 자동 판별
+        sc_swap = calibrate_scale_from_shift((160.0, 120.0), (161.0, 80.0), known_dx_cm=2.0)
+        self.assertTrue(sc_swap.swap_xy)
+        self.assertEqual(sc_swap.sign_x, -1)
+        self.assertAlmostEqual(sc_swap.px_per_cm_x, 20.0, places=2)
+        self.assertEqual(sc_swap.pixels_to_cm(0.0, -20.0), (1.0, 0.0))
+
+        # 너무 작은 픽셀 변화(<2px) 거부
+        with self.assertRaises(ValueError):
+            calibrate_scale_from_shift((160.0, 120.0), (160.5, 120.0), known_dx_cm=2.0)
+
+        # 저장/로드 원자성
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "cm_scale_arm_cam.json"
+            save_cm_scale(sp, sc_norm)
+            loaded = load_cm_scale("arm_cam", override_path=sp, use_override=True)
+            self.assertAlmostEqual(loaded.px_per_cm_x, 24.0, places=2)
+            self.assertTrue(loaded.calibrated)
+
+        # 3) arm_cam Panel(:8766 역할, 320x240) HTTP 실동작 검증:
+        #    기준점 저장 -> +2cm 보정 -> ±1/±2cm(뚜껑 O/X) 판별 -> +3.5cm 초과 시 ok=False -> /cup 12키 불변
+        p = Panel(cam_index=3, fake=True, width=320, height=240, bank=Path("nonexistent.npz"), follow=True, role="arm_cam")
+        # 정위치(center_px=(160, 120), center128=(64, 64))
+        for _ in range(3):
+            p._update_cup("paper_cup_with_lid", True, 0.94, True, bbox128=(44, 30, 84, 98), center128=(64.0, 64.0), frame_wh=(320, 240))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(p))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            cli = VisionClient(host="127.0.0.1", port=port)
+            # 기준점 저장 전에는 ok=False
+            self.assertFalse(cli.get_offset()["ok"])
+
+            # 기준점 저장
+            ref_res = cli.set_pickup_ref()
+            self.assertTrue(ref_res["has_ref"])
+            self.assertEqual(ref_res["ref"]["ref_center_px"], [160.0, 120.0])
+
+            # 컵을 +2.0cm(= +40px -> x=200px -> u=80.0/128) 옮기고 1클릭 보정 -> 20 px/cm 학습
+            for _ in range(3):
+                p._update_cup("paper_cup_with_lid", True, 0.93, True, bbox128=(60, 30, 100, 98), center128=(80.0, 64.0), frame_wh=(320, 240))
+            cal = cli.calibrate_pickup_scale(known_dx_cm=2.0)
+            self.assertTrue(cal["ok"])
+            self.assertAlmostEqual(cal["scale"]["px_per_cm_x"], 20.0, places=1)
+            self.assertTrue(cal["scale"]["calibrated"])
+
+            # ±1cm, ±2cm (뚜껑 O / 뚜껑 X 모두) 정확 판별 확인
+            for true_dx, true_dy, status, lid in [
+                (+1.0, 0.0, "paper_cup_with_lid", True),
+                (-1.0, +0.5, "paper_cup_no_lid", False),
+                (+2.0, -0.5, "paper_cup_no_lid", False),
+                (-2.0, 0.0, "cup_present", None),
+            ]:
+                cx_px = 160.0 + true_dx * 20.0
+                cy_px = 120.0 + true_dy * 20.0
+                u = cx_px / 320.0 * 128.0
+                v = cy_px / 240.0 * 128.0
+                for _ in range(3):
+                    p._update_cup(status, lid, 0.93, True, bbox128=(int(u - 16), int(v - 25), int(u + 16), int(v + 25)), center128=(u, v), frame_wh=(320, 240))
+                off = cli.get_offset()
+                for req_key in ("ok", "dx_cm", "dy_cm", "confidence", "stable", "seq", "time"):
+                    self.assertIn(req_key, off)
+                self.assertTrue(off["ok"], f"expected ok=True for {(true_dx, true_dy)}, got {off}")
+                self.assertAlmostEqual(off["dx_cm"], true_dx, delta=0.1)
+                self.assertAlmostEqual(off["dy_cm"], true_dy, delta=0.1)
+                self.assertTrue(off["stable"])
+
+            # /cup-offset 별칭 엔드포인트도 동일 계약 반환
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/cup-offset", timeout=3.0) as r:
+                alias_d = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(alias_d["ok"])
+            self.assertAlmostEqual(alias_d["dx_cm"], -2.0, delta=0.1)
+
+            # 허용 범위(3.0cm) 초과(+3.5cm = +70px -> x=230px) -> ok=False + 이유 안내
+            u_far = 230.0 / 320.0 * 128.0
+            for _ in range(3):
+                p._update_cup("paper_cup_with_lid", True, 0.92, True, bbox128=(int(u_far - 16), 30, int(u_far + 16), 98), center128=(u_far, 64.0), frame_wh=(320, 240))
+            off_far = cli.get_offset()
+            self.assertFalse(off_far["ok"])
+            self.assertFalse(off_far["in_range_cm"])
+            self.assertAlmostEqual(off_far["dx_cm"], 3.5, delta=0.1)
+            self.assertIn("허용 범위 초과", off_far["reason"])
+
+            # 오래된 프레임(age_sec > 0.6) -> ok=False
+            stale_out = compute_offset_payload(
+                {"is_cup": True, "stable": True, "confidence": 0.93, "seq": 5, "age_sec": 1.2, "center_norm": [0.5, 0.5], "center_px": [160.0, 120.0]},
+                PickupRef(ref_center_norm=(0.5, 0.5), ref_center_px=(160.0, 120.0)),
+                cm_scale=CmScaleConfig(px_per_cm_x=20.0, px_per_cm_y=20.0, max_offset_cm=3.0, max_age_sec=0.6),
+            )
+            self.assertFalse(stale_out["ok"])
+
+            # GET /cup 12키 계약 100% 불변
+            self.assertEqual(set(cli.get_cup().keys()), set(CUP_KEYS))
+
+            # FakeVisionClient 도 #110 키 반환 (이슈 #111 C쪽 fake 테스트용)
+            fc = FakeVisionClient()
+            fc.set(status="cup_present", is_cup=True, stable=True, confidence=0.91, seq=7, age_sec=0.05, center_norm=[0.575, 0.5], center_px=[184.0, 120.0])
+            foff = fc.get_offset()
+            self.assertTrue(foff["ok"])
+            self.assertAlmostEqual(foff["dx_cm"], 1.0, delta=0.05)
         finally:
             srv.shutdown()
             srv.server_close()

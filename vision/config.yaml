@@ -110,6 +110,15 @@ vision_runtime:
     fps: 15
     bg_free: true           # Option A 순수 배경 무관 공명 기본 통일 (보드 이동·조명 변화 면역, 빈 화면 대기 불필요)
     bank: "robot_state/memory/cup_bank.npz"
+    offset_cm:              # 이슈 #110 공용 픽셀 -> cm 변환 설정 (CAM 1 기준)
+      px_per_cm_x: 35.0     # TODO: 실기 1~2cm 이동 실측 후 교체
+      px_per_cm_y: 35.0     # TODO: 실기 1~2cm 이동 실측 후 교체
+      sign_x: 1             # +1 또는 -1 (벨트 진행 방향 부호)
+      sign_y: 1             # +1 또는 -1 (벨트 가로 방향 부호)
+      swap_xy: false        # true 면 카메라 세로축을 벨트 진행 방향(dx_cm)으로 매핑
+      max_offset_cm: 3.0    # 허용 범위(cm): 초과 시 ok=false
+      max_age_sec: 0.6      # 오래된 프레임 차단 기준(초)
+      calibrated: false
   arm_cam:
     camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
     port: 8766
@@ -118,6 +127,15 @@ vision_runtime:
     fps: 15
     bg_free: true           # Option A 순수 배경 무관 공명 (로봇팔 이동 대응, 빈 화면 기억 불필요)
     bank: "robot_state/memory/arm_bank.npz"
+    offset_cm:              # 이슈 #110: 팔캠 look_cup 자세 기준 컵 위치 차이(cm) 판별 설정
+      px_per_cm_x: 24.0     # TODO: 실기 실측(look_cup 자세에서 컵 ±1·±2cm 이동) 후 교체 (320x240 초기 추정치)
+      px_per_cm_y: 24.0     # TODO: 실기 실측 후 교체
+      sign_x: 1             # +1 또는 -1 (dx_cm: 벨트 진행 방향 부호 — 실측 후 확정)
+      sign_y: 1             # +1 또는 -1 (dy_cm: 벨트 가로 방향 부호 — 실측 후 확정)
+      swap_xy: false        # true 면 카메라 y축을 벨트 진행 방향(dx_cm)으로 매핑
+      max_offset_cm: 3.0    # 허용 범위(cm): 초과 시 ok=false -> 집지 않고 작업자 알림
+      max_age_sec: 0.6      # 오래된 프레임 차단 기준(초)
+      calibrated: false     # 실측 반영 후 true 로 변경
     ref_center_norm: [0.675, 0.196]  # 2026-12-04 실기 암캠 ROI([0.36, 0.00, 0.99, 0.39]) 중심 실측 반영
     max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
 
