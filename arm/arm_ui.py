@@ -1590,6 +1590,82 @@ def _cmd_with_set_edit(self, name, body):
 ArmUI.cmd = _cmd_with_set_edit
 # ===== 세트 자세 관절각 편집 끝 =====
 
+
+# ===== 컵 무게 보정 (추가, 2026-12-09) =====
+# lift_cup 에서 무게를 재고 lift_cup·hook_ready 만 보정한다 (weight_comp.py). 여기는 패널 명령·상태만
+from weight_comp import WeightComp
+
+WEIGHT_CMDS = ("weight_calibrate", "weight_try", "weight_feedback", "weight_reset")
+
+
+def _weight_calibrate(ui, wc: WeightComp) -> str:
+    """빈 컵을 잡은 채 measure_pose(lift_cup)로 티칭값 그대로 가서 영점을 잰다"""
+    wc._need()
+    if ui.bot is None:
+        raise RobotError("팔이 연결돼 있지 않습니다")
+    key = wc.measure_pose
+    name = ui.cfg["poses"].get(key, key)
+    target = ui.bot.poses().get(name, {}).get("angles")
+    if not target:
+        raise RobotError(f"'{name}' 자세가 아직 없습니다")
+
+    def work(arm):
+        wc.clear()
+        arm.bot.go_pose(name, speed=arm.speed_carry, wait=False)
+        arm._wait_arrived(name, arm._move_timeout(target, arm.speed_carry))
+        wc.calibrate_empty(arm, target)           # 결과는 arm 로그로 화면 기록에 남는다
+
+    ui._start(f"빈 컵 영점 ({name})", work, [], slow=False)
+    return f"빈 컵 영점: {name} 로 가서 잽니다"
+
+
+def _weight_cmd(ui, name: str, body: dict) -> str:
+    wc = WeightComp.shared(ui.cfg)
+    if name == "weight_calibrate":
+        if ui.busy:
+            raise RobotError(f"'{ui.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
+        return _weight_calibrate(ui, wc)
+    try:
+        if name == "weight_try":
+            msg = wc.set_try(body.get("deg"))
+        elif name == "weight_feedback":
+            msg = wc.feedback(bool(body.get("success")))
+        else:
+            msg = wc.reset()
+    except (RuntimeError, ValueError) as e:
+        raise RobotError(str(e)) from None
+    ui.note(msg)
+    return msg
+
+
+_orig_cmd_weight = ArmUI.cmd
+
+
+def _cmd_with_weight(self, name, body):
+    if name in WEIGHT_CMDS:
+        return _weight_cmd(self, name, body or {})
+    if name == "record" and self.last_run:
+        last = WeightComp.shared(self.cfg).last
+        if last:      # 결과 기록에 이번 컵 무게·보정각을 함께 남긴다
+            self.last_run = {**self.last_run, "weight_w": last["w"], "weight_deg": last["applied_deg"]}
+    return _orig_cmd_weight(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_weight
+
+_orig_state_weight = ArmUI.state
+
+
+def _state_with_weight(self):
+    d = _orig_state_weight(self)
+    d["weight"] = WeightComp.shared(self.cfg).state()
+    return d
+
+
+ArmUI.state = _state_with_weight
+# ===== 컵 무게 보정 끝 =====
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 시험 화면 (티칭·단계 실행)")
     ap.add_argument("--port", default=PI_ARM_PORT, help='팔 포트. "fake" = 가상 팔 (기본: Pi 로봇팔)')

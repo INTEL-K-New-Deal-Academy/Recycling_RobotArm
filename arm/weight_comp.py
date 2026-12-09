@@ -1,0 +1,206 @@
+"""컵 무게 보정 (#131) — 컵이 무거워 팔이 처져도 hook_engage 에 티칭한 그대로 들어가게 한다.
+
+무게 지수 w 측정과 보정각 학습(RLS)은 승준 님(D) `vision/adaptive_hook.py` (#91·#117) 것을 그대로 쓴다.
+여기서는 "어느 자세에 언제 더할지"만 정한다 (12/9 C 결정):
+
+    grip_cup (그대로) → lift_cup 도착 → 처짐·부하로 무게 w 측정 → Δθ = RLS(w) (또는 시험 보정각)
+      → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함) → hook_engage 부터는 티칭값 그대로
+
+Δθ 하나를 관절 2·3·4 에 {-0.5, -0.5, +1.0} 비율로 나눠 더한다 (컵 기울기는 그대로, 위로 +Δθ ≈ 2.3mm/°).
+그리퍼(6)는 건드리지 않는다. ±6° 를 넘지 않는다.
+
+RLS 는 뚜껑 열기에 성공한 (w, Δθ) 만 배운다. 처음에는 학습값이 0 이라 보정도 0 이다:
+  1) 빈 컵을 lift_cup 에 든 채 「빈 컵 영점」 → 2) 무거운 컵에서 시험 보정각(+2° 등)으로 해 보고
+  3) 뚜껑이 잘 열리면 「성공」 → 그 (w, Δθ) 를 배워 다음부터 같은 무게면 알아서 보정한다.
+
+vision/ 을 못 불러오면(numpy 없음 등) 보정 없이 예전처럼 돈다.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger("arm")
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+
+_SHARED: dict = {}
+_LOCK = threading.Lock()
+
+
+def _import_adaptive_hook(root: Path = REPO_ROOT):
+    """root/vision/adaptive_hook.py 를 불러온다. 기본 root 는 저장소 (arm/ 의 부모)"""
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from vision import adaptive_hook  # noqa: E402  numpy 필요
+    return adaptive_hook
+
+
+class WeightComp:
+    """무게 측정 → lift_cup·hook_ready 관절 보정값. 팔 시험 패널이 실행마다 CupArm 을 새로 만들어도
+    학습값·마지막 측정값이 남도록 shared() 로 하나만 만든다."""
+
+    def __init__(self, section: Optional[dict] = None):
+        s = section or {}
+        self.enabled = bool(s.get("enabled", False))
+        self.measure_pose = str(s.get("measure_pose", "lift_cup"))
+        self.poses = [str(p) for p in (s.get("poses") or ["lift_cup", "hook_ready"])]
+        self.min_delta_deg = float(s.get("min_delta_deg", 0.1))
+        rls = Path(s.get("rls_file", "data/hook_rls.json"))
+        self.rls_path = rls if rls.is_absolute() else HERE / rls
+        self.try_delta: Optional[float] = None      # 시험 보정각 — 정하면 RLS 예측 대신 이 값을 쓴다
+        self.deltas: dict[int, float] = {}          # 지금 들고 있는 컵의 관절 보정값 (도)
+        self.last: Optional[dict] = None            # 마지막 측정 (화면·피드백용)
+        self.error: Optional[str] = None
+        self.ah = None
+        self.rls = None
+        if not self.enabled:
+            return
+        # vision/ 이 있는 폴더. 비우면 저장소(arm/ 의 부모). 저장소 밖 복사본에서 돌릴 때만 적는다 (arm/ 기준)
+        root = Path(s["vision_root"]) if s.get("vision_root") else REPO_ROOT
+        root = root if root.is_absolute() else HERE / root
+        try:
+            self.ah = _import_adaptive_hook(root)
+            self.rls = self.ah.WeightCompRLS.load(self.rls_path)
+        except Exception as e:      # noqa: BLE001  vision/ 이 없거나 numpy 가 없으면 보정 없이
+            self.error = f"vision.adaptive_hook 을 불러오지 못해 무게 보정을 끕니다: {e}"
+            log.warning(self.error)
+
+    @classmethod
+    def shared(cls, config: dict) -> "WeightComp":
+        section = config.get("weight_comp") or {}
+        key = repr(sorted(section.items()))
+        with _LOCK:
+            if key not in _SHARED:
+                _SHARED.clear()
+                _SHARED[key] = cls(section)
+            return _SHARED[key]
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.rls is not None
+
+    # ── 동작 중 ───────────────────────────────────────────────────────────
+    def offsets(self, key: str) -> dict[int, float]:
+        """key 자세로 갈 때 더할 관절 보정값. 보정하는 자세가 아니면 {}"""
+        if not self.active or key not in self.poses or key == self.measure_pose:
+            return {}
+        return dict(self.deltas)
+
+    def clear(self) -> None:
+        """컵을 놓았거나 새 컵을 잡으러 갈 때"""
+        self.deltas = {}
+
+    def measure(self, arm, key: str, target_deg: dict) -> dict[int, float]:
+        """measure_pose 에 티칭값 그대로 도착한 직후 무게를 재고 관절 보정값을 정한다.
+        돌려준 값이 있으면 호출한 쪽이 measure_pose 를 그만큼 더해 다시 간다"""
+        self.deltas = {}
+        if not self.active or key != self.measure_pose:
+            return {}
+        ah = self.ah
+        cfg = self.rls.cfg
+        target = {int(j): float(v) for j, v in target_deg.items() if v is not None and int(j) != 6}
+        try:
+            wr = ah.measure_cup_weight(arm, cfg, target_angles_deg=target)
+        except Exception as e:      # noqa: BLE001  재다가 실패해도 동작은 보정 없이 계속
+            log.warning("컵 무게를 재지 못해 보정 없이 갑니다: %s", e)
+            return {}
+        pred = float(self.rls.predict(wr.weight_index))
+        delta = float(self.try_delta) if self.try_delta is not None else pred
+        lim = float(cfg.max_corr_deg)
+        delta = max(-lim, min(lim, delta))
+        ok = bool(wr.sensor_ok)
+        if not ok:
+            delta = 0.0
+        self.last = {"time": time.strftime("%H:%M:%S"), "w": wr.weight_index, "sensor_ok": ok,
+                     "pred_deg": round(pred, 3), "applied_deg": round(delta, 3),
+                     "source": "시험" if self.try_delta is not None else "학습",
+                     "sag_deg": wr.sag_deg, "load": wr.load_raw, "feedback": None}
+        if ok and abs(delta) >= self.min_delta_deg:
+            self.deltas = {int(j): float(v) for j, v in ah.compute_joint_lift_deltas(delta, cfg).items()
+                           if abs(v) > 1e-6}
+        log.info("컵 무게: w=%.3f (처짐 %s, 부하 %s) → 보정 %+.2f° (%s%s) — %s",
+                 wr.weight_index, wr.sag_deg, wr.load_raw, delta, self.last["source"],
+                 "" if ok else ", 센서 못 읽음", ", ".join(self.poses))
+        return dict(self.deltas)
+
+    # ── 패널 명령 ─────────────────────────────────────────────────────────
+    def _need(self) -> None:
+        if not self.enabled:
+            raise RuntimeError("config.yaml weight_comp.enabled 가 false 입니다")
+        if self.rls is None:
+            raise RuntimeError(self.error or "무게 보정을 쓸 수 없습니다")
+
+    def calibrate_empty(self, arm, target_deg: dict) -> dict:
+        """빈 컵을 measure_pose 에 (티칭값 그대로) 든 상태에서 처짐·부하 기준을 저장한다"""
+        self._need()
+        cfg0 = replace(self.rls.cfg, empty_sag_baseline_deg=0.0, empty_load_baseline=0.0)
+        target = {int(j): float(v) for j, v in target_deg.items() if v is not None and int(j) != 6}
+        wr = self.ah.measure_cup_weight(arm, cfg0, target_angles_deg=target)
+        if not wr.sensor_ok:
+            raise RuntimeError("서보 각도·부하를 읽지 못했습니다")
+        sag = abs(wr.sag_deg.get(2, 0.0)) + 0.5 * abs(wr.sag_deg.get(3, 0.0))
+        load = wr.load_raw.get(2, 0.0) + 0.5 * wr.load_raw.get(3, 0.0)
+        self.rls.cfg.empty_sag_baseline_deg = round(float(sag), 3)
+        self.rls.cfg.empty_load_baseline = round(float(load), 2)
+        self.rls.cfg.empty_ref_angles_deg = {}
+        self.rls.save(self.rls_path)
+        msg = f"빈 컵 영점 저장: 처짐 {sag:.2f}°, 부하 {load:.0f}"
+        log.info(msg)
+        return {"msg": msg}
+
+    def feedback(self, success: bool) -> str:
+        """마지막 컵의 뚜껑 열기 결과. 성공이면 그때의 (w, Δθ) 를 배운다. 실패는 배우지 않는다"""
+        self._need()
+        if not self.last:
+            raise RuntimeError("아직 잰 컵이 없습니다 (lift_cup 까지 실행하세요)")
+        if self.last.get("feedback"):
+            raise RuntimeError(f"이 컵은 이미 「{self.last['feedback']}」으로 기록했습니다")
+        if not self.last["sensor_ok"]:
+            raise RuntimeError("이 컵은 무게를 못 읽어 배울 수 없습니다")
+        w, d = self.last["w"], self.last["applied_deg"]
+        if success:
+            after = self.rls.update(w, d)
+            self.rls.save(self.rls_path)
+            self.last["feedback"] = "성공"
+            msg = f"성공으로 배움: w={w:.3f}, Δθ={d:+.2f}° → 이 무게면 다음부터 {after:+.2f}°"
+        else:
+            self.last["feedback"] = "실패"
+            msg = f"실패 기록 (배우지 않음): w={w:.3f}, Δθ={d:+.2f}°. 시험 보정각을 바꿔 다시 해 보세요"
+        log.info(msg)
+        return msg
+
+    def set_try(self, value) -> str:
+        if value is None or value == "":
+            self.try_delta = None
+            return "시험 보정각 끔 — 학습값으로 보정합니다"
+        v = float(value)
+        lim = float(self.rls.cfg.max_corr_deg) if self.rls is not None else 6.0
+        if abs(v) > lim:
+            raise RuntimeError(f"시험 보정각은 ±{lim:g}° 안에서")
+        self.try_delta = v
+        return f"시험 보정각 {v:+.1f}° — 다음 컵부터 학습값 대신 이 값으로 보정합니다"
+
+    def reset(self) -> str:
+        self._need()
+        self.rls.reset()
+        self.rls.save(self.rls_path)
+        return "무게 보정 학습값을 0 으로 되돌림 (빈 컵 영점은 그대로)"
+
+    def state(self) -> dict:
+        d = {"enabled": self.enabled, "active": self.active, "error": self.error,
+             "poses": self.poses, "measure_pose": self.measure_pose,
+             "try_delta": self.try_delta, "last": self.last,
+             "deltas": {str(k): round(v, 3) for k, v in self.deltas.items()}}
+        if self.rls is not None:
+            c = self.rls.cfg
+            d.update({"theta": [round(float(x), 4) for x in self.rls.theta], "n_updates": self.rls.n_updates,
+                      "empty_sag_deg": c.empty_sag_baseline_deg, "empty_load": c.empty_load_baseline,
+                      "max_deg": c.max_corr_deg, "ratios": {str(k): v for k, v in c.joint_lift_ratios.items()}})
+        return d
