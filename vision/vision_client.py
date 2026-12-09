@@ -242,6 +242,44 @@ class VisionClient:
         ok = math.hypot(dx, dy) <= self.max_offset_norm
         return (dx, dy), ok
 
+    def get_offset(self) -> Dict[str, Any]:
+        """`GET /offset` — 기준점 대비 벨트 정지 시각 오차 및 온라인 RLS 권장 보정각을 읽는다."""
+        return self._request("/offset", method="GET")
+
+    def set_pickup_ref(
+        self,
+        ref_center_norm: Optional[Tuple[float, float]] = None,
+        clear: bool = False,
+        max_offset_norm: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-ref` — 현재 감지 컵 또는 지정 좌표를 픽업 기준점으로 저장/해제한다."""
+        body: Dict[str, Any] = {"clear": bool(clear)}
+        if ref_center_norm is not None:
+            body["ref_center_norm"] = [float(ref_center_norm[0]), float(ref_center_norm[1])]
+        if max_offset_norm is not None:
+            body["max_offset_norm"] = float(max_offset_norm)
+        return self._request("/pickup-ref", method="POST", body=body)
+
+    def report_pickup_feedback(
+        self,
+        offset_norm: Optional[Tuple[float, float]],
+        delta_deg: Optional[Dict[Any, float]] = None,
+        succeeded: bool = True,
+        attempt: int = 0,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-feedback` — 파지 성공 시 RLS 학습 갱신, 실패 시 다음 재시도 탐색 보정각을 요청한다."""
+        body: Dict[str, Any] = {
+            "succeeded": bool(succeeded),
+            "attempt": int(attempt),
+            "reset": bool(reset),
+        }
+        if offset_norm is not None:
+            body["offset_norm"] = [float(offset_norm[0]), float(offset_norm[1])]
+        if delta_deg is not None:
+            body["delta_deg"] = {str(k): float(v) for k, v in delta_deg.items()}
+        return self._request("/pickup-feedback", method="POST", body=body)
+
 
 class FakeVisionClient(VisionClient):
     """카메라·패널 없이 메인 프로그램(#42) 흐름을 테스트하는 가짜 비전 클라이언트."""
@@ -273,6 +311,24 @@ class FakeVisionClient(VisionClient):
 
     def reset_bg(self) -> None:
         self.set(status="EMPTY", is_cup=False, has_lid=None, stable=False, bbox=None, center_px=None, center_norm=None)
+
+    def get_offset(self) -> Dict[str, Any]:
+        off, ok = self.cup_offset()
+        return {
+            "has_ref": True,
+            "ref_center_norm": list(self.ref_center_norm),
+            "center_norm": self._state.get("center_norm"),
+            "offset_norm": list(off) if off is not None else None,
+            "offset_dist_norm": round(math.hypot(off[0], off[1]), 4) if off is not None else None,
+            "belt_error_norm": off[0] if off is not None else None,
+            "offset_mm": None,
+            "in_range": bool(ok),
+            "max_offset_norm": self.max_offset_norm,
+            "is_cup": bool(self._state.get("is_cup")),
+            "stable": bool(self._state.get("stable")),
+            "suggested_delta_deg": {"1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0},
+            "rls_updates": 0,
+        }
 
 
 def _format_line(d: Dict[str, Any]) -> str:
