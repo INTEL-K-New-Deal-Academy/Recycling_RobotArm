@@ -167,3 +167,69 @@ def test_limit_is_config_max_deg(make_arm, cfg):
     arm.weight.set_try(None)
     arm.weight.rls.theta[:] = [30.0, 0.0]
     assert arm.weight.rls.predict(0.0) == 25.0
+
+
+# ── hook_ready 도착 뒤 처짐 맞추기 (12/9 A 실기) ─────────────────────────────
+def _sag(monkeypatch, sag_deg: dict):
+    """가상 서보가 무거운 컵처럼 목표보다 sag_deg 만큼 덜 가서 멈추게 한다 (실제 = 목표 - 처짐)"""
+    from soarm import fake
+    ticks = {sid: d / 360 * 4095 for sid, d in sag_deg.items()}
+    orig = fake.FakeServo.step
+
+    def step(self):
+        t = ticks.get(self.id)
+        if not t or not self.mem[fake.TORQUE]:
+            return orig(self)
+        goal = self.get16(fake.GOAL)
+        self.set16(fake.GOAL, int(round(goal - t)))
+        try:
+            orig(self)
+        finally:
+            self.set16(fake.GOAL, goal)
+    monkeypatch.setattr(fake.FakeServo, "step", step)
+
+
+def _goal_deg(arm):
+    return {sid: soarm_robot.pos_to_deg(p) for sid, p in arm.bot._goals.items()}
+
+
+def test_hook_ready_holds_against_sag(make_arm, monkeypatch):
+    """무거운 컵: hook_ready 에서 처진 만큼 더 보내 실제 각도가 목표(티칭+Δθ) 0.5° 안. hook_engage 는 티칭값 그대로 보낸다"""
+    arm = make_arm()
+    arm.weight.set_try(4.0)
+    offs = {2: -2.0, 3: -2.0, 4: 4.0}
+    arm.grip("hold")
+    arm.go("lift_cup")
+    _sag(monkeypatch, {2: 3.0, 3: -2.0, 4: 1.5})
+    arm.go("hook_ready")
+    t, now = taught(arm, "hook_ready"), arm.bot.angles()
+    for sid in (2, 3, 4):
+        assert now[sid] == pytest.approx(t[sid] + offs[sid], abs=0.8), sid
+    assert set(arm.weight.last["hold"]) == {"2", "3", "4"}
+    assert arm.weight.last["hold"]["2"] == pytest.approx(2.5, abs=0.4)    # 처짐 3° - 허용 0.5°
+    arm.go("hook_engage")
+    te, g = taught(arm, "hook_engage"), _goal_deg(arm)
+    for sid in range(1, 6):
+        assert g[sid] == pytest.approx(te[sid], abs=0.1), sid             # 보낸 목표 = 티칭값 그대로
+
+
+def test_no_hold_without_comp(make_arm, monkeypatch):
+    """보정이 안 걸린 컵(학습값 0, 빈 컵)은 처져도 hook_ready 를 티칭값 그대로 보낸다 — 지금 되는 컵은 그대로"""
+    arm = make_arm()
+    arm.grip("hold")
+    arm.go("lift_cup")
+    assert not arm.weight.deltas
+    _sag(monkeypatch, {2: 3.0})
+    moved = []
+    monkeypatch.setattr(arm.bot, "move_all", lambda *a, **k: moved.append(a))
+    arm.go("hook_ready")
+    assert not moved
+    g, t = _goal_deg(arm), taught(arm, "hook_ready")
+    assert g[2] == pytest.approx(t[2], abs=0.1)
+
+
+def test_hold_extra_deadband_and_limit(make_arm):
+    w = make_arm().weight
+    assert w.hold_extra({2: 10.0, 3: 0.0}, {2: 9.7, 3: 0.4}, {}) == {}                # 0.5° 안이면 그대로
+    assert w.hold_extra({2: 10.0}, {2: 8.0}, {}) == {2: pytest.approx(1.5)}
+    assert w.hold_extra({2: 10.0}, {2: -10.0}, {2: 9.0}) == {2: pytest.approx(1.0)}  # 합이 한도 10° 까지만

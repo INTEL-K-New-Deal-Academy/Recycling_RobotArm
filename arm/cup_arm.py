@@ -108,6 +108,8 @@ class CupArm:
         offs = self.weight.offsets(key)
         if offs and target:
             self._go_offset(name, target, offs, speed, sync)
+            if self.weight.holds(key):            # 도착한 뒤 처진 만큼 더 올려 목표에 맞춘다 (hook_ready)
+                self._hold_pose(name, target, offs, speed)
         else:
             timeout = self._move_timeout(target, speed)
             self.bot.go_pose(name, speed=speed, wait=False, sync=sync)    # 자세가 없으면 RobotError
@@ -116,6 +118,24 @@ class CupArm:
             offs = self.weight.measure(self, key, target)
             if offs:                              # 처진 만큼 올려 다시 맞춘다
                 self._go_offset(name, target, offs, speed, sync)
+
+    def _hold_pose(self, name: str, target: dict, offs: dict, speed: int) -> None:
+        """무거운 컵으로 도착한 뒤 실제 각도를 재서, 목표(티칭값+보정)보다 처진 관절만 그만큼 더 보낸다.
+        관절마다 목표 각도에 맞추는 것이라 컵 높이·기울기 모두 목표 그대로가 된다. 몇 번 되풀이한다"""
+        goal = {sid: a + offs.get(sid, 0.0) for sid, a in target.items() if sid != 6 and a is not None}
+        cmd: dict[int, float] = {}                # 관절별로 지금까지 더한 양 (도)
+        for _ in range(self.weight.hold_iters):
+            extra = self.weight.hold_extra(goal, self.bot.angles(), cmd)
+            if not extra:
+                break
+            for sid, d in extra.items():
+                cmd[sid] = cmd.get(sid, 0.0) + d
+            log.info("  └ %s 처짐 맞추기: %s", name,
+                     ", ".join(f"{sid}번 {cmd[sid]:+.2f}°" for sid in sorted(cmd)))
+            send = {sid: goal[sid] + cmd[sid] for sid in cmd}
+            self.bot.move_all(send, speed=speed, sync=False)
+            self._wait_arrived(name, self._move_timeout(send, speed))
+        self.weight.note_hold(cmd)
 
     def _go_offset(self, name: str, target: dict, offs: dict, speed: int, sync: bool) -> None:
         """티칭한 자세에 관절 보정값(도)을 더해 간다 (컵 무게 보정). 그리퍼(6)는 그대로"""

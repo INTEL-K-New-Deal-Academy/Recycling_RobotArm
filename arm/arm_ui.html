@@ -205,7 +205,7 @@ function wcDraw(){
   const sgn=v=>(v>=0?'+':'')+Number(v).toFixed(2);
   const L=W.last;
   $('wclast').innerHTML=L?`마지막 컵 (${L.time}): 무게 w <b>${L.w.toFixed(3)}</b>${L.sensor_ok?'':' <span class="no">센서 못 읽음</span>'} → 보정 <b>${sgn(L.applied_deg)}°</b> (${L.source}, 학습 예측 ${sgn(L.pred_deg)}°)`+
-    ` · 처짐 ${Object.entries(L.sag_deg).map(([j,v])=>j+'번 '+v.toFixed(1)+'°').join(', ')}${L.feedback?` · 기록: <b>${L.feedback}</b>`:''}`:'아직 잰 컵 없음 — 컵 잡기(pick)를 실행하면 lift_cup 에서 잽니다';
+    ` · 처짐 ${Object.entries(L.sag_deg).map(([j,v])=>j+'번 '+v.toFixed(1)+'°').join(', ')}${L.hold&&Object.keys(L.hold).length?` · ${(W.hold_poses||[]).join('·')} 처짐 맞추기 ${Object.entries(L.hold).map(([j,v])=>j+'번 '+sgn(v)+'°').join(', ')}`:''}${L.feedback?` · 기록: <b>${L.feedback}</b>`:''}`:'아직 잰 컵 없음 — 컵 잡기(pick)를 실행하면 lift_cup 에서 잽니다';
   $('wcok').disabled=$('wcno').disabled=!L||!!L.feedback||!L.sensor_ok;
   $('wccal').disabled=!W.active||!!S.busy||!S.connected;
   $('wcinfo').textContent=W.error?W.error:W.active?`빈 컵 영점: 처짐 ${Number(W.empty_sag_deg).toFixed(2)}°, 부하 ${Number(W.empty_load).toFixed(0)} · 배운 횟수 ${W.n_updates} · Δθ = ${W.theta[0]} + ${W.theta[1]}·w (최대 ±${W.max_deg}°) · 관절 비율 ${Object.entries(W.ratios).map(([j,r])=>j+'번 '+r).join(', ')}`:'';

@@ -4,7 +4,8 @@
 여기서는 "어느 자세에 언제 더할지"만 정한다 (12/9 C 결정):
 
     grip_cup (그대로) → lift_cup 도착 → 처짐·부하로 무게 w 측정 → Δθ = RLS(w) (또는 시험 보정각)
-      → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함) → hook_engage 부터는 티칭값 그대로
+      → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함 → 도착 뒤 처진 만큼 관절마다 더 맞춤, 12/9 A)
+      → hook_engage 부터는 티칭값 그대로
 
 Δθ 하나를 관절 2·3·4 에 {-0.5, -0.5, +1.0} 비율로 나눠 더한다 (컵 기울기는 그대로, 위로 +Δθ ≈ 2.3mm/°).
 그리퍼(6)는 건드리지 않는다. config.yaml weight_comp.max_deg(기본 15°) 를 넘지 않는다.
@@ -53,6 +54,12 @@ class WeightComp:
         self.poses = [str(p) for p in (s.get("poses") or ["lift_cup", "hook_ready"])]
         self.min_delta_deg = float(s.get("min_delta_deg", 0.1))
         self.max_deg = float(s.get("max_deg", 15.0))    # 보정 한도. adaptive_hook 기본(±6°) 대신 이 값 (12/9 C)
+        # 도착 뒤 처짐 맞추기 (12/9 A): 이 자세들은 도착한 뒤 실제 각도를 재서 처진 만큼 더 보낸다
+        self.hold_poses = [str(p) for p in (s.get("hold_poses") or [])]
+        self.hold_joints = [int(j) for j in (s.get("hold_joints") or [2, 3, 4])]
+        self.hold_deadband_deg = float(s.get("hold_deadband_deg", 0.5))
+        self.hold_iters = int(s.get("hold_iters", 3))
+        self.hold_max_deg = float(s.get("hold_max_deg", 10.0))
         rls = Path(s.get("rls_file", "data/hook_rls.json"))
         self.rls_path = rls if rls.is_absolute() else HERE / rls
         self.try_delta: Optional[float] = None      # 시험 보정각 — 정하면 RLS 예측 대신 이 값을 쓴다
@@ -94,6 +101,33 @@ class WeightComp:
         if not self.active or key not in self.poses or key == self.measure_pose:
             return {}
         return dict(self.deltas)
+
+    def holds(self, key: str) -> bool:
+        """key 자세에서 도착 뒤 처짐 맞추기를 할지. 보정이 걸린 컵(deltas 있음)에만 한다"""
+        return bool(self.active and self.deltas and key in self.hold_poses and key != self.measure_pose)
+
+    def hold_extra(self, goal: dict, now: dict, done: dict) -> dict[int, float]:
+        """목표 각도 goal 과 실제 각도 now 를 비교해 관절마다 더 보낼 양(도). 허용 범위(deadband) 안이면 0.
+        done 은 지금까지 더한 양 — 합이 hold_max_deg 를 넘지 않게 자른다"""
+        db, lim = self.hold_deadband_deg, self.hold_max_deg
+        out: dict[int, float] = {}
+        for sid in self.hold_joints:
+            g, a = goal.get(sid), now.get(sid)
+            if g is None or a is None:
+                continue
+            err = float(g) - float(a)
+            if abs(err) <= db:
+                continue
+            d = err - db if err > 0 else err + db          # 허용 범위를 넘는 만큼만
+            prev = done.get(sid, 0.0)
+            d = max(-lim, min(lim, prev + d)) - prev
+            if abs(d) >= 0.05:
+                out[sid] = d
+        return out
+
+    def note_hold(self, added: dict) -> None:
+        if self.last is not None:
+            self.last["hold"] = {str(k): round(v, 2) for k, v in added.items()}
 
     def clear(self) -> None:
         """컵을 놓았거나 새 컵을 잡으러 갈 때"""
@@ -198,7 +232,7 @@ class WeightComp:
     def state(self) -> dict:
         d = {"enabled": self.enabled, "active": self.active, "error": self.error,
              "poses": self.poses, "measure_pose": self.measure_pose,
-             "try_delta": self.try_delta, "last": self.last,
+             "try_delta": self.try_delta, "last": self.last, "hold_poses": self.hold_poses,
              "deltas": {str(k): round(v, 3) for k, v in self.deltas.items()}}
         if self.rls is not None:
             c = self.rls.cfg
