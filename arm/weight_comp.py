@@ -7,7 +7,7 @@
       → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함) → hook_engage 부터는 티칭값 그대로
 
 Δθ 하나를 관절 2·3·4 에 {-0.5, -0.5, +1.0} 비율로 나눠 더한다 (컵 기울기는 그대로, 위로 +Δθ ≈ 2.3mm/°).
-그리퍼(6)는 건드리지 않는다. ±6° 를 넘지 않는다.
+그리퍼(6)는 건드리지 않는다. config.yaml weight_comp.max_deg(기본 15°) 를 넘지 않는다.
 
 RLS 는 뚜껑 열기에 성공한 (w, Δθ) 만 배운다. 처음에는 학습값이 0 이라 보정도 0 이다:
   1) 빈 컵을 lift_cup 에 든 채 「빈 컵 영점」 → 2) 무거운 컵에서 시험 보정각(+2° 등)으로 해 보고
@@ -52,6 +52,7 @@ class WeightComp:
         self.measure_pose = str(s.get("measure_pose", "lift_cup"))
         self.poses = [str(p) for p in (s.get("poses") or ["lift_cup", "hook_ready"])]
         self.min_delta_deg = float(s.get("min_delta_deg", 0.1))
+        self.max_deg = float(s.get("max_deg", 15.0))    # 보정 한도. adaptive_hook 기본(±6°) 대신 이 값 (12/9 C)
         rls = Path(s.get("rls_file", "data/hook_rls.json"))
         self.rls_path = rls if rls.is_absolute() else HERE / rls
         self.try_delta: Optional[float] = None      # 시험 보정각 — 정하면 RLS 예측 대신 이 값을 쓴다
@@ -67,7 +68,8 @@ class WeightComp:
         root = root if root.is_absolute() else HERE / root
         try:
             self.ah = _import_adaptive_hook(root)
-            self.rls = self.ah.WeightCompRLS.load(self.rls_path)
+            hook_cfg = self.ah.AdaptiveHookConfig(max_corr_deg=self.max_deg)
+            self.rls = self.ah.WeightCompRLS.load(self.rls_path, cfg=hook_cfg)
         except Exception as e:      # noqa: BLE001  vision/ 이 없거나 numpy 가 없으면 보정 없이
             self.error = f"vision.adaptive_hook 을 불러오지 못해 무게 보정을 끕니다: {e}"
             log.warning(self.error)
@@ -181,7 +183,7 @@ class WeightComp:
             self.try_delta = None
             return "시험 보정각 끔 — 학습값으로 보정합니다"
         v = float(value)
-        lim = float(self.rls.cfg.max_corr_deg) if self.rls is not None else 6.0
+        lim = self.max_deg
         if abs(v) > lim:
             raise RuntimeError(f"시험 보정각은 ±{lim:g}° 안에서")
         self.try_delta = v

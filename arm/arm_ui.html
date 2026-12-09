@@ -120,7 +120,7 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <div id="wclast" style="margin:6px 0;font-size:14px"></div>
 <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
 <button id="wccal" onclick="if(confirm('빈 컵을 잡고 있나요? lift_cup 으로 가서 처짐·부하 기준을 저장합니다'))api('weight_calibrate')">빈 컵 영점</button>
-<span>시험 보정각</span><input id="wctry" type="number" step="0.5" min="-6" max="6" style="width:70px" placeholder="끔"><span>°</span>
+<span>시험 보정각</span><input id="wctry" type="number" step="0.5" min="-15" max="15" style="width:70px" placeholder="끔"><span>°</span>
 <button onclick="api('weight_try',{deg:$('wctry').value===''?null:Number($('wctry').value)})">적용</button>
 <button onclick="$('wctry').value='';api('weight_try',{deg:null})">끄기 (학습값 사용)</button>
 <span style="width:12px"></span>
@@ -209,6 +209,7 @@ function wcDraw(){
   $('wcok').disabled=$('wcno').disabled=!L||!!L.feedback||!L.sensor_ok;
   $('wccal').disabled=!W.active||!!S.busy||!S.connected;
   $('wcinfo').textContent=W.error?W.error:W.active?`빈 컵 영점: 처짐 ${Number(W.empty_sag_deg).toFixed(2)}°, 부하 ${Number(W.empty_load).toFixed(0)} · 배운 횟수 ${W.n_updates} · Δθ = ${W.theta[0]} + ${W.theta[1]}·w (최대 ±${W.max_deg}°) · 관절 비율 ${Object.entries(W.ratios).map(([j,r])=>j+'번 '+r).join(', ')}`:'';
+  if(W.max_deg!=null){$('wctry').min=-W.max_deg;$('wctry').max=W.max_deg}
   if(document.activeElement.id!=='wctry')$('wctry').value=W.try_delta==null?'':W.try_delta;
 }
 async function poll(){try{S=await (await fetch('/api/state')).json();draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}

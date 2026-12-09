@@ -40,13 +40,14 @@ pose_timeout_sec: 10.0   # 자세 하나에 도착할 때까지 기다리는 최
 
 # 컵 무게 보정 (12/9 C, #131). 무거운 컵을 들면 팔이 처져 걸쇠에 컵이 닿지 않는다 → hook_engage 가 늘 티칭한 그대로 되게
 # lift_cup 도착 직후 처짐·부하로 무게 w 를 재고, 승준 님 vision/adaptive_hook.py 의 RLS 가 배운 보정각 Δθ(w) 를
-# 아래 poses 에만 더한다 (관절 2·3·4 에 -0.5·-0.5·+1.0 비율, 최대 ±6°). grip_cup 이전, hook_engage 이후는 티칭값 그대로
+# 아래 poses 에만 더한다 (관절 2·3·4 에 -0.5·-0.5·+1.0 비율, 최대 ±max_deg). grip_cup 이전, hook_engage 이후는 티칭값 그대로
 # 처음엔 학습값이 0 이라 보정도 0. 팔 시험 패널 「컵 무게 보정」에서 빈 컵 영점 → 시험 보정각 → 성공 기록으로 배운다
 weight_comp:
   enabled: true
   measure_pose: lift_cup      # 무게를 재는 자세. 티칭값 그대로 간 뒤 재고, 보정값을 더해 다시 간다
   poses: [lift_cup, hook_ready]
   min_delta_deg: 0.1          # 이보다 작은 보정은 하지 않는다
+  max_deg: 15                 # 보정 한도 (±°). 6° 로는 부족해 12/9 C 결정으로 15°. 관절 4 는 이만큼, 2·3 은 절반씩 움직인다
   rls_file: data/hook_rls.json  # 학습값·빈 컵 영점 (arm/ 기준, Git 에 안 올림)
 
 # 그리퍼 열림 정도 (%). 0 = 완전히 닫힘, 100 = 완전히 열림
