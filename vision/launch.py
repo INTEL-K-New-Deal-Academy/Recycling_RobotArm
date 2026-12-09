@@ -45,6 +45,14 @@ def build_panel_cmd(role: str, config_path: Path = VISION_CONFIG) -> List[str]:
     return cmd
 
 
+def build_dual_panel_cmds(config_path: Path = VISION_CONFIG) -> List[List[str]]:
+    """CAM 1(:8765) + 암캠(:8766) 두 패널을 동시에 띄우는 표준 명령 목록을 반환한다."""
+    return [
+        build_panel_cmd("cam1", config_path=config_path),
+        build_panel_cmd("arm_cam", config_path=config_path),
+    ]
+
+
 def build_enroll_cmds(role: str, mode: str, config_path: Path = VISION_CONFIG) -> List[List[str]]:
     rt = load_runtime_config(config_path)
     sec = rt[role]
@@ -74,10 +82,39 @@ def build_enroll_cmds(role: str, mode: str, config_path: Path = VISION_CONFIG) -
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="비전 표준 런처 (vision/config.yaml 기반)")
-    ap.add_argument("action", choices=("panel", "enroll", "enroll-menu", "watch"))
+    ap.add_argument("action", choices=("panel", "dual", "enroll", "enroll-menu", "watch"))
     ap.add_argument("--role", choices=("cam1", "arm_cam"), default="cam1")
     ap.add_argument("--mode", choices=("paper", "all", "negative", "test"), default="paper")
     args = ap.parse_args(argv)
+
+    if args.action == "dual":
+        print("[CAM 1 + 암캠] 듀얼 실시간 비전 패널을 동시에 시작합니다 (설정: vision/config.yaml)")
+        print("종료하려면 Ctrl+C 를 누르세요.\n")
+        cmds = build_dual_panel_cmds()
+        procs = []
+        try:
+            import time
+
+            for idx, c in enumerate(cmds):
+                if idx > 0:
+                    # Windows DirectShow / 공용 USB 허브 동시 오픈 충돌 방지용 시차 기동
+                    time.sleep(1.5)
+                print("실행:", " ".join(c))
+                procs.append(subprocess.Popen(c))
+            while all(p.poll() is None for p in procs):
+                time.sleep(0.3)
+            return next((p.returncode for p in procs if p.returncode not in (None, 0)), 0)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.terminate()
+            for p in procs:
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:  # noqa: BLE001
+                    p.kill()
 
     label = "CAM 1" if args.role == "cam1" else "암캠"
     if args.action == "panel":
