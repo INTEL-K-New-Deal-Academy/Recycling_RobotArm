@@ -108,7 +108,7 @@ python -m pytest tests -q                  # 시험
 | 파일 | 내용 |
 |---|---|
 | `arm_ui.py`, `arm_ui.html` | 시험 화면. 화면 파일은 요청마다 다시 읽으므로 화면만 고칠 때는 다시 켤 필요가 없습니다 |
-| `arm-ui.service` | Pi 가 켜질 때 시험 화면을 자동으로 켜는 systemd 서비스 |
+| `arm-ui.service` | Pi 가 켜질 때 시험 화면을 자동으로 켜는 systemd 서비스. 저장소 checkout `~/Recycling_RobotArm/arm` 에서 돈다 (#122) |
 | `restart_ui.sh` | Pi 에서 시험 화면 다시 켜기 (토크가 켜져 있거나 실행 중이면 하지 않음) |
 
 ```bash
@@ -117,6 +117,8 @@ python arm_ui.py --port fake --leader fake   # 노트북에서 가상 팔로 화
 sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now arm-ui
 ./restart_ui.sh                              # 코드를 고친 뒤 다시 켜기
 ```
+
+> Pi 는 저장소 checkout 에서 바로 돕니다 (#122). 코드를 바꿀 때는 Pi 에서 직접 고치지 말고 브랜치·PR 로 올린 뒤 Pi 에서 `git pull` → `./restart_ui.sh` 합니다. 자세·속도·순서 같은 실측값(`data/poses.json`, `data/pose_sets/` 등)은 `.gitignore` 로 빠져 있어 `git pull` 이 덮지 않습니다.
 
 - **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 팀 패널을 다시 켭니다. 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
 - **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
