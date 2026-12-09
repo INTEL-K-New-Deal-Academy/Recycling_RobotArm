@@ -32,7 +32,7 @@ netstat -ano | findstr /r /c:":%CONSOLE_PORT% .*LISTENING" >nul
 if not errorlevel 1 (
   echo 콘솔이 이미 켜져 있습니다. 브라우저만 엽니다: http://127.0.0.1:%CONSOLE_PORT%/
   start "" "http://127.0.0.1:%CONSOLE_PORT%/"
-  timeout /t 3 >nul
+  "%SystemRoot%\System32\timeout.exe" /t 3 /nobreak >nul
   exit /b 0
 )
 
@@ -70,9 +70,11 @@ echo.
 set "PI="
 set /p "PI=Pi 팔 시험 패널 주소 [%DEFAULT_PI%]: "
 if "%PI%"=="" set "PI=%DEFAULT_PI%"
+set "PI=%PI: =%"
 set "CAM="
 set /p "CAM=CAM 1 카메라 번호 [%DEFAULT_CAM%]: "
 if "%CAM%"=="" set "CAM=%DEFAULT_CAM%"
+set "CAM=%CAM: =%"
 echo.
 echo 콘솔을 켭니다. 브라우저가 열리면 등록키를 입력하세요.
 echo 카메라 화면이 검게 나오면 화면 아래 '카메라 번호'에서 다른 번호를 고르면 됩니다.
