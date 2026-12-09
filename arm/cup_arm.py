@@ -28,6 +28,7 @@ import yaml
 from board_pass import straight_waypoints
 from soarm import Robot, RobotError
 from soarm.robot import deg_to_pos, pos_to_deg
+from weight_comp import WeightComp
 
 log = logging.getLogger("arm")
 
@@ -64,6 +65,8 @@ class CupArm:
         self.fold_home = bool(fold.get("enabled", True))        # 대기 자세: 팔 먼저 접고 베이스는 나중에
         self.fold_joints = [int(j) for j in fold.get("joints", [2, 3, 4, 5])]
         self.fold_min_base_deg = float(fold.get("min_base_deg", 10.0))
+        # 컵 무게 보정: lift_cup·hook_ready 만 (config.yaml weight_comp). 학습값은 실행이 바뀌어도 남는다
+        self.weight = WeightComp.shared(config)
 
     @classmethod
     def from_config(cls, port: Optional[str] = None, *, slow: bool = False,
@@ -99,9 +102,48 @@ class CupArm:
         target = saved.get(name, {}).get("angles", {})
         if key == "home" and target:
             self._fold_before_home(name, target, speed)
-        timeout = self._move_timeout(target, speed)
         sync = self.sync and key not in self.no_sync and name not in self.no_sync
-        self.bot.go_pose(name, speed=speed, wait=False, sync=sync)        # 자세가 없으면 RobotError
+        if key == self.weight.measure_pose:
+            self.weight.clear()                   # 무게를 재는 자세는 먼저 티칭값 그대로 간다
+        offs = self.weight.offsets(key)
+        if offs and target:
+            self._go_offset(name, target, offs, speed, sync)
+        else:
+            timeout = self._move_timeout(target, speed)
+            self.bot.go_pose(name, speed=speed, wait=False, sync=sync)    # 자세가 없으면 RobotError
+            self._wait_arrived(name, timeout)
+        if target and self.weight.holds(key):     # 무거운 컵: 도착한 뒤 처진 만큼 더 보내 목표 자세에 맞춘다 (hook_ready)
+            self._hold_pose(name, target, offs, speed)
+        if key == self.weight.measure_pose and target:
+            offs = self.weight.measure(self, key, target)
+            if offs:                              # 처진 만큼 올려 다시 맞춘다
+                self._go_offset(name, target, offs, speed, sync)
+
+    def _hold_pose(self, name: str, target: dict, offs: dict, speed: int) -> None:
+        """무거운 컵으로 도착한 뒤 실제 각도를 재서, 목표(티칭값+보정)보다 처진 관절만 그만큼 더 보낸다.
+        관절마다 목표 각도에 맞추는 것이라 컵 높이·기울기 모두 목표 그대로가 된다. 몇 번 되풀이한다"""
+        goal = {sid: a + offs.get(sid, 0.0) for sid, a in target.items() if sid != 6 and a is not None}
+        cmd: dict[int, float] = {}                # 관절별로 지금까지 더한 양 (도)
+        for _ in range(self.weight.hold_iters):
+            extra = self.weight.hold_extra(goal, self.bot.angles(), cmd)
+            if not extra:
+                break
+            for sid, d in extra.items():
+                cmd[sid] = cmd.get(sid, 0.0) + d
+            log.info("  └ %s 처짐 맞추기: %s", name,
+                     ", ".join(f"{sid}번 {cmd[sid]:+.2f}°" for sid in sorted(cmd)))
+            send = {sid: goal[sid] + cmd[sid] for sid in cmd}
+            self.bot.move_all(send, speed=speed, sync=False)
+            self._wait_arrived(name, self._move_timeout(send, speed))
+        self.weight.note_hold(cmd)
+
+    def _go_offset(self, name: str, target: dict, offs: dict, speed: int, sync: bool) -> None:
+        """티칭한 자세에 관절 보정값(도)을 더해 간다 (컵 무게 보정). 그리퍼(6)는 그대로"""
+        goal = {sid: a + offs.get(sid, 0.0) for sid, a in target.items() if sid != 6 and a is not None}
+        log.info("  └ %s 무게 보정: %s", name,
+                 ", ".join(f"{sid}번 {d:+.2f}°" for sid, d in sorted(offs.items())))
+        timeout = self._move_timeout(goal, speed)
+        self.bot.move_all(goal, speed=speed, sync=sync)
         self._wait_arrived(name, timeout)
 
     def _fold_before_home(self, name: str, target: dict, speed: int) -> None:
@@ -142,6 +184,8 @@ class CupArm:
     def grip(self, key: str) -> None:
         """config.yaml gripper 의 key 값(%)으로 그리퍼 열기·닫기"""
         pct = float(self.cfg["gripper"][key])
+        if key in ("open", "release"):
+            self.weight.clear()                   # 컵을 놓으면 무게 보정도 끝
         log.info("그리퍼 %s: %.0f%%", key, pct)
         self.bot.gripper(pct)
         self.bot.wait_until_settled(timeout=3.0)
