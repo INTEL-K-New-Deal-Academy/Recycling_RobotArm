@@ -252,8 +252,41 @@ class VisionClient:
         return (dx, dy), ok
 
     def get_offset(self) -> Dict[str, Any]:
-        """`GET /offset` — 기준점 대비 벨트 정지 시각 오차 및 온라인 RLS 권장 보정각을 읽는다."""
+        """`GET /offset` — 기준점 대비 컵 위치 차이(cm, #110)·정규화 오차 및 온라인 RLS 권장 보정각을 읽는다."""
         return self._request("/offset", method="GET")
+
+    def calibrate_pickup_scale(
+        self,
+        *,
+        known_dx_cm: float = 0.0,
+        known_dy_cm: float = 0.0,
+        px_per_cm_x: Optional[float] = None,
+        px_per_cm_y: Optional[float] = None,
+        sign_x: Optional[int] = None,
+        sign_y: Optional[int] = None,
+        swap_xy: Optional[bool] = None,
+        max_offset_cm: Optional[float] = None,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-scale` — 실측 cm 이동 또는 명시 비율로 px->cm 스케일을 보정한다 (#110)."""
+        body: Dict[str, Any] = {
+            "known_dx_cm": float(known_dx_cm),
+            "known_dy_cm": float(known_dy_cm),
+            "reset": bool(reset),
+        }
+        if px_per_cm_x is not None:
+            body["px_per_cm_x"] = float(px_per_cm_x)
+        if px_per_cm_y is not None:
+            body["px_per_cm_y"] = float(px_per_cm_y)
+        if sign_x is not None:
+            body["sign_x"] = int(sign_x)
+        if sign_y is not None:
+            body["sign_y"] = int(sign_y)
+        if swap_xy is not None:
+            body["swap_xy"] = bool(swap_xy)
+        if max_offset_cm is not None:
+            body["max_offset_cm"] = float(max_offset_cm)
+        return self._request("/pickup-scale", method="POST", body=body)
 
     def set_pickup_ref(
         self,
@@ -347,22 +380,11 @@ class FakeVisionClient(VisionClient):
         self.set(status="EMPTY", is_cup=False, has_lid=None, stable=False, bbox=None, center_px=None, center_norm=None)
 
     def get_offset(self) -> Dict[str, Any]:
-        off, ok = self.cup_offset()
-        return {
-            "has_ref": True,
-            "ref_center_norm": list(self.ref_center_norm),
-            "center_norm": self._state.get("center_norm"),
-            "offset_norm": list(off) if off is not None else None,
-            "offset_dist_norm": round(math.hypot(off[0], off[1]), 4) if off is not None else None,
-            "belt_error_norm": off[0] if off is not None else None,
-            "offset_mm": None,
-            "in_range": bool(ok),
-            "max_offset_norm": self.max_offset_norm,
-            "is_cup": bool(self._state.get("is_cup")),
-            "stable": bool(self._state.get("stable")),
-            "suggested_delta_deg": {"1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0},
-            "rls_updates": 0,
-        }
+        from vision.pickup_offset import CmScaleConfig, PickupRef, compute_offset_payload
+
+        ref = PickupRef(ref_center_norm=self.ref_center_norm, max_offset_norm=self.max_offset_norm)
+        scale = CmScaleConfig(px_per_cm_x=24.0, px_per_cm_y=24.0, max_offset_cm=3.0, calibrated=True)
+        return compute_offset_payload(self._state, ref, cm_scale=scale, frame_wh=(320, 240))
 
 
 def _format_line(d: Dict[str, Any]) -> str:

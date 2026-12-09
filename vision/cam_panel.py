@@ -253,14 +253,23 @@ class Panel:
         self._lid_ts: float = time.time()
         from vision.pickup_offset import (
             DEFAULT_PICKUP_RLS_PATH,
+            CmScaleConfig,
             PickupOffsetRLS,
+            cm_scale_path,
+            load_cm_scale,
             load_pickup_ref,
             pickup_ref_path,
         )
 
         self._pickup_ref_path = pickup_ref_path(self.role, self.cam_index)
+        self._cm_scale_path = cm_scale_path(self.role, self.cam_index)
         self._pickup_rls_path = DEFAULT_PICKUP_RLS_PATH
         self.pickup_ref = None if fake else load_pickup_ref(self._pickup_ref_path)
+        self.cm_scale = (
+            CmScaleConfig(px_per_cm_x=24.0 if self.role == "arm_cam" else 35.0, px_per_cm_y=24.0 if self.role == "arm_cam" else 35.0)
+            if fake
+            else load_cm_scale(self.role or "cam1", self.cam_index, override_path=self._cm_scale_path)
+        )
         self.pickup_rls = PickupOffsetRLS() if fake else PickupOffsetRLS.load(self._pickup_rls_path)
         if follow:                      # 구동 프로그램(run_dtra_arm --see)이 연 카메라 화면·판별을 받아 보여 줌
             self.cam = None
@@ -1373,14 +1382,16 @@ class Panel:
         }
 
     def offset_state(self) -> dict:
-        """픽업 기준점 대비 벨트 정지 시각 오차 및 온라인 RLS 권장 관절 보정각을 반환한다 (`GET /offset`)."""
+        """픽업 기준점 대비 위치 오차(cm, #110)·정규화 오차 및 온라인 RLS 권장 관절 보정각을 반환한다 (`GET /offset`, `/cup-offset`)."""
         from vision.pickup_offset import compute_offset_payload
 
         cup = self.cup_state()
         with self._state_lock:
             ref = self.pickup_ref
             rls = self.pickup_rls
-            return compute_offset_payload(cup, ref, rls)
+            scale = self.cm_scale
+            fwh = (int(self.width), int(self.height))
+            return compute_offset_payload(cup, ref, rls, cm_scale=scale, frame_wh=fwh)
 
     def set_pickup_ref(
         self,
@@ -1391,7 +1402,7 @@ class Panel:
         mm_per_norm_y: Optional[float] = None,
         belt_axis=None,
     ) -> dict:
-        """티칭 정위치 픽업 기준점(`ref_center_norm`)을 1클릭 또는 명시 좌표로 저장/해제한다 (`POST /pickup-ref`)."""
+        """티칭 정위치 픽업 기준점(`ref_center_norm`, `ref_center_px`)을 1클릭 또는 명시 좌표로 저장/해제한다 (`POST /pickup-ref`)."""
         from vision.pickup_offset import PickupRef, save_pickup_ref
 
         if clear:
@@ -1401,22 +1412,31 @@ class Panel:
                     save_pickup_ref(self._pickup_ref_path, None)
             return {"ok": True, "has_ref": False, "ref": None}
 
+        ref_px = None
         if ref_center_norm is None:
             cup = self.cup_state()
             cn = cup.get("center_norm")
             if not (cup.get("is_cup") and isinstance(cn, (list, tuple)) and len(cn) == 2):
                 raise ValueError("먼저 컵을 픽업 정위치에 올려 등록 컵으로 감지된 상태에서 눌러주세요.")
             rc = (float(cn[0]), float(cn[1]))
+            cpx = cup.get("center_px")
+            if isinstance(cpx, (list, tuple)) and len(cpx) == 2:
+                ref_px = [float(cpx[0]), float(cpx[1])]
         else:
             if not isinstance(ref_center_norm, (list, tuple)) or len(ref_center_norm) != 2:
                 raise ValueError("ref_center_norm 은 [x, y] 2개 숫자여야 합니다.")
             rc = (float(ref_center_norm[0]), float(ref_center_norm[1]))
+
+        if ref_px is None:
+            ref_px = [round(rc[0] * float(self.width), 1), round(rc[1] * float(self.height), 1)]
 
         with self._state_lock:
             prev = self.pickup_ref
             ref = PickupRef.from_dict(
                 {
                     "ref_center_norm": [rc[0], rc[1]],
+                    "ref_center_px": ref_px,
+                    "frame_wh": [int(self.width), int(self.height)],
                     "max_offset_norm": (
                         float(max_offset_norm)
                         if max_offset_norm is not None
@@ -1443,6 +1463,75 @@ class Panel:
             if not self.fake:
                 save_pickup_ref(self._pickup_ref_path, ref)
         return {"ok": True, "has_ref": True, "ref": ref.to_dict()}
+
+    def calibrate_pickup_scale(
+        self,
+        *,
+        known_dx_cm: float = 0.0,
+        known_dy_cm: float = 0.0,
+        px_per_cm_x: Optional[float] = None,
+        px_per_cm_y: Optional[float] = None,
+        sign_x: Optional[int] = None,
+        sign_y: Optional[int] = None,
+        swap_xy: Optional[bool] = None,
+        max_offset_cm: Optional[float] = None,
+        reset: bool = False,
+    ) -> dict:
+        """이슈 #110: 기준점 대비 실제 cm 이동(예: +2.0cm) 또는 명시 파라미터로 px->cm 스케일을 보정·저장한다 (`POST /pickup-scale`)."""
+        from vision.pickup_offset import CmScaleConfig, calibrate_scale_from_shift, load_cm_scale, save_cm_scale
+
+        if reset:
+            base = (
+                CmScaleConfig(px_per_cm_x=24.0 if self.role == "arm_cam" else 35.0, px_per_cm_y=24.0 if self.role == "arm_cam" else 35.0)
+                if self.fake
+                else load_cm_scale(self.role or "cam1", self.cam_index, use_override=False)
+            )
+            with self._state_lock:
+                self.cm_scale = base
+                if not self.fake:
+                    save_cm_scale(self._cm_scale_path, None)
+            return {"ok": True, "reset": True, "scale": base.to_dict()}
+
+        if px_per_cm_x is not None or px_per_cm_y is not None or max_offset_cm is not None or sign_x is not None or sign_y is not None or swap_xy is not None:
+            with self._state_lock:
+                cur = self.cm_scale
+                updated = CmScaleConfig(
+                    px_per_cm_x=cur.px_per_cm_x if px_per_cm_x is None else float(px_per_cm_x),
+                    px_per_cm_y=cur.px_per_cm_y if px_per_cm_y is None else float(px_per_cm_y),
+                    sign_x=cur.sign_x if sign_x is None else int(sign_x),
+                    sign_y=cur.sign_y if sign_y is None else int(sign_y),
+                    swap_xy=cur.swap_xy if swap_xy is None else bool(swap_xy),
+                    max_offset_cm=cur.max_offset_cm if max_offset_cm is None else float(max_offset_cm),
+                    max_age_sec=cur.max_age_sec,
+                    calibrated=True if (px_per_cm_x is not None or px_per_cm_y is not None) else cur.calibrated,
+                )
+                self.cm_scale = updated
+                if not self.fake:
+                    save_cm_scale(self._cm_scale_path, updated)
+            return {"ok": True, "scale": updated.to_dict()}
+
+        with self._state_lock:
+            ref = self.pickup_ref
+            base = self.cm_scale
+        if ref is None:
+            raise ValueError("먼저 컵을 티칭 정위치에 두고 [◎ 픽업 기준점]을 저장해 주세요.")
+        cup = self.cup_state()
+        cpx = cup.get("center_px")
+        if not (cup.get("is_cup") and isinstance(cpx, (list, tuple)) and len(cpx) == 2):
+            raise ValueError("먼저 컵을 실제 cm만큼 옮겨 등록 컵으로 감지된 상태에서 보정을 눌러주세요.")
+        ref_px = ref.resolve_ref_px(frame_wh=(int(self.width), int(self.height)))
+        updated = calibrate_scale_from_shift(
+            ref_px,
+            cpx,
+            known_dx_cm=float(known_dx_cm),
+            known_dy_cm=float(known_dy_cm),
+            base_scale=base,
+        )
+        with self._state_lock:
+            self.cm_scale = updated
+            if not self.fake:
+                save_cm_scale(self._cm_scale_path, updated)
+        return {"ok": True, "scale": updated.to_dict()}
 
     def record_pickup_feedback(
         self,
@@ -1581,6 +1670,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <div class="bar"><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: ON</button>
 <button onclick="fetch('/bg',{method:'POST'})">빈 화면 기억</button>
 <button onclick="setPickupRef(true)">기준점 해제</button>
+<button onclick="calScale2cm()">📏 +2cm 스케일 보정</button>
 <button onclick="resetPickupRls()">보정 RLS 초기화</button></div>
 <div class="dim" id="bgInfo" style="margin-top:4px"></div></details></section>
 <section class="card">
@@ -1639,6 +1729,10 @@ const d=await res.json();el.textContent=res.ok?(clear?'픽업 기준점 해제�
 async function resetPickupRls(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/pickup-feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reset:true})});
 el.textContent=res.ok?'✓ 오차 보정 RLS 0.0 초기화 완료':'초기화 실패';}catch(e){el.textContent='초기화 요청 실패';}}
+async function calScale2cm(){const el=document.getElementById('bgInfo');
+try{const res=await fetch('/pickup-scale',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({known_dx_cm:2.0})});
+const d=await res.json();
+el.textContent=res.ok?`✓ px/cm 보정 완료 (${d.scale.px_per_cm_x} px/cm, 부호 ${d.scale.sign_x>0?'+':'-'})`:(d.error||'스케일 보정 실패');}catch(e){el.textContent='스케일 보정 요청 실패';}}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{},cl=s.check_lid||{};
 const isArm=s.role==='arm_cam';
 if(s.role){document.title=`[${s.role}] 비전 실시간 패널`;
@@ -1676,8 +1770,8 @@ const lTxt=!cl.has_roi?'구역 미지정':((cl.moving||cl.status==='MOVING')?'�
 document.getElementById('lidBadge').innerHTML=`<span class="pill" style="background:${lBg};color:${lFg}">${escHtml(lTxt)}</span>`;
 const off=s.offset||{};
 if(!off.has_ref){document.getElementById('offInfo').textContent='';}
-else if(off.offset_norm){const d1=(off.suggested_delta_deg||{})['1']??0;document.getElementById('offInfo').textContent=`기준 오차: dx=${off.offset_norm[0]>=0?'+':''}${off.offset_norm[0].toFixed(3)}, dy=${off.offset_norm[1]>=0?'+':''}${off.offset_norm[1].toFixed(3)} (${off.in_range?'허용 내':'범위 초과'}) · J1 ${d1>=0?'+':''}${Number(d1).toFixed(1)}° (RLS ${off.rls_updates})`;}
-else{document.getElementById('offInfo').textContent=`픽업 기준점 [${off.ref_center_norm[0]}, ${off.ref_center_norm[1]}] 설정됨 (RLS ${off.rls_updates})`;}
+else if(off.dx_cm!=null&&off.dy_cm!=null){const cal=off.calibrated?'실측':'추정';document.getElementById('offInfo').textContent=`위치 오차: dx=${off.dx_cm>=0?'+':''}${Number(off.dx_cm).toFixed(2)}cm, dy=${off.dy_cm>=0?'+':''}${Number(off.dy_cm).toFixed(2)}cm (${off.ok?'허용 내':(off.reason||'범위 초과')}) · ${cal} ${off.px_per_cm?off.px_per_cm[0]:'-'}px/cm`;}
+else{document.getElementById('offInfo').textContent=`픽업 기준점 [${off.ref_center_norm[0]}, ${off.ref_center_norm[1]}] 설정됨 (${off.reason||'컵 대기 중'})`;}
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
 const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기';
@@ -1732,7 +1826,7 @@ def make_handler(panel: Panel):
                 self._send_json(200, panel.cup_state())
             elif path_only == "/check-lid":
                 self._send_json(200, panel.check_lid_state())
-            elif path_only == "/offset":
+            elif path_only in ("/offset", "/cup-offset"):
                 self._send_json(200, panel.offset_state())
             elif path_only == "/state":
                 self._send_json(200, panel.state())
@@ -1848,6 +1942,27 @@ def make_handler(panel: Panel):
                             mm_per_norm_x=body.get("mm_per_norm_x"),
                             mm_per_norm_y=body.get("mm_per_norm_y"),
                             belt_axis=body.get("belt_axis"),
+                        ),
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            if self.path == "/pickup-scale":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    self._send_json(
+                        200,
+                        panel.calibrate_pickup_scale(
+                            known_dx_cm=float(body.get("known_dx_cm", 0.0) or 0.0),
+                            known_dy_cm=float(body.get("known_dy_cm", 0.0) or 0.0),
+                            px_per_cm_x=body.get("px_per_cm_x"),
+                            px_per_cm_y=body.get("px_per_cm_y"),
+                            sign_x=body.get("sign_x"),
+                            sign_y=body.get("sign_y"),
+                            swap_xy=body.get("swap_xy"),
+                            max_offset_cm=body.get("max_offset_cm"),
+                            reset=bool(body.get("reset", False)),
                         ),
                     )
                 except (ValueError, TypeError, json.JSONDecodeError) as e:
