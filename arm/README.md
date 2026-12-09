@@ -85,7 +85,7 @@ python run_cup.py --port fake              # 가상 팔로 흐름 확인 (자세
 
 # Pi: 팔 포트는 by-id 경로로 (ttyACM 번호는 꽂는 순서에 따라 바뀜)
 PORT=/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00
-sudo systemctl stop recycle-panel          # 먼저 팀 패널을 끈다 (팔 포트는 한 프로그램만 연다)
+sudo systemctl stop recycle-panel arm-ui  # 팔을 잡은 프로그램을 먼저 끈다 (팔과 벨트는 한 번에 한 프로그램만 잡는다)
 python check_arm.py --port $PORT          # 모터 6개 응답 확인 (팔이 움직이지 않음)
 python teach.py --port $PORT              # config.yaml 의 자세를 차례로 저장
 python teach.py --port $PORT --list       # 저장 상태 보기

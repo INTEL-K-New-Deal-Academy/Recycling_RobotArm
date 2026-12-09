@@ -17,8 +17,10 @@ PowerShell 명령 대신 버튼으로 teach.py · run_cup.py 와 같은 일을 �
   기준으로 「움직인 양」만 넘기므로 캘리브레이션이 필요 없고, 시작할 때 튀지 않는다. 멈췄다 다시 시작하면 기준을
   새로 잡는다 (리드암을 편한 자세로 옮길 때). 그리퍼도 따라 하되 hold(잡기)~92% 사이에서만 —
   리드암 그리퍼를 꽉 쥐어도 컵을 hold 보다 세게 쥐지 않는다
-- 팔 연결/놓기: Pi 가 켜질 때 이 화면이 자동으로 켜지지만(arm-ui 서비스) 팔은 바로 잡지 않는다 — 팀 패널(8000)이
-  팔을 쓰고 있기 때문. 「팔 연결」을 누르면 팀 패널을 잠시 멈추고 팔을 잡는다. 「팔 놓기」는 토크를 끄고 팀 패널을 다시 켠다.
+- 팔 연결/놓기: Pi 가 켜질 때 이 화면이 자동으로 켜지지만(arm-ui 서비스) 팔은 「팔 연결」을 누를 때 잡는다.
+  팀 패널(8000)은 부팅 때 켜지지 않고 필요할 때 손으로 켠다 (#127). 팀 패널이 팔을 쓰고 있으면 「팔 연결」이
+  팀 패널을 멈추고 팔을 잡는다. 「팔 놓기」는 토크를 끄고 팔 포트만 놓는다 (팀 패널은 켜지 않는다).
+  팔과 벨트는 한 번에 한 프로그램만 잡는다.
   링크(http://192.168.0.114:8001)만 있으면 같은 와이파이의 팀원 누구나 쓸 수 있다
 - 결과 기록: 실행이 끝나면 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 data/trials.jsonl 에 쌓는다 (#37·#73 기록용)
 """
@@ -169,7 +171,8 @@ class ArmUI:
             self.note(f"팔 연결: {self.bot!r}. 토크는 꺼진 그대로입니다")
             return "팔 연결됨"
 
-    def disconnect(self, start_panel: bool = True) -> str:
+    def disconnect(self, start_panel: bool = False) -> str:
+        """팔 놓기. 팀 패널은 손으로 켜므로 기본은 켜지 않는다 (#127). start_panel=True 일 때만 켠다"""
         with self._lock:
             if self.busy:
                 raise RobotError(f"'{self.busy}' 실행 중입니다. 멈춘 뒤에 누르세요")
@@ -256,7 +259,7 @@ class ArmUI:
         if name == "connect":
             return self.connect(stop_panel=bool(body.get("stop_panel")))
         if name == "disconnect":
-            return self.disconnect(start_panel=bool(body.get("start_panel", True)))
+            return self.disconnect(start_panel=bool(body.get("start_panel", False)))
         if name == "fake_leader" and isinstance(self.leader, FakeLeader):
             sid = int(body["joint"])
             self.leader.pos[sid] += round(float(body["deg"]) / 360 * 4095)
