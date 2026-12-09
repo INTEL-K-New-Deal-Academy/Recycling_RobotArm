@@ -1488,6 +1488,108 @@ ArmUI.state = _state_with_seq
 # ===== 자세 추가·삭제 끝 =====
 
 
+
+# ===== 세트 자세 관절각 편집 (추가, 2026-12-09) =====
+# 「자세 세트」에서 고른 세트의 자세마다 관절 각도(°, 패널 각도 기준)를 직접 고쳐 저장한다.
+# - 고친 관절만 다시 계산하고, 손대지 않은 관절 값은 파일에 있던 그대로 둔다
+# - 기본은 새 이름으로 저장. 같은 세트에 덮어쓰면 그 전에 <세트>.json.bak-edit-<시각> 으로 남긴다
+# - 지금 쓰는 자세(data/poses.json)는 바꾸지 않는다 → 고친 세트를 「불러오기」 해야 실제 동작에 반영된다
+# - 실제 이동은 calibration.json 가동범위로 잘린다 (어깨 안전 한계는 #81·#102 에서 없앰)
+# Pi ~/arm-test 에서 만든 것을 저장소로 옮김 (#130)
+PROTECTED_SETS = {"새시도4_2단계_후크_개선_"}   # 덮어쓰기 금지 (2026-12-08 C: 완벽한 세트, 복사만)
+EDIT_DEG_RANGE = (-200.0, 200.0)              # 입력 오타 막기용. 실제 이동은 가동범위·안전 한계로 다시 잘린다
+
+
+def _set_path(raw) -> Path:
+    path = _sets_dir() / f"{_set_name(raw)}.json"
+    if not path.exists():
+        raise ValueError(f"'{path.stem}' 세트가 없어요")
+    return path
+
+
+def _entry_raw(entry: dict) -> dict:
+    return R._decode(entry.get("positions"), entry.get("format") == R.POSE_FORMAT)
+
+
+def set_detail(raw_name) -> dict:
+    """세트 안 자세들의 관절 각도 {name, poses:[{name, timestamp, edited, deg:{id: 도}}]}"""
+    path = _set_path(raw_name)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    poses = []
+    for name, entry in data.items():
+        raw = _entry_raw(entry)
+        poses.append({"name": name, "timestamp": entry.get("timestamp"), "edited": entry.get("edited"),
+                      "deg": {str(sid): (None if raw.get(sid) is None else round(R.pos_to_deg(raw[sid]), 1))
+                              for sid in JOINT_IDS}})
+    return {"name": path.stem, "protected": path.stem in PROTECTED_SETS, "poses": poses}
+
+
+def set_edit_save(body: dict) -> str:
+    """body = {name: 원래 세트, changes: {자세: {관절 id: 도}}, save_as: 새 이름(없으면 덮어쓰기)}"""
+    src = _set_path(body.get("name"))
+    changes = body.get("changes") or {}
+    if not changes:
+        raise ValueError("바꾼 값이 없어요")
+    data = json.loads(src.read_text(encoding="utf-8"))
+    count = 0
+    for pose, joints in changes.items():
+        if pose not in data:
+            raise ValueError(f"'{pose}' 자세가 세트에 없어요")
+        entry = dict(data[pose])
+        normalized = entry.get("format") == R.POSE_FORMAT
+        positions = dict(entry.get("positions") or {})
+        raw = _entry_raw(entry)
+        for sid_s, deg in (joints or {}).items():
+            sid = int(sid_s)
+            if sid not in JOINT_IDS:
+                raise ValueError(f"관절 번호 {sid_s} 를 몰라요")
+            deg = float(deg)
+            if not EDIT_DEG_RANGE[0] <= deg <= EDIT_DEG_RANGE[1]:
+                raise ValueError(f"{pose} 관절 {sid}: {deg}° 는 너무 커요")
+            pos = R.deg_to_pos(deg)
+            raw[sid] = pos
+            positions[str(sid)] = (R._encode({sid: pos})[str(sid)] if normalized else pos)
+            count += 1
+        entry["positions"] = positions
+        entry["edited"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        data[pose] = entry
+    save_as = str(body.get("save_as") or "").strip()
+    if save_as:
+        dst = _sets_dir() / f"{_set_name(save_as)}.json"
+        if dst.exists() and not body.get("overwrite"):
+            raise ValueError(f"'{dst.stem}' 세트가 이미 있어요. 다른 이름을 쓰거나 덮어쓰기를 체크하세요")
+    else:
+        dst = src
+    if dst.stem in PROTECTED_SETS:
+        raise ValueError(f"'{dst.stem}' 세트는 보호돼 있어 덮어쓰지 않아요. 새 이름으로 저장하세요")
+    if dst.exists():
+        backup = dst.with_name(f"{dst.name}.bak-edit-{time.strftime('%m%d-%H%M%S')}")
+        backup.write_text(dst.read_text(encoding="utf-8"), encoding="utf-8")
+    dst.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return (f"세트 '{dst.stem}' 저장: {len(changes)}개 자세 · 관절 {count}개 고침"
+            + ("" if dst == src else f" ('{src.stem}' 은 그대로)")
+            + ". 지금 동작에 쓰려면 이 세트를 「불러오기」 하세요")
+
+
+_orig_cmd_setedit = ArmUI.cmd
+
+
+def _cmd_with_set_edit(self, name, body):
+    if name == "set_detail":
+        return set_detail((body or {}).get("name"))     # 응답 msg 에 표 데이터를 그대로 담는다
+    if name == "set_edit_save":
+        msg = set_edit_save(body or {})
+        try:
+            self.note(msg)
+        except Exception:
+            pass
+        return msg
+    return _orig_cmd_setedit(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_set_edit
+# ===== 세트 자세 관절각 편집 끝 =====
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 시험 화면 (티칭·단계 실행)")
     ap.add_argument("--port", default=PI_ARM_PORT, help='팔 포트. "fake" = 가상 팔 (기본: Pi 로봇팔)')
