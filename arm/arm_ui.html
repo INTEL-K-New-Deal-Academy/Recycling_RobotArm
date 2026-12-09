@@ -36,8 +36,8 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <span id="busy" class="pill"></span>
 <button class="stop" onclick="api('stop')">■ 멈춤</button></header>
 <div id="offline" style="display:none;margin:12px 16px 0;padding:12px 14px;border-radius:12px;background:#fff3d6;color:#7a5600">
-팔이 아직 연결되지 않았어요. 위의 <b>「팔 연결」</b>을 누르면 팀 패널(8000)을 잠시 멈추고 이 화면이 팔을 잡습니다.
-다 쓰면 팔을 손으로 받친 뒤 <b>「팔 놓기」</b>를 눌러 주세요 — 토크를 끄고 팀 패널을 다시 켭니다.</div>
+팔이 아직 연결되지 않았어요. 위의 <b>「팔 연결」</b>을 누르면 이 화면이 팔을 잡습니다 (팀 패널(8000)이 켜져 있으면 멈춥니다).
+다 쓰면 팔을 손으로 받친 뒤 <b>「팔 놓기」</b>를 눌러 주세요 — 토크를 끄고 팔을 놓습니다.</div>
 <div class="layout">
 <main>
 <section class="wide" id="calsec"><h2>0. 두 팔 캘리브레이션 <span class="pill" id="calst"></span></h2>
@@ -132,7 +132,7 @@ function toggleConn(){
   if(!S.connected){
     if(S.panel&&!confirm('팀 패널(8000)이 팔을 쓰고 있어요. 팀 패널을 잠시 멈추고 이 화면으로 팔을 잡을까요?\n(다른 사람이 패널로 팔을 움직이는 중이 아닌지 확인해 주세요)'))return;
     api('connect',{stop_panel:true});
-  } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n놓은 뒤 팀 패널(8000)을 다시 켭니다.')) api('disconnect',{start_panel:true});
+  } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n팀 패널(8000)은 켜지 않습니다. 필요하면 손으로 켜 주세요.')) api('disconnect',{});
 }
 function drawJog(){$('jogsteps').innerHTML='<span class="pill">한 번에</span>'+S.jog_steps.map(v=>`<button class="${jog===v?'primary':''}" onclick="jog=${v};drawJog()">${v}°</button>`).join('')}
 const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',board:'판자 통과',pour:'붓기',drop:'버리기'};
@@ -154,7 +154,7 @@ function draw(){
   $('mode').textContent=S.real?'실물':'가상 팔'; $('mode').className='pill '+(S.real?'on':'warn');
   $('conn').textContent=S.connected?'팔 연결됨':'팔 미연결'; $('conn').className='pill '+(S.connected?'on':'bad');
   $('panel').style.display=S.panel==null?'none':''; $('panel').textContent='팀 패널 '+(S.panel?'켜짐':'꺼짐'); $('panel').className='pill '+(S.panel?'on':'');
-  $('connbtn').textContent=S.connected?'팔 놓기 (패널 다시 켜기)':'팔 연결'; $('connbtn').className=S.connected?'':'primary'; $('connbtn').disabled=!!S.busy;
+  $('connbtn').textContent=S.connected?'팔 놓기':'팔 연결'; $('connbtn').className=S.connected?'':'primary'; $('connbtn').disabled=!!S.busy;
   $('offline').style.display=S.connected?'none':'';
   $('busy').textContent=S.busy?('실행 중: '+S.busy):'대기'; $('busy').className='pill '+(S.busy?'warn':'');
   $('run').disabled=!!S.busy;

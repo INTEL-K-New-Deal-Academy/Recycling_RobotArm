@@ -85,7 +85,7 @@ python run_cup.py --port fake              # 가상 팔로 흐름 확인 (자세
 
 # Pi: 팔 포트는 by-id 경로로 (ttyACM 번호는 꽂는 순서에 따라 바뀜)
 PORT=/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00
-sudo systemctl stop recycle-panel          # 먼저 팀 패널을 끈다 (팔 포트는 한 프로그램만 연다)
+sudo systemctl stop recycle-panel arm-ui  # 팔을 잡은 프로그램을 먼저 끈다 (팔과 벨트는 한 번에 한 프로그램만 잡는다)
 python check_arm.py --port $PORT          # 모터 6개 응답 확인 (팔이 움직이지 않음)
 python teach.py --port $PORT              # config.yaml 의 자세를 차례로 저장
 python teach.py --port $PORT --list       # 저장 상태 보기
@@ -118,7 +118,7 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 ./restart_ui.sh                              # 코드를 고친 뒤 다시 켜기
 ```
 
-- **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 팀 패널을 다시 켭니다. 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
+- **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팔을 잡습니다 (팀 패널 `recycle-panel`이 켜져 있으면 멈춥니다). 「팔 놓기」를 누르면 토크를 끄고 팔만 놓습니다. 팀 패널은 다시 켜지 않습니다 (부팅 때도 켜지지 않음, #127). 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
 - **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다. 판자 통과는 `config.yaml` `board.enabled` 가 true 일 때만 보입니다.
