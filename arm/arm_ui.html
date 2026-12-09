@@ -36,10 +36,27 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <span id="busy" class="pill"></span>
 <button class="stop" onclick="api('stop')">■ 멈춤</button></header>
 <div id="offline" style="display:none;margin:12px 16px 0;padding:12px 14px;border-radius:12px;background:#fff3d6;color:#7a5600">
-팔이 아직 연결되지 않았어요. 위의 <b>「팔 연결」</b>을 누르면 팀 패널(8000)을 잠시 멈추고 이 화면이 팔을 잡습니다.
-다 쓰면 팔을 손으로 받친 뒤 <b>「팔 놓기」</b>를 눌러 주세요 — 토크를 끄고 팀 패널을 다시 켭니다.</div>
+팔이 아직 연결되지 않았어요. 위의 <b>「팔 연결」</b>을 누르면 이 화면이 팔을 잡습니다 (팀 패널(8000)이 켜져 있으면 멈춥니다).
+다 쓰면 팔을 손으로 받친 뒤 <b>「팔 놓기」</b>를 눌러 주세요 — 토크를 끄고 팔을 놓습니다.</div>
 <div class="layout">
 <main>
+<section class="wide" id="calsec"><h2>0. 두 팔 캘리브레이션 <span class="pill" id="calst"></span></h2>
+<ol class="hint" style="margin:0 0 8px;padding-left:18px;color:var(--ink)">
+<li>「캘리브레이션 시작」 — 로봇팔 토크가 꺼집니다. <b>팔을 손으로 받쳐 주세요.</b></li>
+<li><b>두 팔을 똑같은 자세</b>로 맞추고 「기준 자세 기록」 (예: 팔을 ㄱ자로 세우고 손목·그리퍼 가운데). 두 팔이 같을수록 정확해요.</li>
+<li>(가동범위도 다시 잴 때) 로봇팔의 베이스·어깨·팔꿈치·손목 굽힘을 <b>하나씩 양쪽 끝까지 천천히</b> 움직입니다. 표의 "로봇팔 범위"가 늘어나요.</li>
+<li>두 팔을 같이 움직여 보며 표의 <b>"차이"</b>가 0° 근처인지 봅니다. 한 관절만 반대로 커지면 그 관절의 「방향 반대」를 켜세요.</li>
+<li>「저장」 — 이제 따라하기는 기준 자세에서 리드암과 <b>같은 각도</b>로 따라 합니다.</li></ol>
+<div class="row">
+<button class="primary" id="calgo" onclick="api('cal_start')">캘리브레이션 시작</button>
+<button id="calmid" onclick="api('cal_mid')">기준 자세 기록</button>
+<label class="chk"><input type="checkbox" id="calrange"> 로봇팔 가동범위도 새로 저장 (자세를 전부 다시 티칭할 때만)</label>
+<button class="primary" id="calsave" onclick="calSave()">저장</button>
+<button id="calcancel" onclick="api('cal_cancel')">취소</button>
+<button id="calreset" onclick="if(confirm('저장한 기준 자세를 지우고 예전 따라하기 방식으로 돌아갈까요? (파일은 백업됩니다)'))api('cal_reset')">기준 자세 지우기</button></div>
+<table id="caltab" style="margin-top:8px"></table>
+<p class="hint">가동범위를 새로 저장하면 지금 저장된 자세들이 조금씩 달라집니다 (자세가 가동범위 기준 비율로 저장돼 있어서). 이전 값은 <code>data/calibration.json.bak-…</code> 로 남고, 지금 자세는 「자세 세트」로 먼저 저장해 두세요.</p>
+</section>
 <section class="wide" id="leadsec"><h2>리드암 따라하기 <span class="pill" id="lead"></span></h2>
 <div class="row">
 <button class="primary" id="fbtn" onclick="api('follow')">▶ 따라하기 시작</button>
@@ -62,7 +79,15 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <p class="hint">그리퍼만 토크를 켜고 움직입니다. 티칭할 때 컵을 쥐어 둔 채 팔만 손으로 옮길 수 있어요.</p>
 </section>
 <section class="wide"><h2>1. 자세 저장 (티칭)</h2>
-<div class="row" id="preset"></div>
+<div class="row"><span id="preset"></span>
+<button onclick="seqOpen()" title="자세 추가">＋ 자세 추가</button>
+<button onclick="seqDelete()" style="color:var(--red)">선택 삭제</button>
+<button onclick="if(confirm('자세 목록을 처음(기본)으로 되돌릴까요? 추가한 자세의 값은 남아요'))api('seq_reset')">목록 처음으로</button></div>
+<div id="seqAdd" class="row" style="display:none;margin:8px 0;padding:8px;border:1px dashed var(--line);border-radius:9px">
+<input id="seqName" placeholder="자세 이름 (예: lift_high)" style="padding:7px;min-width:170px">
+<select id="seqStep" onchange="seqAfterOpts()" style="padding:7px"></select>
+<select id="seqAfter" style="padding:7px"></select>
+<button class="primary" onclick="seqAdd()">추가</button><button onclick="seqClose()">닫기</button></div>
 <div id="poses"></div>
 <p class="hint">토크를 끄고 팔을 손으로 옮긴 뒤 「지금 자세 저장」.</p>
 </section>
@@ -107,7 +132,7 @@ function toggleConn(){
   if(!S.connected){
     if(S.panel&&!confirm('팀 패널(8000)이 팔을 쓰고 있어요. 팀 패널을 잠시 멈추고 이 화면으로 팔을 잡을까요?\n(다른 사람이 패널로 팔을 움직이는 중이 아닌지 확인해 주세요)'))return;
     api('connect',{stop_panel:true});
-  } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n놓은 뒤 팀 패널(8000)을 다시 켭니다.')) api('disconnect',{start_panel:true});
+  } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n팀 패널(8000)은 켜지 않습니다. 필요하면 손으로 켜 주세요.')) api('disconnect',{});
 }
 function drawJog(){$('jogsteps').innerHTML='<span class="pill">한 번에</span>'+S.jog_steps.map(v=>`<button class="${jog===v?'primary':''}" onclick="jog=${v};drawJog()">${v}°</button>`).join('')}
 const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',board:'판자 통과',pour:'붓기',drop:'버리기'};
@@ -129,7 +154,7 @@ function draw(){
   $('mode').textContent=S.real?'실물':'가상 팔'; $('mode').className='pill '+(S.real?'on':'warn');
   $('conn').textContent=S.connected?'팔 연결됨':'팔 미연결'; $('conn').className='pill '+(S.connected?'on':'bad');
   $('panel').style.display=S.panel==null?'none':''; $('panel').textContent='팀 패널 '+(S.panel?'켜짐':'꺼짐'); $('panel').className='pill '+(S.panel?'on':'');
-  $('connbtn').textContent=S.connected?'팔 놓기 (패널 다시 켜기)':'팔 연결'; $('connbtn').className=S.connected?'':'primary'; $('connbtn').disabled=!!S.busy;
+  $('connbtn').textContent=S.connected?'팔 놓기':'팔 연결'; $('connbtn').className=S.connected?'':'primary'; $('connbtn').disabled=!!S.busy;
   $('offline').style.display=S.connected?'none':'';
   $('busy').textContent=S.busy?('실행 중: '+S.busy):'대기'; $('busy').className='pill '+(S.busy?'warn':'');
   $('run').disabled=!!S.busy;
@@ -148,7 +173,7 @@ function draw(){
   const keys=needed(), miss=keys.filter(k=>!S.poses[k].saved);
   $('preset').innerHTML=`<span class="pill ${miss.length?'warn':'on'}">고른 단계에 필요한 자세 ${keys.length-miss.length}/${keys.length}</span>`;
   $('poses').innerHTML=keys.map(k=>{const p=S.poses[k];
-    return `<div class="pose"><div><b>${k}</b> ${p.saved?`<small class="ok">✔ 저장됨 ${p.time||''}</small>`:'<small class="no">아직 없음</small>'}</div>
+    return `<div class="pose"><div><input type="checkbox" ${SEQ_PROT.includes(k)?'disabled title="그리퍼·쏟기가 붙은 자세라 지울 수 없어요"':''} ${SEQ_SEL.has(k)?'checked':''} onchange="seqPick('${k}',this.checked)"> <b>${k}</b> ${p.saved?`<small class="ok">✔ 저장됨 ${p.time||''}</small>`:'<small class="no">아직 없음</small>'}</div>
     <button ${S.busy&&!S.following?'disabled':''} onclick="api('save',{key:'${k}'})">지금 자세 저장</button></div>`}).join('');
   const lr=S.last_run; $('lr').textContent=lr?`기록할 실행: ${lr.steps} (${lr.end})`:'기록할 실행 없음'; $('lr').className='pill '+(lr?'warn':'');
   $('recbtn').disabled=!lr;
@@ -221,8 +246,9 @@ psRefresh();
     <span>속도</span>
     <input type="range" id="sbSpeed" min="0" max="100" step="5" value="10" oninput="sbShow()" onchange="sbSetSpeed()" style="width:240px">
     <b id="sbSpeedVal">기본(config)</b>
-    <button onclick="sbApi('set_speed', {pct: 'config'})">기본(config)으로</button>
+    <button onclick="if(confirm('전체 속도를 기본(config, 아주 느림: 컵 들고 80·걸쇠 50 틱/초)으로 되돌릴까요?'))sbApi('set_speed', {pct: 'config'})">기본(config)으로 되돌리기</button>
   </div>
+  <div id="sbApplied" style="margin-top:8px;padding:8px 10px;border-radius:8px;font-weight:700"></div>
   <small style="color:#888">0% = 모터 최소, 100% = 모터 최대. 컵을 들고 있으면 낮게부터. 「느리게」 체크하면 시험 속도 이하로 막혀요.</small>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
     <span>벨트</span>
@@ -257,6 +283,9 @@ async function sbRefresh() {
   try {
     const s = await (await fetch('/api/state')).json();
     const pct = (s.speed_pct === undefined) ? null : s.speed_pct;
+    const ap = document.getElementById('sbApplied');
+    if (pct === null) { ap.textContent = '지금 적용 중: 기본(config) — 아주 느림 (컵 들고 80, 걸쇠 50 틱/초). 슬라이더를 움직이면 바로 적용돼요'; ap.style.background = '#fff3d6'; ap.style.color = '#7a5600'; }
+    else { ap.textContent = '지금 적용 중: ' + pct + '% · ' + s.speed_ticks + ' 틱/초 (다음 실행부터, 재시작해도 남음)'; ap.style.background = '#e3f5ea'; ap.style.color = '#1f9d55'; }
     if (document.activeElement.id !== 'sbSpeed') {
       if (pct === null) {
         document.getElementById('sbSpeedVal').textContent = '기본(config)';
@@ -407,4 +436,69 @@ setInterval(function () { pssRender(false); }, 3000);
 </script>
 <!-- ===== 구간 속도 단계별 끝 ===== -->
 
+<!-- ===== 두 팔 캘리브레이션 (추가, 2026-12-07) ===== -->
+<script>
+function calSave(){
+  const r=document.getElementById('calrange').checked;
+  if(r&&!confirm('로봇팔 가동범위도 새로 저장합니다. 지금 저장된 자세가 조금씩 달라지니 자세를 다시 티칭해야 해요. 계속할까요?'))return;
+  api('cal_save',{ranges:r});
+}
+async function calRefresh(){
+  try{
+    const s=await (await fetch('/api/state')).json(); const c=s.calib||{};
+    const st=document.getElementById('calst');
+    if(c.error){st.textContent='오류: '+c.error;st.className='pill bad';return}
+    st.textContent=c.active?(c.mid_set?'기록 중 · 기준 자세 있음':'기록 중 · 기준 자세 아직'):(c.saved?'저장됨 '+c.saved_at:'아직 안 함 (예전 따라하기 방식)');
+    st.className='pill '+(c.active?'warn':(c.saved?'on':''));
+    document.getElementById('calgo').disabled=c.active||!s.connected;
+    document.getElementById('calmid').disabled=!c.active;
+    document.getElementById('calsave').disabled=!(c.active&&c.mid_set);
+    document.getElementById('calcancel').disabled=!c.active;
+    document.getElementById('calreset').disabled=c.active||!c.saved;
+    const f=v=>v==null?'–':v+'°';
+    document.getElementById('caltab').innerHTML='<tr><td><b>관절</b></td><td class="num">로봇팔 범위</td><td class="num">리드암 범위</td><td class="num">차이</td><td>방향 반대</td></tr>'+
+      (c.rows||[]).map(r=>`<tr><td>${r.name}</td><td class="num">${r.range?f(r.f_span):'<small>안 잼</small>'}</td><td class="num">${f(r.l_span)}</td>`+
+      `<td class="num" style="color:${r.diff==null?'':Math.abs(r.diff)>8?'var(--red)':'var(--green)'}">${f(r.diff)}</td>`+
+      `<td><input type="checkbox" ${r.invert?'checked':''} ${c.saved?'':'disabled'} onchange="api('cal_invert',{joint:${r.id},on:this.checked})"></td></tr>`).join('');
+  }catch(e){}
+}
+calRefresh(); setInterval(calRefresh,500);
+</script>
+<!-- ===== 두 팔 캘리브레이션 끝 ===== -->
+<!-- ===== 자세 추가·삭제 (추가, 2026-12-07) ===== -->
+<script>
+const SEQ_PROT = ['home', 'grip_cup', 'pour_tilt', 'paper_bin'];
+const SEQ_SEL = new Set();
+const SEQ_KO = {pick: '컵 잡기', lid: '뚜껑(걸쇠)', pour: '붓기', drop: '버리기'};
+function seqPick(k, on) { on ? SEQ_SEL.add(k) : SEQ_SEL.delete(k); }
+function seqOpen() {
+  if (!S || !S.seq) return;
+  $('seqStep').innerHTML = S.seq.steps.map(s => `<option value="${s}">${SEQ_KO[s] || s} (${s})</option>`).join('');
+  seqAfterOpts();
+  $('seqAdd').style.display = 'flex';
+  $('seqName').focus();
+}
+function seqClose() { $('seqAdd').style.display = 'none'; }
+function seqAfterOpts() {
+  const lst = S.seq.lists[$('seqStep').value] || [];
+  $('seqAfter').innerHTML = lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
+  if (lst.length) $('seqAfter').value = lst[lst.length - 1];
+}
+async function seqAdd() {
+  const name = $('seqName').value.trim();
+  if (!name) { alert('자세 이름을 적어 주세요'); return; }
+  const step = $('seqStep').value;
+  if (!picked.has(step)) { picked.add(step); drawn = false; }   // 추가한 단계가 목록에 보이게
+  await api('seq_add', {name: name, step: step, after: $('seqAfter').value});
+  $('seqName').value = '';
+  seqClose();
+}
+function seqDelete() {
+  const keys = [...SEQ_SEL];
+  if (!keys.length) { alert('지울 자세 왼쪽 체크박스를 먼저 고르세요'); return; }
+  if (!confirm('이 자세를 동작 목록에서 뺄까요?\n' + keys.join(', ') + '\n(저장된 값은 남아서, 같은 이름으로 다시 추가하면 되살아나요)')) return;
+  api('seq_delete', {keys: keys}).then(() => SEQ_SEL.clear());
+}
+</script>
+<!-- ===== 자세 추가·삭제 끝 ===== -->
 </body></html>

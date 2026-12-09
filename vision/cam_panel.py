@@ -251,6 +251,17 @@ class Panel:
         self.lid_head = None
         self.check_lid: dict = _unknown_check_lid(has_roi=False, roi=None, seq=0, using_dedicated_bank=False)
         self._lid_ts: float = time.time()
+        from vision.pickup_offset import (
+            DEFAULT_PICKUP_RLS_PATH,
+            PickupOffsetRLS,
+            load_pickup_ref,
+            pickup_ref_path,
+        )
+
+        self._pickup_ref_path = pickup_ref_path(self.role, self.cam_index)
+        self._pickup_rls_path = DEFAULT_PICKUP_RLS_PATH
+        self.pickup_ref = None if fake else load_pickup_ref(self._pickup_ref_path)
+        self.pickup_rls = PickupOffsetRLS() if fake else PickupOffsetRLS.load(self._pickup_rls_path)
         if follow:                      # 구동 프로그램(run_dtra_arm --see)이 연 카메라 화면·판별을 받아 보여 줌
             self.cam = None
             return
@@ -616,6 +627,13 @@ class Panel:
             ry0 = max(2, ry1 - rh - rbase - 4)
             cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
             cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
+
+        with self._state_lock:
+            pref = self.pickup_ref
+        if pref is not None:                             # 픽업 기준점 (시안 십자선)
+            px = int(round(pref.ref_center_norm[0] * w))
+            py = int(round(pref.ref_center_norm[1] * h))
+            cv2.drawMarker(disp, (px, py), (255, 220, 40), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
 
         items = res if isinstance(res, list) else ([res] if res is not None else [])
         sx, sy = d_cw / 128.0, d_ch / 128.0
@@ -1351,7 +1369,134 @@ class Panel:
             "slot_counts": slot_counts,
             "bg_modes": bg_modes,
             "bg_free": bool(self.bg_free),
+            "offset": self.offset_state(),
         }
+
+    def offset_state(self) -> dict:
+        """픽업 기준점 대비 벨트 정지 시각 오차 및 온라인 RLS 권장 관절 보정각을 반환한다 (`GET /offset`)."""
+        from vision.pickup_offset import compute_offset_payload
+
+        cup = self.cup_state()
+        with self._state_lock:
+            ref = self.pickup_ref
+            rls = self.pickup_rls
+            return compute_offset_payload(cup, ref, rls)
+
+    def set_pickup_ref(
+        self,
+        ref_center_norm=None,
+        clear: bool = False,
+        max_offset_norm: Optional[float] = None,
+        mm_per_norm_x: Optional[float] = None,
+        mm_per_norm_y: Optional[float] = None,
+        belt_axis=None,
+    ) -> dict:
+        """티칭 정위치 픽업 기준점(`ref_center_norm`)을 1클릭 또는 명시 좌표로 저장/해제한다 (`POST /pickup-ref`)."""
+        from vision.pickup_offset import PickupRef, save_pickup_ref
+
+        if clear:
+            with self._state_lock:
+                self.pickup_ref = None
+                if not self.fake:
+                    save_pickup_ref(self._pickup_ref_path, None)
+            return {"ok": True, "has_ref": False, "ref": None}
+
+        if ref_center_norm is None:
+            cup = self.cup_state()
+            cn = cup.get("center_norm")
+            if not (cup.get("is_cup") and isinstance(cn, (list, tuple)) and len(cn) == 2):
+                raise ValueError("먼저 컵을 픽업 정위치에 올려 등록 컵으로 감지된 상태에서 눌러주세요.")
+            rc = (float(cn[0]), float(cn[1]))
+        else:
+            if not isinstance(ref_center_norm, (list, tuple)) or len(ref_center_norm) != 2:
+                raise ValueError("ref_center_norm 은 [x, y] 2개 숫자여야 합니다.")
+            rc = (float(ref_center_norm[0]), float(ref_center_norm[1]))
+
+        with self._state_lock:
+            prev = self.pickup_ref
+            ref = PickupRef.from_dict(
+                {
+                    "ref_center_norm": [rc[0], rc[1]],
+                    "max_offset_norm": (
+                        float(max_offset_norm)
+                        if max_offset_norm is not None
+                        else (prev.max_offset_norm if prev is not None else 0.15)
+                    ),
+                    "belt_axis": (
+                        list(belt_axis)
+                        if belt_axis is not None
+                        else (list(prev.belt_axis) if prev is not None else [1.0, 0.0])
+                    ),
+                    "mm_per_norm_x": (
+                        float(mm_per_norm_x)
+                        if mm_per_norm_x is not None
+                        else (prev.mm_per_norm_x if prev is not None else None)
+                    ),
+                    "mm_per_norm_y": (
+                        float(mm_per_norm_y)
+                        if mm_per_norm_y is not None
+                        else (prev.mm_per_norm_y if prev is not None else None)
+                    ),
+                }
+            )
+            self.pickup_ref = ref
+            if not self.fake:
+                save_pickup_ref(self._pickup_ref_path, ref)
+        return {"ok": True, "has_ref": True, "ref": ref.to_dict()}
+
+    def record_pickup_feedback(
+        self,
+        offset_norm=None,
+        delta_deg=None,
+        succeeded: bool = True,
+        attempt: int = 0,
+        reset: bool = False,
+    ) -> dict:
+        """Pi 제어기·암캠의 파지 성공/실패 결과를 받아 온라인 RLS를 갱신하거나 다음 재시도 탐색각을 제안한다."""
+        with self._state_lock:
+            if reset:
+                self.pickup_rls.reset()
+                if not self.fake:
+                    self.pickup_rls.save(self._pickup_rls_path)
+                return {"ok": True, "reset": True, "n_updates": 0}
+
+            if offset_norm is None:
+                off = self.offset_state().get("offset_norm")
+                if off is None:
+                    raise ValueError("offset_norm 이 없고 현재 감지된 컵 기준 오차도 없습니다.")
+                off_xy = (float(off[0]), float(off[1]))
+            else:
+                if not isinstance(offset_norm, (list, tuple)) or len(offset_norm) != 2:
+                    raise ValueError("offset_norm 은 [dx, dy] 2개 숫자여야 합니다.")
+                off_xy = (float(offset_norm[0]), float(offset_norm[1]))
+
+            ref = self.pickup_ref
+            belt_err = None
+            if ref is not None:
+                ax, ay = ref.normalized_axis()
+                belt_err = off_xy[0] * ax + off_xy[1] * ay
+
+            if bool(succeeded):
+                if not isinstance(delta_deg, dict):
+                    raise ValueError("succeeded=True 시 적용한 delta_deg 딕셔너리({1: ...})가 필요합니다.")
+                pred = self.pickup_rls.update(off_xy, delta_deg)
+                if not self.fake:
+                    self.pickup_rls.save(self._pickup_rls_path)
+                return {
+                    "ok": True,
+                    "updated": True,
+                    "n_updates": int(self.pickup_rls.n_updates),
+                    "predicted_delta_deg": {str(k): v for k, v in pred.items()},
+                }
+
+            nxt = self.pickup_rls.suggest_retry_delta(off_xy, attempt=int(attempt) + 1, belt_error_norm=belt_err)
+            return {
+                "ok": True,
+                "updated": False,
+                "n_updates": int(self.pickup_rls.n_updates),
+                "next_attempt": int(attempt) + 1,
+                "next_delta_deg": {str(k): v for k, v in nxt.items()},
+            }
 
     def retina_jpeg_bytes(self, tile_size: int = 180) -> Optional[bytes]:
         """가장 최근 Stage 0 20채널 망막 응답을 2×2 JPEG로 인코딩한다 (미요청 시 연산 0ms)."""
@@ -1427,13 +1572,16 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button class="btn-neg" id="btnNeg" onclick="enrollLive('not_cup')">✕ 컵 아님</button></div>
 <div id="slotInfo" class="dim msg"></div>
 <div id="learnInfo" class="dim msg"></div></div>
-<div class="bar"><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button><button onclick="setRoi(null)">구역 해제</button></div>
+<div class="bar"><button id="roiBtn" onclick="startRoi()">판별 구역 지정</button><button onclick="setRoi(null)">구역 해제</button><button id="refBtn" onclick="setPickupRef(false)">◎ 픽업 기준점</button></div>
+<div class="dim msg" id="offInfo"></div>
 <div class="dim msg" id="roiInfo"></div>
 <div class="dim msg" id="rHint"></div>
-<details><summary>⚙ 고급 설정 (덮어쓰기 · 배경 모드)</summary>
+<details><summary>⚙ 고급 설정 (덮어쓰기 · 배경 · 기준점)</summary>
 <label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:8px;cursor:pointer"><input id="repChk" type="checkbox"> 기존 슬롯 덮어쓰기</label>
 <div class="bar"><button id="bgFreeBtn" onclick="toggleBgFree()">배경 무관 공명: ON</button>
-<button onclick="fetch('/bg',{method:'POST'})">빈 화면 기억</button></div>
+<button onclick="fetch('/bg',{method:'POST'})">빈 화면 기억</button>
+<button onclick="setPickupRef(true)">기준점 해제</button>
+<button onclick="resetPickupRls()">보정 RLS 초기화</button></div>
 <div class="dim" id="bgInfo" style="margin-top:4px"></div></details></section>
 <section class="card">
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -1485,6 +1633,12 @@ function enrollLid(slot){return enrollLive(slot,'check_lid');}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
 try{const res=await fetch('/camera',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:idx})});
 const d=await res.json();el.textContent=res.ok?'':(d.error||'카메라 전환 실패');}catch(e){el.textContent='카메라 전환 요청 실패';}}
+async function setPickupRef(clear){const el=document.getElementById('roiInfo');
+try{const res=await fetch('/pickup-ref',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clear?{clear:true}:{})});
+const d=await res.json();el.textContent=res.ok?(clear?'픽업 기준점 해제됨':`✓ 기준점 저장 [${d.ref.ref_center_norm[0]}, ${d.ref.ref_center_norm[1]}]`):(d.error||'기준점 저장 실패');}catch(e){el.textContent='기준점 요청 실패';}}
+async function resetPickupRls(){const el=document.getElementById('bgInfo');
+try{const res=await fetch('/pickup-feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reset:true})});
+el.textContent=res.ok?'✓ 오차 보정 RLS 0.0 초기화 완료':'초기화 실패';}catch(e){el.textContent='초기화 요청 실패';}}
 async function tick(){try{const s=await (await fetch('/state')).json();const r=s.recog,c=s.cup||{},cl=s.check_lid||{};
 const isArm=s.role==='arm_cam';
 if(s.role){document.title=`[${s.role}] 비전 실시간 패널`;
@@ -1520,6 +1674,10 @@ const lBg=!cl.has_roi?'#2b3440':((cl.moving||cl.status==='MOVING')?'#3b4252':(cl
 const lFg=(cl.has_roi&&!cl.moving&&cl.status!=='MOVING'&&cl.stable&&(cl.lid_removed||cl.has_lid===true))?'#09110c':'var(--fg)';
 const lTxt=!cl.has_roi?'구역 미지정':((cl.moving||cl.status==='MOVING')?'이동 중':(cl.stable?(cl.lid_removed?`해제됨 ${cl.confidence}`:(cl.has_lid===true?`닫힘 ${cl.confidence}`:'빈 구역')):'대기'));
 document.getElementById('lidBadge').innerHTML=`<span class="pill" style="background:${lBg};color:${lFg}">${escHtml(lTxt)}</span>`;
+const off=s.offset||{};
+if(!off.has_ref){document.getElementById('offInfo').textContent='';}
+else if(off.offset_norm){const d1=(off.suggested_delta_deg||{})['1']??0;document.getElementById('offInfo').textContent=`기준 오차: dx=${off.offset_norm[0]>=0?'+':''}${off.offset_norm[0].toFixed(3)}, dy=${off.offset_norm[1]>=0?'+':''}${off.offset_norm[1].toFixed(3)} (${off.in_range?'허용 내':'범위 초과'}) · J1 ${d1>=0?'+':''}${Number(d1).toFixed(1)}° (RLS ${off.rls_updates})`;}
+else{document.getElementById('offInfo').textContent=`픽업 기준점 [${off.ref_center_norm[0]}, ${off.ref_center_norm[1]}] 설정됨 (RLS ${off.rls_updates})`;}
 const stBg=c.stable?(c.is_cup?'var(--ok)':'var(--warn)'):'#2b3440';
 const stFg=c.stable?'#09110c':'var(--fg)';
 const stTxt=c.stable?(c.is_cup?'확정 · 등록 컵':'확정 · '+c.status):'대기';
@@ -1574,6 +1732,8 @@ def make_handler(panel: Panel):
                 self._send_json(200, panel.cup_state())
             elif path_only == "/check-lid":
                 self._send_json(200, panel.check_lid_state())
+            elif path_only == "/offset":
+                self._send_json(200, panel.offset_state())
             elif path_only == "/state":
                 self._send_json(200, panel.state())
             elif path_only == "/retina.jpg":
@@ -1673,6 +1833,41 @@ def make_handler(panel: Panel):
                 try:
                     self._send_json(200, panel.add_bg_mode_live())
                 except (ValueError, RuntimeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            if self.path == "/pickup-ref":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    self._send_json(
+                        200,
+                        panel.set_pickup_ref(
+                            ref_center_norm=body.get("ref_center_norm"),
+                            clear=bool(body.get("clear", False)),
+                            max_offset_norm=body.get("max_offset_norm"),
+                            mm_per_norm_x=body.get("mm_per_norm_x"),
+                            mm_per_norm_y=body.get("mm_per_norm_y"),
+                            belt_axis=body.get("belt_axis"),
+                        ),
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            if self.path == "/pickup-feedback":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    self._send_json(
+                        200,
+                        panel.record_pickup_feedback(
+                            offset_norm=body.get("offset_norm"),
+                            delta_deg=body.get("delta_deg"),
+                            succeeded=bool(body.get("succeeded", True)),
+                            attempt=int(body.get("attempt", 0)),
+                            reset=bool(body.get("reset", False)),
+                        ),
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError) as e:
                     self._send_json(400, {"ok": False, "error": str(e)})
                 return
             if self.path == "/bg":

@@ -32,7 +32,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 ### 범위 지키기
 - 발표 시연에 필요한 기능이 먼저다. 범위 밖 기능(README 3절)은 시연 흐름이 끝까지 돌아간 뒤에만 손댄다.
 - 단, 범위 밖 기능을 나중에 붙일 수 있게 **막지는 않는다.** (예: 분리 동작을 부품별 함수로 나눠 두면, 나중에 팝콘 통 처리를 추가하기 쉽다.)
-- 벨트 정지·출발은 Pi의 **팀 패널(`panel/panel.py`) 한 프로그램만** GPIO17을 제어하고, 다른 프로그램은 팀장·통합 담당(C)이 `interfaces/`에 정한 HTTP 약속으로 명령을 보낸다 (2026-12-01 결정, #40·#43). `conveyor/app.py`는 삭제했다 (#50).
+- **팔과 벨트는 한 번에 한 프로그램만 잡는다** (2026-12-09 변경, #127). Pi에서 로봇팔 USB 포트와 벨트(GPIO17)를 여는 프로그램은 팔 시험 패널(`arm/arm_ui.py`, :8001, 부팅 때 자동 실행)과 팀 패널(`panel/panel.py`, :8000, 점검용, 필요할 때 손으로 켬) 둘이고, 동시에 잡지 않는다. 시연에서는 팔 시험 패널이 잡고, 노트북 프로그램(사용자 콘솔 등)은 팀장·통합 담당(C)이 `interfaces/`에 정한 HTTP 약속으로 명령을 보낸다 (2026-12-01 결정 #40·#43을 바꿈). `conveyor/app.py`는 삭제했다 (#50).
 
 ---
 
@@ -211,7 +211,7 @@ Claude는 작업을 시작하기 전에 이 파일 전체를 읽고, 아래 규�
 
 전체 내용은 [README.md](README.md) 5절. Claude가 코드를 쓸 때 지킬 것만 여기 적는다.
 
-- **통신은 HTTP** (2026-12-01 결정, ROS 2는 쓰지 않는다). 노트북 → Pi 팀 패널(`:8000`)로 명령하고, 코드에서는 `interfaces/pi_http.py`의 `PiClient`만 쓴다. 주소·명령은 [interfaces/README.md](interfaces/README.md).
+- **통신은 HTTP** (2026-12-01 결정, ROS 2는 쓰지 않는다). 노트북 → Pi 팔 시험 패널(`:8001`)로 명령하고, 코드에서는 `interfaces/pi_http.py`의 `ArmTestClient`만 쓴다 (팀 패널 `:8000`은 `PiClient`, 점검용). 주소·명령은 [interfaces/README.md](interfaces/README.md).
 - **로봇팔 제어는 `soarm` SDK(pyserial)** 를 쓴다. 이미 `arm/soarm/`에 있다 (`th2102da/so101-lab` `c3c3cec`에서 복사, arm/README). 새로 짜지 않는다. 모터는 Feetech STS3215.
 - **AI 비전은 DTRA v3.1** ([5Color/dtra](https://github.com/5Color/dtra), `v3.1.0` 태그, D 담당, 노트북에서 ONNX로 실행). 외부 저장소이므로 이 저장소에 코드를 복사하지 않고 git 서브모듈 `vision/third_party/dtra`로 태그 버전을 고정해 쓴다. 모델 구조·학습 코드는 D와 상의 없이 바꾸지 않는다.
 - **버전 고정**: numpy 1.26.4, protobuf 3.20.3. ONNX 관련 설치·업그레이드 때 이 둘을 바꾸지 않는다. PyTorch는 Pi 2.3.1 / 학습 서버 2.8, ONNX Runtime 1.19.2, ONNX 1.16.2(opset 17).

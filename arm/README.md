@@ -85,7 +85,7 @@ python run_cup.py --port fake              # 가상 팔로 흐름 확인 (자세
 
 # Pi: 팔 포트는 by-id 경로로 (ttyACM 번호는 꽂는 순서에 따라 바뀜)
 PORT=/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00
-sudo systemctl stop recycle-panel          # 먼저 팀 패널을 끈다 (팔 포트는 한 프로그램만 연다)
+sudo systemctl stop recycle-panel arm-ui  # 팔을 잡은 프로그램을 먼저 끈다 (팔과 벨트는 한 번에 한 프로그램만 잡는다)
 python check_arm.py --port $PORT          # 모터 6개 응답 확인 (팔이 움직이지 않음)
 python teach.py --port $PORT              # config.yaml 의 자세를 차례로 저장
 python teach.py --port $PORT --list       # 저장 상태 보기
@@ -108,7 +108,7 @@ python -m pytest tests -q                  # 시험
 | 파일 | 내용 |
 |---|---|
 | `arm_ui.py`, `arm_ui.html` | 시험 화면. 화면 파일은 요청마다 다시 읽으므로 화면만 고칠 때는 다시 켤 필요가 없습니다 |
-| `arm-ui.service` | Pi 가 켜질 때 시험 화면을 자동으로 켜는 systemd 서비스 |
+| `arm-ui.service` | Pi 가 켜질 때 시험 화면을 자동으로 켜는 systemd 서비스. 저장소 checkout `~/Recycling_RobotArm/arm` 에서 돈다 (#122) |
 | `restart_ui.sh` | Pi 에서 시험 화면 다시 켜기 (토크가 켜져 있거나 실행 중이면 하지 않음) |
 
 ```bash
@@ -118,12 +118,17 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 ./restart_ui.sh                              # 코드를 고친 뒤 다시 켜기
 ```
 
+> Pi 는 저장소 checkout 에서 바로 돕니다 (#122). 코드를 바꿀 때는 Pi 에서 직접 고치지 말고 브랜치·PR 로 올린 뒤 Pi 에서 `git pull` → `./restart_ui.sh` 합니다. 자세·속도·순서 같은 실측값(`data/poses.json`, `data/pose_sets/` 등)은 `.gitignore` 로 빠져 있어 `git pull` 이 덮지 않습니다.
+
 - **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 팀 패널을 다시 켭니다. 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
 - **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다. 판자 통과는 `config.yaml` `board.enabled` 가 true 일 때만 보입니다.
 - **결과 기록**: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl` 에 쌓습니다.
 - 그 밖에 그리퍼 버튼, 컨베이어 벨트 버튼, 비전 자동 실행이 있습니다 (#100).
+- **두 팔 캘리브레이션** (#112): 두 팔을 같은 자세로 맞춰 「기준 자세 기록」 → 「저장」하면, 따라하기가 기준 자세에서 리드암과 **같은 각도**로 움직입니다 (`data/leader_calibration.json`). 반대로 도는 관절은 「방향 반대」. 시작할 때 두 팔이 30° 넘게 다르면 시작하지 않습니다. 「로봇팔 가동범위도 새로 저장」을 켜면 베이스~손목 굽힘의 `calibration.json` min/max 를 다시 잽니다 (이전 값은 `.bak-…`, 저장된 자세가 달라지니 다시 티칭).
+- **전체 속도** (#112): 슬라이더 값이 `data/speed.json` 에 남아 재시작해도 유지됩니다. 슬라이더 아래 "지금 적용 중" 줄이 초록(정한 값)·노랑(기본, 아주 느림)으로 보입니다.
+- **자세 추가·삭제** (#112): 「＋ 자세 추가」로 단계(pick·lid·pour·drop)의 원하는 자리에 자세를 넣고, 왼쪽 체크박스 → 「선택 삭제」로 뺍니다 (`data/step_sequence.json`). 실행은 이 목록 순서를 따릅니다. 그리퍼·쏟기가 붙은 `home`, `grip_cup`(잡기), `pour_tilt`(쏟기), `paper_bin`(놓기)은 지울 수 없고, 지운 자세의 값은 `poses.json` 에 남습니다.
 
 ## 가져온 코드
 
