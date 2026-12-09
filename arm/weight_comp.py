@@ -4,8 +4,12 @@
 여기서는 "어느 자세에 언제 더할지"만 정한다 (12/9 C 결정):
 
     grip_cup (그대로) → lift_cup 도착 → 처짐·부하로 무게 w 측정 → Δθ = RLS(w) (또는 시험 보정각)
-      → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함 → 도착 뒤 처진 만큼 관절마다 더 맞춤, 12/9 A)
-      → hook_engage 부터는 티칭값 그대로
+      → lift_cup 다시 (Δθ 더함) → hook_ready (Δθ 더함) → hook_engage 부터는 티칭값 그대로
+
+12/9 A 실기 뒤 바꿈 (config.yaml weight_comp.poses: [], hold_poses: [hook_ready]):
+    관절 비율 보정은 이 팔에서 1°에 위로 1~1.5mm·몸 쪽으로 2.3mm 라, 보정각이 클수록 컵이 고리에서 뒤로 빠졌다.
+    지금은 lift_cup 에서 무게만 재고, 무게 지수가 hold_min_w 이상이면 hook_ready 에 도착한 뒤
+    처진 관절(2·3·4)만 더 보내 티칭한 자리에 맞춘다 (hold_extra). 비율 보정·RLS 는 poses 를 채우면 다시 쓸 수 있다.
 
 Δθ 하나를 관절 2·3·4 에 {-0.5, -0.5, +1.0} 비율로 나눠 더한다 (컵 기울기는 그대로, 위로 +Δθ ≈ 2.3mm/°).
 그리퍼(6)는 건드리지 않는다. config.yaml weight_comp.max_deg(기본 15°) 를 넘지 않는다.
@@ -51,7 +55,8 @@ class WeightComp:
         s = section or {}
         self.enabled = bool(s.get("enabled", False))
         self.measure_pose = str(s.get("measure_pose", "lift_cup"))
-        self.poses = [str(p) for p in (s.get("poses") or ["lift_cup", "hook_ready"])]
+        poses = s.get("poses")                      # [] = 비율 보정 안 함 (빈 목록을 기본값으로 바꾸지 않는다)
+        self.poses = [str(p) for p in (["lift_cup", "hook_ready"] if poses is None else poses)]
         self.min_delta_deg = float(s.get("min_delta_deg", 0.1))
         self.max_deg = float(s.get("max_deg", 15.0))    # 보정 한도. adaptive_hook 기본(±6°) 대신 이 값 (12/9 C)
         # 도착 뒤 처짐 맞추기 (12/9 A): 이 자세들은 도착한 뒤 실제 각도를 재서 처진 만큼 더 보낸다
@@ -60,6 +65,8 @@ class WeightComp:
         self.hold_deadband_deg = float(s.get("hold_deadband_deg", 0.5))
         self.hold_iters = int(s.get("hold_iters", 3))
         self.hold_max_deg = float(s.get("hold_max_deg", 10.0))
+        self.hold_min_w = float(s.get("hold_min_w", 0.15))   # 이 무게 지수 이상인 컵만 처짐 맞추기 (빈 컵은 그대로)
+        self.heavy = False                          # 지금 들고 있는 컵이 처짐 맞추기 대상인지
         rls = Path(s.get("rls_file", "data/hook_rls.json"))
         self.rls_path = rls if rls.is_absolute() else HERE / rls
         self.try_delta: Optional[float] = None      # 시험 보정각 — 정하면 RLS 예측 대신 이 값을 쓴다
@@ -103,8 +110,8 @@ class WeightComp:
         return dict(self.deltas)
 
     def holds(self, key: str) -> bool:
-        """key 자세에서 도착 뒤 처짐 맞추기를 할지. 보정이 걸린 컵(deltas 있음)에만 한다"""
-        return bool(self.active and self.deltas and key in self.hold_poses and key != self.measure_pose)
+        """key 자세에서 도착 뒤 처짐 맞추기를 할지. lift_cup 에서 잰 무게 지수가 hold_min_w 이상인 컵만 (12/9 A)"""
+        return bool(self.active and self.heavy and key in self.hold_poses and key != self.measure_pose)
 
     def hold_extra(self, goal: dict, now: dict, done: dict) -> dict[int, float]:
         """목표 각도 goal 과 실제 각도 now 를 비교해 관절마다 더 보낼 양(도). 허용 범위(deadband) 안이면 0.
@@ -132,11 +139,13 @@ class WeightComp:
     def clear(self) -> None:
         """컵을 놓았거나 새 컵을 잡으러 갈 때"""
         self.deltas = {}
+        self.heavy = False
 
     def measure(self, arm, key: str, target_deg: dict) -> dict[int, float]:
         """measure_pose 에 티칭값 그대로 도착한 직후 무게를 재고 관절 보정값을 정한다.
         돌려준 값이 있으면 호출한 쪽이 measure_pose 를 그만큼 더해 다시 간다"""
         self.deltas = {}
+        self.heavy = False
         if not self.active or key != self.measure_pose:
             return {}
         ah = self.ah
@@ -158,13 +167,20 @@ class WeightComp:
                      "pred_deg": round(pred, 3), "applied_deg": round(delta, 3),
                      "source": "시험" if self.try_delta is not None else "학습",
                      "sag_deg": wr.sag_deg, "load": wr.load_raw, "feedback": None}
-        if ok and abs(delta) >= self.min_delta_deg:
+        self.heavy = ok and wr.weight_index >= self.hold_min_w
+        if ok and abs(delta) >= self.min_delta_deg and self.poses:
             self.deltas = {int(j): float(v) for j, v in ah.compute_joint_lift_deltas(delta, cfg).items()
                            if abs(v) > 1e-6}
-        log.info("컵 무게: w=%.3f (처짐 %s, 부하 %s) → 보정 %+.2f° (%s%s) — %s",
-                 wr.weight_index, wr.sag_deg, wr.load_raw, delta, self.last["source"],
-                 "" if ok else ", 센서 못 읽음", ", ".join(self.poses))
-        return dict(self.deltas)
+        if self.poses:
+            log.info("컵 무게: w=%.3f (처짐 %s, 부하 %s) → 보정 %+.2f° (%s%s) — %s",
+                     wr.weight_index, wr.sag_deg, wr.load_raw, delta, self.last["source"],
+                     "" if ok else ", 센서 못 읽음", ", ".join(self.poses))
+        if self.hold_poses:
+            log.info("컵 무게: w=%.3f (처짐 %s, 부하 %s) → %s 처짐 맞추기 %s",
+                     wr.weight_index, wr.sag_deg, wr.load_raw, "·".join(self.hold_poses),
+                     "함" if self.heavy else f"안 함 (w {self.hold_min_w:g} 미만{'' if ok else ', 센서 못 읽음'})")
+        # 보정 자세 목록에 measure_pose 가 있을 때만 그 자리에서 다시 맞춰 간다
+        return dict(self.deltas) if self.measure_pose in self.poses else {}
 
     # ── 패널 명령 ─────────────────────────────────────────────────────────
     def _need(self) -> None:

@@ -108,12 +108,12 @@ class CupArm:
         offs = self.weight.offsets(key)
         if offs and target:
             self._go_offset(name, target, offs, speed, sync)
-            if self.weight.holds(key):            # 도착한 뒤 처진 만큼 더 올려 목표에 맞춘다 (hook_ready)
-                self._hold_pose(name, target, offs, speed)
         else:
             timeout = self._move_timeout(target, speed)
             self.bot.go_pose(name, speed=speed, wait=False, sync=sync)    # 자세가 없으면 RobotError
             self._wait_arrived(name, timeout)
+        if target and self.weight.holds(key):     # 무거운 컵: 도착한 뒤 처진 만큼 더 보내 목표 자세에 맞춘다 (hook_ready)
+            self._hold_pose(name, target, offs, speed)
         if key == self.weight.measure_pose and target:
             offs = self.weight.measure(self, key, target)
             if offs:                              # 처진 만큼 올려 다시 맞춘다

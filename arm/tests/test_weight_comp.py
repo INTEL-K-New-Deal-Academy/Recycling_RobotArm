@@ -49,6 +49,15 @@ def make_arm(cfg, tmp_path, monkeypatch):
     return _make
 
 
+@pytest.fixture
+def ratio_poses(cfg):
+    """예전 관절 비율 보정(lift_cup·hook_ready 에 Δθ 를 -0.5·-0.5·+1 로 더함)을 켠 설정.
+    12/9 부터 config.yaml 은 poses: [] (비율 보정 끔) — 기능 자체는 남아 있어 이 설정으로 시험한다"""
+    cfg["weight_comp"]["poses"] = ["lift_cup", "hook_ready"]
+    cfg["weight_comp"]["hold_poses"] = []
+    return cfg
+
+
 def taught(arm, key):
     return arm.bot.poses()[arm.cfg["poses"][key]]["angles"]
 
@@ -59,6 +68,7 @@ def assert_at(arm, key, offs=None):
         assert now[sid] == pytest.approx(t[sid] + (offs or {}).get(sid, 0.0), abs=0.3), (key, sid)
 
 
+@pytest.mark.usefixtures("ratio_poses")
 def test_try_delta_only_lift_and_hook_ready(make_arm):
     """시험 보정각 +4°: lift_cup·hook_ready 는 관절 2·3·4 에 -2·-2·+4°, 앞뒤 자세는 티칭 그대로"""
     arm = make_arm()
@@ -75,6 +85,7 @@ def test_try_delta_only_lift_and_hook_ready(make_arm):
     assert arm.weight.last["applied_deg"] == 4.0 and arm.weight.last["source"] == "시험"
 
 
+@pytest.mark.usefixtures("ratio_poses")
 def test_learned_prediction_used(make_arm, monkeypatch):
     """학습값 Δθ = 0 + 3·w, 무게 w = 1 → +3°"""
     arm = make_arm()
@@ -97,6 +108,7 @@ def test_untrained_no_correction(make_arm):
     assert arm.weight.last["applied_deg"] == 0.0
 
 
+@pytest.mark.usefixtures("ratio_poses")
 def test_release_clears(make_arm):
     arm = make_arm()
     arm.weight.set_try(2.0)
@@ -143,6 +155,7 @@ def test_disabled_never_touches(make_arm, cfg):
     arm.go("hook_ready"); assert_at(arm, "hook_ready")
 
 
+@pytest.mark.usefixtures("ratio_poses")
 def test_process_cup_order_unchanged(make_arm, monkeypatch):
     """보정해도 자세 순서는 그대로 — lift_cup 만 한 번 더 (보정값을 더해) 간다"""
     arm = make_arm()
@@ -155,6 +168,7 @@ def test_process_cup_order_unchanged(make_arm, monkeypatch):
     assert seen[:6] == ["approach_cup", "grip_cup", "lift_cup", "lift_cup+", "hook_ready+", "hook_engage"]
 
 
+@pytest.mark.usefixtures("ratio_poses")
 def test_limit_is_config_max_deg(make_arm, cfg):
     """보정 한도는 config.yaml weight_comp.max_deg (지금 25°). 넘는 시험값은 거절, 학습 예측은 잘림"""
     assert load_config()["weight_comp"]["max_deg"] == 25
@@ -194,17 +208,21 @@ def _goal_deg(arm):
 
 
 def test_hook_ready_holds_against_sag(make_arm, monkeypatch):
-    """무거운 컵: hook_ready 에서 처진 만큼 더 보내 실제 각도가 목표(티칭+Δθ) 0.5° 안. hook_engage 는 티칭값 그대로 보낸다"""
+    """무거운 컵: lift_cup 은 티칭값 그대로(무게만 잼), hook_ready 는 처진 만큼 더 보내 실제 각도가 티칭값 0.5° 안.
+    hook_engage 는 티칭값 그대로 보낸다 (12/9 A)"""
     arm = make_arm()
-    arm.weight.set_try(4.0)
-    offs = {2: -2.0, 3: -2.0, 4: 4.0}
+    assert arm.weight.poses == [] and arm.weight.hold_poses == ["hook_ready"]
+    _sag(monkeypatch, {2: 3.0, 3: -2.0, 4: 1.5})
     arm.grip("hold")
     arm.go("lift_cup")
-    _sag(monkeypatch, {2: 3.0, 3: -2.0, 4: 1.5})
+    assert arm.weight.heavy and not arm.weight.deltas
+    tl, gl = taught(arm, "lift_cup"), _goal_deg(arm)
+    for sid in range(1, 6):
+        assert gl[sid] == pytest.approx(tl[sid], abs=0.1), sid             # lift_cup 은 티칭값만 보냄
     arm.go("hook_ready")
     t, now = taught(arm, "hook_ready"), arm.bot.angles()
     for sid in (2, 3, 4):
-        assert now[sid] == pytest.approx(t[sid] + offs[sid], abs=0.8), sid
+        assert now[sid] == pytest.approx(t[sid], abs=0.8), sid             # 실제 자세 = 티칭 위치
     assert set(arm.weight.last["hold"]) == {"2", "3", "4"}
     assert arm.weight.last["hold"]["2"] == pytest.approx(2.5, abs=0.4)    # 처짐 3° - 허용 0.5°
     arm.go("hook_engage")
@@ -213,12 +231,21 @@ def test_hook_ready_holds_against_sag(make_arm, monkeypatch):
         assert g[sid] == pytest.approx(te[sid], abs=0.1), sid             # 보낸 목표 = 티칭값 그대로
 
 
+def test_try_delta_ignored_when_no_ratio_poses(make_arm, monkeypatch):
+    """비율 보정을 끈 설정에서는 시험 보정각을 넣어도 자세가 바뀌지 않는다 (처짐 맞추기만)"""
+    arm = make_arm()
+    arm.weight.set_try(25.0)
+    arm.grip("hold")
+    arm.go("lift_cup"); assert_at(arm, "lift_cup")
+    arm.go("hook_ready"); assert_at(arm, "hook_ready")
+
+
 def test_no_hold_without_comp(make_arm, monkeypatch):
-    """보정이 안 걸린 컵(학습값 0, 빈 컵)은 처져도 hook_ready 를 티칭값 그대로 보낸다 — 지금 되는 컵은 그대로"""
+    """가벼운 컵(무게 지수 hold_min_w 미만, 빈 컵)은 hook_ready 를 티칭값 그대로 보낸다 — 지금 되는 컵은 그대로"""
     arm = make_arm()
     arm.grip("hold")
     arm.go("lift_cup")
-    assert not arm.weight.deltas
+    assert not arm.weight.heavy
     _sag(monkeypatch, {2: 3.0})
     moved = []
     monkeypatch.setattr(arm.bot, "move_all", lambda *a, **k: moved.append(a))

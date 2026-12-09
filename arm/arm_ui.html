@@ -115,8 +115,8 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <div style="overflow-x:auto"><table id="trials" style="margin-top:8px;font-size:14px"></table></div>
 </section>
 <section class="wide" id="wcsec"><h2>4. 컵 무게 보정 <span class="pill" id="wcst"></span></h2>
-<p class="hint">무거운 컵도 hook_engage 가 티칭한 그대로 되게, lift_cup 에서 무게를 재 <b>lift_cup·hook_ready 만</b> 보정합니다 (grip_cup 이전, hook_engage 이후는 그대로).
-순서: ① 빈 컵을 잡은 채 「빈 컵 영점」 ② 무거운 컵에 시험 보정각(+2° 등)을 정하고 실행 ③ 뚜껑이 잘 열리면 「성공」 → 그 무게·보정각을 배워 다음부터 알아서 보정</p>
+<p class="hint">lift_cup 은 티칭값 그대로 가서 <b>무게만</b> 잽니다. 무거운 컵이면 <b>hook_ready 에 도착한 뒤 처진 관절만 더 보내 티칭한 자리에 맞춥니다</b> (hook_engage 이후는 그대로, 12/9).
+빈 컵 영점은 무게 지수 w 의 기준이라 컵·그리퍼를 바꾸면 다시 잡으세요. <b>시험 보정각·학습은 지금 설정(config.yaml weight_comp.poses: [])에서는 자세를 바꾸지 않습니다.</b></p>
 <div id="wclast" style="margin:6px 0;font-size:14px"></div>
 <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
 <button id="wccal" onclick="if(confirm('빈 컵을 잡고 있나요? lift_cup 으로 가서 처짐·부하 기준을 저장합니다'))api('weight_calibrate')">빈 컵 영점</button>
@@ -200,7 +200,7 @@ function draw(){
 }
 function wcDraw(){
   const W=S.weight; if(!W){$('wcsec').style.display='none';return}
-  const st=!W.enabled?['꺼짐 (config)','']:!W.active?['못 씀','bad']:W.try_delta!=null?[`시험 ${W.try_delta>=0?'+':''}${W.try_delta}°`,'warn']:['학습값 사용','on'];
+  const st=!W.enabled?['꺼짐 (config)','']:!W.active?['못 씀','bad']:!(W.poses||[]).length?[`${(W.hold_poses||[]).join('·')||'—'} 티칭 위치 맞추기`,'on']:W.try_delta!=null?[`시험 ${W.try_delta>=0?'+':''}${W.try_delta}°`,'warn']:['학습값 사용','on'];
   $('wcst').textContent=st[0]; $('wcst').className='pill '+st[1];
   const sgn=v=>(v>=0?'+':'')+Number(v).toFixed(2);
   const L=W.last;
