@@ -50,7 +50,7 @@ class Runner:
         self.history: deque = deque(maxlen=30)
         self.state = {"mode": "idle", "phase": "", "step": 0, "total": 0, "step_label": "", "arm_phase": "",
                       "message": "정지됨", "cups_done": 0, "trash_passed": 0, "started_at": None,
-                      "current": None, "queued": None}
+                      "current": None, "queued": None, "lid": None}
         self.phases = [STEP_KO["pick"], STEP_KO["lid"], STEP_KO["pour"], STEP_KO["drop"], "마무리"]
         self.last_seq = None
         self.belt = False
@@ -92,7 +92,7 @@ class Runner:
         self._stop.clear()
         self.last_seq = None
         self._set(mode="running", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="준비",
-                  current=None, queued=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
+                  current=None, queued=None, lid=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
         self.note("운전 시작: 로봇팔 대기 자세로")
         lid_ok, lid_why = self.vision.lid_ready()
         self.note("뚜껑 확인: 켜짐 (hook_clear 직후 판정, 최대 %d회 다시)" % LID_RETRY_MAX if lid_ok
@@ -282,7 +282,7 @@ class Runner:
         steps = st["steps"]
         plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
         self.note(f"등록 컵 도착: {ev['label']} → 분리수거 ({' → '.join(steps)})")
-        self._set(phase="arm", current=ev["label"], total=len(plan), queued=None,
+        self._set(phase="arm", current=ev["label"], total=len(plan), queued=None, lid=None,
                   message=f"'{ev['label']}' 분리수거 중")
         t0 = time.time()
         done = 0
@@ -316,18 +316,23 @@ class Runner:
             ready, why = False, f"뚜껑 단계 마지막 자세가 {LID_CHECK_POSE} 가 아닙니다 ({' → '.join(poses)})"
         for attempt in range(LID_RETRY_MAX + 1):
             if attempt:
-                self._set(message=f"'{ev['label']}' 뚜껑 다시 열기 ({attempt}/{LID_RETRY_MAX})")
+                self._set(message=f"'{ev['label']}' 뚜껑 다시 열기 ({attempt}/{LID_RETRY_MAX})",
+                          lid={"phase": "retry", "attempt": attempt, "max": LID_RETRY_MAX})
                 self.note(f"뚜껑 다시 열기 {attempt}/{LID_RETRY_MAX}")
             self._run_steps(["lid"], plan, offset, watch)
             if not ready:
+                self._set(lid={"phase": "skipped", "why": why})
                 self.note(f"뚜껑 확인 없이 진행: {why}")
                 return
             # 팔이 hook_clear 에 멈춘 지금부터의 판정만 본다
-            self._set(step_label="뚜껑 열림 확인", message=f"'{ev['label']}' 뚜껑이 열렸는지 확인 중")
+            self._set(step_label="뚜껑 열림 확인", message=f"'{ev['label']}' 뚜껑이 열렸는지 확인 중",
+                      lid={"phase": "checking", "attempt": attempt, "max": LID_RETRY_MAX})
             v = self.vision.lid_verdict(LID_CHECK_SEC, stop=self._stop)
             if self._stop.is_set():
                 raise Stopped
             res = v["result"]
+            self._set(lid={"phase": "done", "result": res, "confidence": float(v.get("confidence") or 0),
+                           "attempt": attempt, "max": LID_RETRY_MAX, "t": time.time()})
             self.note(f"뚜껑 확인: {LID_RESULT_KO.get(res, res)} (확신도 {float(v.get('confidence') or 0):.2f})")
             if res == "open":
                 return

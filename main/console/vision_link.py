@@ -46,6 +46,23 @@ def parse_slot(label: str) -> tuple[str | None, bool | None]:
     return m.group(1), {"lid": True, "nolid": False}.get(m.group(2))
 
 
+def lid_result(c: dict) -> str:
+    """비전 뚜껑 판정 한 건 → "open" | "closed" | "no_cup" | "unknown" """
+    status = c.get("status")
+    probs = c.get("probs") or {}
+    if status in ("EMPTY", "OTHER_TRASH") or not c.get("is_cup"):
+        if status in (None, "UNKNOWN", "MOVING"):
+            return "unknown"
+        # 확신이 낮은 판정도 비전이 OTHER_TRASH 로 바꿔 내보낸다 → '빈 구역'이 가장 높을 때만 컵 없음
+        top = max(probs, key=probs.get) if probs else "empty"
+        return "no_cup" if top == "empty" else "unknown"
+    if c.get("lid_removed") or c.get("has_lid") is False:
+        return "open"
+    if c.get("has_lid") is True:
+        return "closed"
+    return "unknown"
+
+
 class _TapCamera:
     """비전 카메라를 감싸 마지막 원본 프레임(판별 구역으로 자르기 전)을 기억한다. 나머지는 그대로 넘긴다"""
 
@@ -209,10 +226,19 @@ class VisionLink:
             roi = list(self.panel.roi) if self.panel.roi is not None else None
         last = getattr(self.panel.cam, "last", None)
         frame = [int(last.shape[1]), int(last.shape[0])] if last is not None else [self.panel.width, self.panel.height]
+        with self.panel._state_lock:
+            lid_roi = list(self.panel.lid_roi) if self.panel.lid_roi is not None else None
+            lc = dict(self.panel.check_lid)
+            lid_age = time.time() - self.panel._lid_ts
+        lid_ok, lid_why = self.lid_ready()
+        # 화면 표시용 실시간 판정 (참고). 운전은 hook_clear 직후 lid_verdict 결과만 쓴다
+        lid_live = {"result": lid_result(lc) if lid_ok and lid_age < 1.5 and lc.get("stable") else "unknown",
+                    "confidence": lc.get("confidence", 0.0)}
         return {"ok": True, "cup": cup, "label": label, "kind": kind, "target_id": tid if t else None,
                 "has_lid": cup.get("has_lid") if lid is None else lid,
                 "fps": fps, "cam_error": cam_error, "camera": self.camera, "fake": self.fake,
-                "frame": frame, "roi": roi}
+                "frame": frame, "roi": roi,
+                "lid_roi": lid_roi, "lid_ready": lid_ok, "lid_why": lid_why, "lid_live": lid_live}
 
     # ── 뚜껑 확인 (hook_clear 직후에만, #134) ─────────────────────────────
     def lid_ready(self) -> tuple[bool, str]:
@@ -249,20 +275,9 @@ class VisionLink:
                 ts = p._lid_ts
             last = c
             if ts > t0 and c.get("stable") and not c.get("moving"):
-                status = c.get("status")
-                probs = c.get("probs") or {}
-                if status in ("EMPTY", "OTHER_TRASH") or not c.get("is_cup"):
-                    # 확신이 낮은 판정도 비전이 OTHER_TRASH 로 바꿔 내보낸다 → '빈 구역'이 가장 높을 때만 컵 없음
-                    top = max(probs, key=probs.get) if probs else "empty"
-                    result = "no_cup" if top == "empty" else "unknown"
-                elif c.get("lid_removed") or c.get("has_lid") is False:
-                    result = "open"
-                elif c.get("has_lid") is True:
-                    result = "closed"
-                else:
-                    result = "unknown"
+                result = lid_result(c)
                 if result != "unknown":
-                    return {"result": result, "status": status, "confidence": c.get("confidence", 0.0),
+                    return {"result": result, "status": c.get("status"), "confidence": c.get("confidence", 0.0),
                             "probs": c.get("probs") or {}}
             if time.time() >= deadline or (stop is not None and stop.is_set()):
                 return {"result": "unknown", "status": last.get("status", "UNKNOWN"),
