@@ -8,14 +8,24 @@
     타겟 컵: t_<id>_lid (뚜껑 있음) · t_<id>_nolid (뚜껑 없음) · t_<id>_cup (뚜껑 표시 안 함)
     기타 쓰레기: not_cup_<id>   (vision 이 OTHER_TRASH 로 다루는 이름 규칙)
 
-비전 내부 속성(_recent_rgb, _clf_lock, voter)을 읽으므로 vision/cam_panel.py 가 바뀌면 같이 확인한다.
+- 뚜껑 확인(CAM 1 보조 구역, #134): 개발자가 캠 패널에서 학습해 저장소에 올린 main/console/lid_default/
+  (deploy_lid.py 로 복사)의 학습 파일·구역을 쓴다. 사용자가 콘솔에서 바꾸지 않는다.
+  판정은 운전 코드가 hook_clear 직후에 lid_verdict() 로 한 번만 묻는다. 그 전에 나온 판정은 쓰지 않는다.
+
+비전 내부 속성(_recent_rgb, _clf_lock, voter, lid_roi, lid_voter, _lid_ts)을 읽으므로
+vision/cam_panel.py 가 바뀌면 같이 확인한다.
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from pathlib import Path
+
+LID_DIR = Path(__file__).resolve().parent / "lid_default"   # deploy_lid.py 가 채우는 저장소 폴더
+LID_BANK = LID_DIR / "check_lid_bank.npz"
+LID_ROI = LID_DIR / "check_lid_roi.json"
 
 SLOT_RE = re.compile(r"^(?:t_([0-9a-z]+)_(lid|nolid|cup)|not_cup_([0-9a-z]+))$")
 
@@ -66,12 +76,16 @@ class VisionLink:
         except Exception as e:  # noqa: BLE001 — 비전 없이도 콘솔(벨트·등록 목록)은 켠다
             self.error = f"비전 모듈을 불러오지 못했습니다: {e}"
             return
+        self.lid_roi = self._load_lid_roi()
+        lid_bank = LID_BANK if LID_BANK.exists() else None   # 없으면 비전 기본(robot_state) 파일
         try:
-            self.panel = Panel(camera, fake, width, height, self.bank, cam_fps=fps, bg_free=True, role="cam1")
+            self.panel = Panel(camera, fake, width, height, self.bank, cam_fps=fps, bg_free=True, role="cam1",
+                               lid_bank=lid_bank)
         except Exception as e:  # noqa: BLE001
             self.error = f"비전 시작 실패: {e}"
             return
         self._tap()
+        self._apply_lid_roi()
         threading.Thread(target=self.panel.loop, daemon=True).start()
 
     def _tap(self) -> None:
@@ -79,6 +93,27 @@ class VisionLink:
         with p._cam_lock:
             if p.cam is not None and not isinstance(p.cam, _TapCamera):
                 p.cam = _TapCamera(p.cam)
+
+    @staticmethod
+    def _load_lid_roi():
+        try:
+            roi = json.loads(LID_ROI.read_text(encoding="utf-8")).get("roi")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return roi if isinstance(roi, list) and len(roi) == 4 else None
+
+    def _apply_lid_roi(self) -> None:
+        """저장소의 뚜껑 확인 구역을 비전에 넣는다. robot_state 의 구역 파일은 덮어쓰지 않는다
+        (set_check_lid_roi 는 파일에 저장하므로 쓰지 않는다). 카메라를 바꾼 뒤에도 다시 넣는다"""
+        if self.panel is None or self.lid_roi is None:
+            return
+        from vision.roi import normalize
+        p = self.panel
+        with p._state_lock:
+            p.lid_roi = normalize(self.lid_roi)
+            p.lid_voter.reset()
+            p._prev_lid_small = None
+            p._recent_lid_rgb.clear()
 
     @property
     def ok(self) -> bool:
@@ -142,6 +177,7 @@ class VisionLink:
         res = self.panel.switch_camera(int(index))
         self.camera = int(index)
         self._tap()
+        self._apply_lid_roi()
         return res
 
     # ── 판별 결과 ────────────────────────────────────────────────────────
@@ -177,6 +213,61 @@ class VisionLink:
                 "has_lid": cup.get("has_lid") if lid is None else lid,
                 "fps": fps, "cam_error": cam_error, "camera": self.camera, "fake": self.fake,
                 "frame": frame, "roi": roi}
+
+    # ── 뚜껑 확인 (hook_clear 직후에만, #134) ─────────────────────────────
+    def lid_ready(self) -> tuple[bool, str]:
+        """뚜껑 확인을 할 수 있는지와 못 하는 까닭"""
+        p = self.panel
+        if p is None:
+            return False, self.error or "비전이 꺼져 있습니다"
+        if p.lid_head is None or not p.lid_head.is_ready:
+            return False, "뚜껑 확인 학습 파일이 없습니다 (main/console/lid_default, deploy_lid.py)"
+        with p._state_lock:
+            has_roi = p.lid_roi is not None
+        if not has_roi:
+            return False, "뚜껑 확인 구역이 없습니다 (main/console/lid_default, deploy_lid.py)"
+        return True, ""
+
+    def lid_verdict(self, timeout: float, stop=None, poll: float = 0.1) -> dict:
+        """지금(팔이 hook_clear 에 멈춘 뒤)부터 새로 나온 안정 판정만 본다.
+        부르기 전의 투표를 비워서, 걸쇠 동작 중에 쌓인 열림·닫힘 판정은 쓰지 않는다.
+        → {"result": "open" | "closed" | "no_cup" | "unknown", "status", "confidence", "probs"}
+        stop 이 set 되면 바로 "unknown" 으로 돌아온다"""
+        p = self.panel
+        if p is None:
+            return {"result": "unknown", "status": "UNKNOWN", "confidence": 0.0, "probs": {}}
+        with p._state_lock:
+            p.lid_voter.reset()
+            p._prev_lid_small = None
+            t0 = time.time()
+            p._lid_ts = t0               # 이 시각 이전 판정은 오래된 것으로 본다
+        deadline = t0 + max(0.0, timeout)
+        last = {}
+        while True:
+            with p._state_lock:
+                c = dict(p.check_lid)
+                ts = p._lid_ts
+            last = c
+            if ts > t0 and c.get("stable") and not c.get("moving"):
+                status = c.get("status")
+                probs = c.get("probs") or {}
+                if status in ("EMPTY", "OTHER_TRASH") or not c.get("is_cup"):
+                    # 확신이 낮은 판정도 비전이 OTHER_TRASH 로 바꿔 내보낸다 → '빈 구역'이 가장 높을 때만 컵 없음
+                    top = max(probs, key=probs.get) if probs else "empty"
+                    result = "no_cup" if top == "empty" else "unknown"
+                elif c.get("lid_removed") or c.get("has_lid") is False:
+                    result = "open"
+                elif c.get("has_lid") is True:
+                    result = "closed"
+                else:
+                    result = "unknown"
+                if result != "unknown":
+                    return {"result": result, "status": status, "confidence": c.get("confidence", 0.0),
+                            "probs": c.get("probs") or {}}
+            if time.time() >= deadline or (stop is not None and stop.is_set()):
+                return {"result": "unknown", "status": last.get("status", "UNKNOWN"),
+                        "confidence": last.get("confidence", 0.0), "probs": last.get("probs") or {}}
+            time.sleep(poll)
 
     # ── 등록 반영 ────────────────────────────────────────────────────────
     def clear(self) -> None:
