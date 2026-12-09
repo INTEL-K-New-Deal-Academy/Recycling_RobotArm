@@ -156,14 +156,14 @@ def test_process_cup_order_unchanged(make_arm, monkeypatch):
 
 
 def test_limit_is_config_max_deg(make_arm, cfg):
-    """보정 한도는 config.yaml weight_comp.max_deg (기본 15°). 넘는 시험값은 거절, 학습 예측은 잘림"""
-    assert load_config()["weight_comp"]["max_deg"] == 15
+    """보정 한도는 config.yaml weight_comp.max_deg (지금 25°). 넘는 시험값은 거절, 학습 예측은 잘림"""
+    assert load_config()["weight_comp"]["max_deg"] == 25
     arm = make_arm()
     arm.weight.set_try(12.0)
     arm.go("lift_cup")
     assert_at(arm, "lift_cup", {2: -6.0, 3: -6.0, 4: 12.0})
     with pytest.raises(RuntimeError):
-        arm.weight.set_try(16.0)
+        arm.weight.set_try(26.0)
     arm.weight.set_try(None)
-    arm.weight.rls.theta[:] = [20.0, 0.0]
-    assert arm.weight.rls.predict(0.0) == 15.0
+    arm.weight.rls.theta[:] = [30.0, 0.0]
+    assert arm.weight.rls.predict(0.0) == 25.0
