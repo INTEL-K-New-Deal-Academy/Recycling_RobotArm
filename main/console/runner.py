@@ -186,10 +186,11 @@ class Runner:
             self.note(f"원상복구 실패: {e}")
 
     def inject(self, what: str) -> str:
-        if what not in ("cup", "trash"):
-            raise ValueError("cup 또는 trash")
+        names = {"cup": "컵", "cup_nolid": "컵(뚜껑 없음)", "trash": "기타 쓰레기"}
+        if what not in names:
+            raise ValueError("cup, cup_nolid 또는 trash")
         self._inject = what
-        return f"가상 {'컵' if what == 'cup' else '기타 쓰레기'} 도착"
+        return f"가상 {names[what]} 도착"
 
     # ── 벨트 ─────────────────────────────────────────────────────────────
     def _belt(self, on: bool, why: str) -> None:
@@ -256,11 +257,12 @@ class Runner:
     def _next_event(self) -> dict | None:
         if self._inject:
             what, self._inject = self._inject, None
+            is_cup = what in ("cup", "cup_nolid")
             reg = self.store.snapshot()["targets"]
-            pick = next((t for t in reg if t["kind"] == ("target" if what == "cup" else "other")), None)
-            return {"kind": "target" if what == "cup" else "other",
-                    "label": pick["name"] if pick else ("가상 컵" if what == "cup" else "가상 쓰레기"),
-                    "has_lid": True, "seq": None}
+            pick = next((t for t in reg if t["kind"] == ("target" if is_cup else "other")), None)
+            return {"kind": "target" if is_cup else "other",
+                    "label": pick["name"] if pick else ("가상 컵" if is_cup else "가상 쓰레기"),
+                    "has_lid": what != "cup_nolid", "seq": None}
         names = {t["id"]: t for t in self.store.snapshot()["targets"]}
         rec = self.vision.recognition(names)
         if not rec.get("ok"):
@@ -280,6 +282,10 @@ class Runner:
         """컵 하나 처리. 처리하는 동안 다음 등록 컵이 오면 그 이벤트를 돌려준다 (벨트는 꺼 둔 채)"""
         st = self.arm.status()
         steps = st["steps"]
+        # 등록할 때 '뚜껑 없음'으로 정한 컵은 뚜껑 열기·확인을 건너뛴다 (#146). 모르면(None) 여는 쪽으로
+        if ev.get("has_lid") is False and "lid" in steps:
+            steps = [s for s in steps if s != "lid"]
+            self.note(f"뚜껑 없는 컵: {ev['label']} — 뚜껑 열기 단계 건너뜀")
         plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
         self.note(f"등록 컵 도착: {ev['label']} → 분리수거 ({' → '.join(steps)})")
         self._set(phase="arm", current=ev["label"], total=len(plan), queued=None, lid=None,
