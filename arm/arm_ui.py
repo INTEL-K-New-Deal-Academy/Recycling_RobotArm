@@ -834,7 +834,7 @@ import urllib.request as _urlreq
 
 AUTO_FILE = Path(R.POSES_FILE).parent / "auto_vision.json"      # 마지막에 쓴 비전 주소·지연 (재시작해도 남음)
 AUTO_DEFAULT = {"url": "http://192.168.0.61:8765/cup",         # 2026-12-04 승준 님 노트북 CAM 1. IP 는 바뀔 수 있음
-                "delay": 0.3}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기 0.8 → 2026-12-07 C 요청 0.3)
+                "delay": 0.1}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기 0.8 → 12-07 0.3 → 12-10 C 요청 0.1, #138)
 AUTO_POLL_SEC = 0.2
 AUTO_MAX_AGE_SEC = 1.5            # 비전 결과가 이보다 오래되면 판단하지 않음 (vision_client 와 같은 기준)
 AUTO_MAX_VISION_ERRORS = 10       # 연속 이만큼(약 2초) 비전이 응답 없으면 멈춤
