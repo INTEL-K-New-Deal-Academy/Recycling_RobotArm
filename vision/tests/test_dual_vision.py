@@ -429,7 +429,7 @@ class TestDualVisionIntegration(unittest.TestCase):
             _make_scene("open", shift_xy=(i - 2, 0), seed=40 + i) for i in range(5)
         ]
         info = head.enroll("open", dirty_open, replace=True)
-        self.assertEqual(info["feature_dim"], 140)
+        self.assertEqual(info["feature_dim"], 260)
         self.assertTrue(
             any(m["class_name"] == "open" and m["sample_index"] == 0 and m["predicted"] == "closed" for m in info["suspected_mislabels"]),
             msg=f"mislabel not detected: {info['suspected_mislabels']}",
@@ -447,6 +447,72 @@ class TestDualVisionIntegration(unittest.TestCase):
         head.enroll("open", [static_frame], replace=False)
         dup_info = head.enroll("open", [static_frame], replace=False)
         self.assertTrue(dup_info["duplicate_warn"])
+
+    def test_check_lid_v3_where_what_wide_roi_extreme_sag_and_2class_mode(self) -> None:
+        """Where+What 분리 CheckLidHead v3: 넓은 ROI·반투명 뚜껑(빨대 없음)·±24px 큰 처짐·2클래스 모드·저장/증분학습 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_wide_scene(kind: str, shift_xy=(0, 0), seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((240, 240, 3), (175, 165, 150), dtype=np.uint8)
+            img[:90, 140:] = (90, 115, 150)
+            cv2.rectangle(img, (0, 185), (240, 240), (140, 115, 90), -1)
+            cv2.rectangle(img, (15, 150), (225, 190), (235, 238, 240), -1)
+            dx, dy = int(shift_xy[0]), int(shift_xy[1])
+            cx, cy = 120 + dx, 125 + dy
+            if kind in ("closed", "open"):
+                cv2.rectangle(img, (cx - 24, cy), (cx + 24, cy + 48), (195, 36, 34), -1)
+                cv2.ellipse(img, (cx, cy), (25, 8), 0, 0, 360, (110, 22, 20), -1)
+                cv2.ellipse(img, (cx, cy), (25, 8), 0, 0, 360, (240, 240, 242), 2)
+            if kind == "closed":
+                overlay = img.copy()
+                cv2.ellipse(overlay, (cx, cy - 6), (28, 16), 0, 180, 360, (238, 242, 246), -1)
+                img = cv2.addWeighted(overlay, 0.55, img, 0.45, 0)
+                cv2.ellipse(img, (cx, cy - 6), (28, 16), 0, 180, 360, (245, 248, 252), 2)
+            if seed > 0:
+                img = np.clip(img.astype(np.float32) + rng.normal(0.0, 2.5, size=img.shape), 0, 255).astype(np.uint8)
+            return img
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_wide_scene("empty", seed=1 + i) for i in range(4)], replace=True)
+        head.enroll("closed", [_make_wide_scene("closed", (i * 2 - 4, 0), seed=10 + i) for i in range(5)], replace=True)
+        info = head.enroll("open", [_make_wide_scene("open", (i * 2 - 4, 0), seed=20 + i) for i in range(5)], replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.95)
+
+        # 빈 구역 -> OTHER_TRASH + probs['empty'] 최대 (콘솔 no_cup 계약)
+        p_emp = head.predict(_make_wide_scene("empty", seed=88))
+        self.assertFalse(p_emp.is_cup)
+        self.assertEqual(max(p_emp.probs, key=p_emp.probs.get), "empty")
+
+        # 넓은 ROI + ±24px 좌우·+22px 하방 무게 처짐·대각선 외란에서도 컵을 자동 추적해 닫힘/열림 분리
+        for sh in ((0, 0), (24, 0), (-24, 0), (0, 22), (20, 18), (-20, -18)):
+            pc = head.predict(_make_wide_scene("closed", sh, seed=99))
+            po = head.predict(_make_wide_scene("open", sh, seed=99))
+            self.assertTrue(pc.is_cup and pc.has_lid is True, msg=f"wide closed failed at {sh}: {pc}")
+            self.assertTrue(po.is_cup and po.lid_removed, msg=f"wide open failed at {sh}: {po}")
+            self.assertIsNotNone(po.cup_bbox64)
+
+        # 저장 파일 크기(<250KB) + 복원 후 동일 판별 + 증분 학습
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "check_lid_v3.npz"
+            head.save(fp)
+            self.assertLess(fp.stat().st_size, 250 * 1024)
+            head2 = CheckLidHead()
+            self.assertTrue(head2.load(fp))
+            p2 = head2.predict(_make_wide_scene("open", (20, 18), seed=99))
+            self.assertTrue(p2.is_cup and p2.lid_removed)
+            inc = head2.enroll("open", [_make_wide_scene("open", (12, 10), seed=123)], replace=False)
+            self.assertEqual(inc["num_samples"], 6)
+
+        # 2-클래스 모드(빈 구역 미등록, closed + open만 등록)에서도 정상 동작
+        head_2c = CheckLidHead()
+        head_2c.enroll("closed", [_make_wide_scene("closed", (i * 2 - 2, 0), seed=30 + i) for i in range(4)], replace=True)
+        head_2c.enroll("open", [_make_wide_scene("open", (i * 2 - 2, 0), seed=40 + i) for i in range(4)], replace=True)
+        self.assertTrue(head_2c.is_trained)
+        self.assertTrue(head_2c.predict(_make_wide_scene("closed", (16, 10), seed=77)).has_lid is True)
+        self.assertTrue(head_2c.predict(_make_wide_scene("open", (-16, 10), seed=77)).lid_removed)
+        self.assertFalse(head_2c.predict(_make_wide_scene("empty", seed=77)).is_cup)
 
 
 if __name__ == "__main__":
