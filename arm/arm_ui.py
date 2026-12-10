@@ -1340,6 +1340,7 @@ SEQ_FILE = DATA_DIR / "step_sequence.json"
 SEQ_STEPS = ("pick", "lid", "pour", "drop")
 SEQ_PROTECTED = {"home", "grip_cup", "pour_tilt", "paper_bin"}
 SEQ_DEFAULT = {s: list(STEP_POSES[s]) for s in SEQ_STEPS}
+SEQ_FIRST = "__first__"            # 자세 추가 위치 「맨 앞에」 (#149). 화면 arm_ui.html seqAfterOpts 와 같은 값
 _SEQ_NAME = _seq_re.compile(r"^[\w가-힣-]{1,40}$")
 
 
@@ -1381,8 +1382,12 @@ def _step_pick(self) -> None:
 
 
 def _step_lid(self) -> None:
-    for i, k in enumerate(STEP_POSES["lid"]):
-        self.go(k, speed=self.speed_carry if i == 0 else self.speed_hook)   # 첫 자세까지는 컵 든 속도, 그 뒤는 걸쇠 속도
+    seq = STEP_POSES["lid"]
+    # hook_ready(걸쇠 옆)까지는 컵 든 속도, 그 뒤는 걸쇠 속도. hook_ready 가 없으면 첫 자세까지.
+    # 맨 앞에 자세를 넣어도(#149) hook_ready 가 걸쇠 속도로 느려지지 않게 한다
+    carry_until = seq.index("hook_ready") if "hook_ready" in seq else 0
+    for i, k in enumerate(seq):
+        self.go(k, speed=self.speed_carry if i <= carry_until else self.speed_hook)
     time.sleep(self.cfg["wait"]["lid_drop_sec"])
 
 
@@ -1392,8 +1397,9 @@ def _step_pour(self) -> None:
         self.go(k, speed=self.speed_carry)
         if k == "pour_tilt":
             time.sleep(self.cfg["wait"]["pour_sec"])
-    if seq and seq[-1] != seq[0]:
-        self.go(seq[0])                         # 처음 자세(pour_ready)로 돌아와 컵을 세운다 (예전과 같음)
+    back = "pour_ready" if "pour_ready" in seq else (seq[0] if seq else None)
+    if back and seq[-1] != back:
+        self.go(back)                           # pour_ready 로 돌아와 컵을 세운다. 맨 앞에 자세를 넣어도(#149) 같은 자리
 
 
 def _step_drop(self) -> None:
@@ -1434,10 +1440,14 @@ def _seq_cmd(ui, name: str, body: dict) -> str:
         if any(key in seq[s] for s in SEQ_STEPS):
             raise RobotError(f"'{key}' 는 다른 단계에 이미 있습니다. 다른 이름을 쓰세요")
         lst = seq[step]
-        pos = lst.index(after) + 1 if after in lst else len(lst)
+        if after == SEQ_FIRST:
+            pos, where = 0, "맨 앞"
+        elif after in lst:
+            pos, where = lst.index(after) + 1, f"{after} 다음"
+        else:
+            pos, where = len(lst), "맨 끝"
         lst.insert(pos, key)
         _seq_save(ui, seq)
-        where = f"{after} 다음" if after in lst else "맨 끝"
         msg = f"자세 추가: {step} 단계 {where}에 '{key}' — 이제 「지금 자세 저장」으로 티칭하세요"
     elif name == "seq_delete":
         keys = [str(k) for k in (body.get("keys") or [])]
