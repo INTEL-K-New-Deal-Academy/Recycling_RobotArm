@@ -104,6 +104,14 @@ h1,h2,h3,p{margin:0}
 .recog .conf strong{display:block;font-size:18px;color:var(--ink)}
 .roi{position:absolute;border:2px dashed rgba(255,255,255,.85);border-radius:6px;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,.28)}
 .roi span{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;color:#fff;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px}
+.roi.lid{border-color:#ff9f1c;box-shadow:none;border-width:2.5px}
+.roi.lid span{background:#ff9f1c;color:#2b1700;left:4px;right:auto}
+.roi.lid.checking{animation:lidPulse 1s ease-in-out infinite}
+.roi.lid.open{border-color:var(--green);border-style:solid} .roi.lid.open span{background:var(--green);color:#fff}
+.roi.lid.closed,.roi.lid.no_cup{border-color:var(--red);border-style:solid} .roi.lid.closed span,.roi.lid.no_cup span{background:var(--red);color:#fff}
+@keyframes lidPulse{50%{box-shadow:0 0 0 4px rgba(255,159,28,.45)}}
+.lid-line{display:flex;gap:8px;align-items:center;margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--line2);font-size:12.5px;color:var(--ink2)}
+.lid-line b{color:var(--ink)} .lid-line .dot{flex:none}
 .cam.drawing{cursor:crosshair}
 .cam.drawing::after{content:"판별 구역으로 쓸 부분을 드래그하세요";position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(22,24,29,.85);color:#fff;font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:99px;pointer-events:none}
 .drag{position:absolute;border:2px solid var(--yellow);background:rgba(245,183,0,.15);border-radius:6px;pointer-events:none}
@@ -329,6 +337,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
             <div class="cam">
               <img id="stream" alt="벨트 카메라 실시간 화면">
               <div class="roi hidden" id="roiBox"><span>판별 구역</span></div>
+              <div class="roi lid hidden" id="lidBox"><span id="lidTxt">뚜껑 확인 구역</span></div>
               <div class="bbox hidden" id="bbox"><span id="bboxTxt"></span></div>
               <div class="empty hidden" id="camEmpty"></div>
               <div class="cam-badge" id="camBadge"></div>
@@ -339,7 +348,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
               </div>
             </div>
             <div class="cam-foot">
-              <span><b>흰 점선</b> 판별 구역 · <b style="color:var(--green)">초록 박스</b> 등록한 컵 · <b style="color:#a77b00">노란 박스</b> 기타 쓰레기</span>
+              <span><b>흰 점선</b> 판별 구역 · <b style="color:var(--green)">초록 박스</b> 등록한 컵 · <b style="color:#a77b00">노란 박스</b> 기타 쓰레기 · <b style="color:#e08600">주황 점선</b> 뚜껑 확인 구역</span>
               <span style="display:flex;gap:8px;align-items:center"><button class="btn sm" id="roiBtn">판별 구역 지정</button><label>카메라 번호 <select id="camSel"></select></label></span>
             </div>
           </div>
@@ -354,6 +363,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
               <div><div class="title" id="armTitle">대기 중</div><div class="desc" id="armDesc">운전을 시작하면 등록한 컵이 올 때마다 분리수거합니다</div></div>
             </div>
             <div class="phases" id="phases"></div>
+            <div class="lid-line" id="lidLine"><span class="dot"></span><span id="lidMsg">뚜껑 확인</span></div>
             <div class="teach" id="teach"></div>
           </div>
         </section>
@@ -583,6 +593,7 @@ function render() {
     $("#recConf").textContent = c.confidence && (v.kind === "target" || v.kind === "other") ? Math.round(c.confidence * 100) + "%" : "-";
   }
   drawBox(v);
+  drawLid(v, run);
   $$("[data-roi-for]").forEach(el => placeRoi(document.getElementById(el.dataset.roiFor), el, v));
   const sel = $("#camSel");
   if (!sel.dataset.n) { sel.innerHTML = [0,1,2,3,4].map(i => `<option value="${i}">${i}</option>`).join(""); sel.dataset.n = 1; }
@@ -677,6 +688,39 @@ function drawBox(v) {
   Object.assign(box.style, {left: ox + x0 * s + "px", top: oy + y0 * s + "px", width: (x1 - x0) * s + "px", height: (y1 - y0) * s + "px"});
   box.className = "bbox" + (v.kind === "other" ? " other" : "") + (c.stable ? "" : " wait");
   $("#bboxTxt").textContent = v.label + (c.confidence ? ` ${Math.round(c.confidence * 100)}%` : "");
+}
+/* 뚜껑 확인 구역 (#134): 판정은 hook_clear 직후에만 운전에 쓴다. 실시간 판정은 참고로만 보여 준다 */
+const LID_KO = {open: "열림", closed: "닫힘", no_cup: "컵 안 보임", unknown: "판정 못 함"};
+function drawLid(v, run) {
+  const box = $("#lidBox"), img = $("#stream"), L = run.lid, pct = c => c ? ` ${Math.round(c * 100)}%` : "";
+  const show = !!(v.ok && v.lid_roi && img.naturalWidth);
+  if (show) {
+    const [fw, fh] = (v.frame && v.frame[0]) ? v.frame : [img.naturalWidth, img.naturalHeight];
+    const cw = img.clientWidth, ch = img.clientHeight, s = Math.min(cw / fw, ch / fh);
+    const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2, [r0, r1, r2, r3] = v.lid_roi;
+    Object.assign(box.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
+  }
+  let cls = "", txt = "뚜껑 확인 구역";
+  if (L && L.phase === "checking") { cls = "checking"; txt = "뚜껑 판정 중… (hook_clear)"; }
+  else if (L && L.phase === "retry") { cls = "checking"; txt = `뚜껑 다시 열기 ${L.attempt}/${L.max}`; }
+  else if (L && L.phase === "done") { cls = L.result === "unknown" ? "" : L.result; txt = `hook_clear 판정: ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; }
+  else if (v.lid_live && v.lid_live.result !== "unknown") txt = `뚜껑 확인 구역 · 실시간 참고: ${LID_KO[v.lid_live.result]}`;
+  box.className = "roi lid" + (cls ? " " + cls : "") + (show ? "" : " hidden");
+  $("#lidTxt").textContent = txt;
+
+  let msg, d = "";
+  if (!v.ok || !v.lid_ready) { msg = `<b>뚜껑 확인 꺼짐</b> · ${esc((v && v.lid_why) || "비전이 꺼져 있습니다")} — 확인 없이 진행합니다`; d = "warn"; }
+  else if (!L) { msg = "<b>뚜껑 확인 켜짐</b> · 뚜껑 단계 끝(hook_clear)에서 한 번 판정하고, 안 열렸으면 최대 3회 다시 엽니다"; d = "ok"; }
+  else if (L.phase === "skipped") { msg = `<b>뚜껑 확인 건너뜀</b> · ${esc(L.why || "")}`; d = "warn"; }
+  else if (L.phase === "checking") { msg = `<b>뚜껑 판정 중</b> · hook_clear 직후 (${L.attempt + 1}회째)`; d = "ok live"; }
+  else if (L.phase === "retry") { msg = `<b>뚜껑 다시 열기 ${L.attempt}/${L.max}</b> · 직전 판정: 안 열림`; d = "warn live"; }
+  else {
+    msg = `<b>hook_clear 판정: ${LID_KO[L.result] || L.result}</b>${L.confidence ? " · 확신도" + pct(L.confidence) : ""} · ${L.attempt + 1}회째`
+      + (L.result === "open" ? " → 쏟기로 진행" : L.result === "no_cup" || L.attempt >= L.max ? " → 정지" : " → 다시 열기");
+    d = L.result === "open" ? "ok" : "bad";
+  }
+  $("#lidLine .dot").className = "dot " + d;
+  $("#lidMsg").innerHTML = msg;
 }
 const dur = s => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60), h = Math.floor(m / 60); return h ? `${h}시간 ${m % 60}분` : m ? `${m}분 ${s % 60}초` : `${s}초`; };
 

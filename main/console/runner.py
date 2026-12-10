@@ -5,7 +5,13 @@
 벨트 순서는 팔 시험 패널의 「비전 자동 실행」과 같다:
   - 등록 컵 확정 → 벨트를 조금 더 돌린 뒤(팔 시험 패널 자동 실행의 delay 값) 끄기 → 팔 실행
   - 컵을 집으면(pick 끝) 벨트를 다시 켜고, 팔이 처리하는 동안 다음 컵이 오면 벨트를 끄고 기다리게 한다
-로봇팔캠 확인·재시도(docs/usecase.puml)는 아직 넣지 않았다.
+뚜껑 열림 확인·재시도 (#134):
+  - 뚜껑 단계(lid)의 마지막 자세 hook_clear 에 도착한 직후에만 CAM 1 보조 구역 판정을 묻는다.
+    그 전에 나온 열림·닫힘 판정은 버린다 (vision_link.lid_verdict 가 투표를 비우고 새 판정만 본다).
+  - 열림 → 다음 단계(쏟기). 닫힘·판정 불가 → 뚜껑 단계를 처음부터 다시 (최대 LID_RETRY_MAX 회).
+    다시 해도 안 열리거나 구역에 컵이 안 보이면 벨트를 멈추고 작업자에게 알린다 (팔은 컵을 쥔 채 멈춤).
+  - 학습 파일·구역이 없거나 뚜껑 단계가 hook_clear 로 끝나지 않으면 확인 없이 진행하고 기록만 남긴다.
+로봇팔캠 컵 잡기 확인·재시도는 아직 넣지 않았다.
 """
 from __future__ import annotations
 
@@ -21,6 +27,10 @@ BELT_DELAY_DEFAULT = 0.1      # 팔 시험 패널 자동 실행 delay 를 못 �
 IGNORE_AFTER_PICK_SEC = 1.5   # 컵을 집은 직후 들고 있는 컵을 새 컵으로 착각하지 않게 (arm_ui 와 같음)  # TODO: 실기 확인 필요
 STEP_TIMEOUT_SEC = 90.0       # 단계 하나(pick 등)가 이 시간 안에 끝나지 않으면 멈추고 알림
 POLL_SEC = 0.2
+LID_CHECK_POSE = "hook_clear"   # 이 자세에 도착한 직후에만 뚜껑 판정을 쓴다 (뚜껑 단계의 마지막 자세여야 함)
+LID_RETRY_MAX = 3              # 뚜껑이 안 열렸을 때 다시 하는 최대 횟수 (CLAUDE.md 1절)
+LID_CHECK_SEC = 2.0            # hook_clear 도착 뒤 안정 판정(같은 판정 3번)을 기다리는 최대 시간  # TODO: 실기 확인 필요
+LID_RESULT_KO = {"open": "열림", "closed": "닫힘", "no_cup": "컵 안 보임", "unknown": "판정 못 함"}
 
 
 class Stopped(Exception):
@@ -40,7 +50,7 @@ class Runner:
         self.history: deque = deque(maxlen=30)
         self.state = {"mode": "idle", "phase": "", "step": 0, "total": 0, "step_label": "", "arm_phase": "",
                       "message": "정지됨", "cups_done": 0, "trash_passed": 0, "started_at": None,
-                      "current": None, "queued": None}
+                      "current": None, "queued": None, "lid": None}
         self.phases = [STEP_KO["pick"], STEP_KO["lid"], STEP_KO["pour"], STEP_KO["drop"], "마무리"]
         self.last_seq = None
         self.belt = False
@@ -82,8 +92,11 @@ class Runner:
         self._stop.clear()
         self.last_seq = None
         self._set(mode="running", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="준비",
-                  current=None, queued=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
+                  current=None, queued=None, lid=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
         self.note("운전 시작: 로봇팔 대기 자세로")
+        lid_ok, lid_why = self.vision.lid_ready()
+        self.note("뚜껑 확인: 켜짐 (hook_clear 직후 판정, 최대 %d회 다시)" % LID_RETRY_MAX if lid_ok
+                  else f"뚜껑 확인: 꺼짐 — {lid_why}")
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return "운전을 시작했습니다"
@@ -269,7 +282,7 @@ class Runner:
         steps = st["steps"]
         plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
         self.note(f"등록 컵 도착: {ev['label']} → 분리수거 ({' → '.join(steps)})")
-        self._set(phase="arm", current=ev["label"], total=len(plan), queued=None,
+        self._set(phase="arm", current=ev["label"], total=len(plan), queued=None, lid=None,
                   message=f"'{ev['label']}' 분리수거 중")
         t0 = time.time()
         done = 0
@@ -277,7 +290,10 @@ class Runner:
         for s in steps:
             run = [s] + (["home"] if s == "drop" else [])
             n = len(st["step_poses"].get(s, [])) + (1 if s == "drop" else 0)
-            self._run_steps(run, plan[done:done + n], done, watch)
+            if s == "lid":
+                self._lid_with_retry(st["step_poses"].get("lid", []), plan[done:done + n], done, watch, ev)
+            else:
+                self._run_steps(run, plan[done:done + n], done, watch)
             done += n
             if s == "pick":
                 watch["picked_at"] = time.time()
@@ -291,6 +307,45 @@ class Runner:
         self._set(phase="waiting", step=0, step_label="", arm_phase="", current=None, queued=None,
                   message="벨트 가동 중 — 다음 컵을 기다리는 중")
         return watch["next"]
+
+    def _lid_with_retry(self, poses: list[str], plan: list[tuple[str, str]], offset: int, watch: dict,
+                        ev: dict) -> None:
+        """뚜껑 단계 → hook_clear 직후 판정 → 열림이면 끝, 아니면 다시 (최대 LID_RETRY_MAX 회)"""
+        ready, why = self.vision.lid_ready()
+        if ready and poses[-1:] != [LID_CHECK_POSE]:
+            ready, why = False, f"뚜껑 단계 마지막 자세가 {LID_CHECK_POSE} 가 아닙니다 ({' → '.join(poses)})"
+        for attempt in range(LID_RETRY_MAX + 1):
+            if attempt:
+                self._set(message=f"'{ev['label']}' 뚜껑 다시 열기 ({attempt}/{LID_RETRY_MAX})",
+                          lid={"phase": "retry", "attempt": attempt, "max": LID_RETRY_MAX})
+                self.note(f"뚜껑 다시 열기 {attempt}/{LID_RETRY_MAX}")
+            self._run_steps(["lid"], plan, offset, watch)
+            if not ready:
+                self._set(lid={"phase": "skipped", "why": why})
+                self.note(f"뚜껑 확인 없이 진행: {why}")
+                return
+            # 팔이 hook_clear 에 멈춘 지금부터의 판정만 본다
+            self._set(step_label="뚜껑 열림 확인", message=f"'{ev['label']}' 뚜껑이 열렸는지 확인 중",
+                      lid={"phase": "checking", "attempt": attempt, "max": LID_RETRY_MAX})
+            v = self.vision.lid_verdict(LID_CHECK_SEC, stop=self._stop)
+            if self._stop.is_set():
+                raise Stopped
+            res = v["result"]
+            self._set(lid={"phase": "done", "result": res, "confidence": float(v.get("confidence") or 0),
+                           "attempt": attempt, "max": LID_RETRY_MAX, "t": time.time()})
+            self.note(f"뚜껑 확인: {LID_RESULT_KO.get(res, res)} (확신도 {float(v.get('confidence') or 0):.2f})")
+            if res == "open":
+                return
+            if res == "no_cup":
+                self._fail_cup(ev, "뚜껑 확인 구역에 컵이 보이지 않음")
+                raise RuntimeError("뚜껑 확인 구역에 컵이 보이지 않습니다 (컵을 놓쳤거나 hook_clear 자세가 구역 밖). "
+                                   "팔·컵을 확인해 주세요")
+        self._fail_cup(ev, f"뚜껑 {LID_RETRY_MAX}회 다시 해도 안 열림")
+        raise RuntimeError(f"뚜껑을 {LID_RETRY_MAX}번 다시 열었지만 열리지 않았습니다. "
+                           "「컵 꺼내기」로 컵을 빼고 걸쇠·컵을 확인해 주세요")
+
+    def _fail_cup(self, ev: dict, why: str) -> None:
+        self.history.appendleft({"t": time.time(), "name": ev["label"], "kind": "target", "result": f"실패: {why}"})
 
     def _run_steps(self, run: list[str], plan: list[tuple[str, str]], offset: int, watch: dict | None = None) -> None:
         """팔 시험 패널에 단계 실행을 보내고 끝날 때까지 진행을 화면에 옮긴다"""
