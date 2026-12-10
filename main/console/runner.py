@@ -17,7 +17,7 @@ from datetime import datetime
 from main.console.pi_link import GRIPPER_ID, POSE_KO, STEP_KO, moves_since_start, run_label
 
 # ── 콘솔 쪽 값 (팔 동작 값은 여기 두지 않는다 — 팔 시험 패널에 있다) ─────────
-BELT_DELAY_DEFAULT = 0.3      # 팔 시험 패널 자동 실행 delay 를 못 읽었을 때만 (2026-12-07 0.8 → 0.3)
+BELT_DELAY_DEFAULT = 0.1      # 팔 시험 패널 자동 실행 delay 를 못 읽었을 때만 (2026-12-07 0.8 → 0.3 → 12-10 0.1, #138)
 IGNORE_AFTER_PICK_SEC = 1.5   # 컵을 집은 직후 들고 있는 컵을 새 컵으로 착각하지 않게 (arm_ui 와 같음)  # TODO: 실기 확인 필요
 STEP_TIMEOUT_SEC = 90.0       # 단계 하나(pick 등)가 이 시간 안에 끝나지 않으면 멈추고 알림
 POLL_SEC = 0.2
