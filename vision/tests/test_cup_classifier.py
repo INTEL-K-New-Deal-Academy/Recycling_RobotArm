@@ -871,6 +871,55 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertEqual(p_w.status, "paper_cup_with_lid")
         self.assertFalse(clf_d2w.predict(bg_white).is_cup)
 
+    def test_manifold_vb6_ridge_save_load_roundtrip(self) -> None:
+        """140D VB6+Global 단일 매니폴드 PCA 잔차 + 닫힌해 Ridge 엔진의 저장/복원(`allow_pickle=False`) 및 분류 일관성 검증."""
+        bg = np.full((128, 128, 3), (175, 178, 182), dtype=np.uint8)
+        bg[92:128, :] = (40, 76, 62)
+
+        def _cup(has_lid: bool, dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 42 + dx, 84 + dx
+            im[44:112, u0:u1] = (205, 28, 32)
+            if has_lid:
+                im[30:44, u0 - 2 : u1 + 2] = (240, 242, 244)
+                mid = (u0 + u1) // 2
+                im[8:30, mid - 2 : mid + 2] = (20, 20, 24)
+            return im
+
+        clf = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf.enroll_class("paper_cup_with_lid", [_cup(True, d) for d in (-4, 0, 4)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        clf.enroll_class("paper_cup_no_lid", [_cup(False, d) for d in (-4, 0, 4)], cup_type="paper_cup", is_cup=True, has_lid=False)
+        self.assertTrue(clf.manifold.is_ready)
+
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "manifold_bank.npz"
+            clf.save_bank(bank_path)
+            clf2 = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+            clf2.load_bank(bank_path)
+            self.assertTrue(clf2.manifold.is_ready)
+            self.assertEqual(clf2.manifold.cup_labels, clf.manifold.cup_labels)
+
+            p_lid = clf2.predict_bg_free(_cup(True, dx=6))[0]
+            p_nolid = clf2.predict_bg_free(_cup(False, dx=-6))[0]
+            p_empty = clf2.predict_bg_free(bg)[0]
+            self.assertEqual(p_lid.status, "paper_cup_with_lid")
+            self.assertIn("manifold", p_lid.backend)
+            self.assertEqual(p_nolid.status, "paper_cup_no_lid")
+            self.assertFalse(p_empty.is_cup)
+
+        # 등록 시 컵을 좌/중/우로 크게 옮겨 찍어도(dx=-18, 0, +18) 프레임별 자동 센터링으로 깨지지 않음
+        clf_mv = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_mv.enroll_class(
+            "paper_cup_with_lid",
+            [_cup(True, d) for d in (-18, 0, 18)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        p_mv = clf_mv.predict_bg_free(_cup(True, dx=10))[0]
+        self.assertEqual(p_mv.status, "paper_cup_with_lid", msg=f"multi-position enroll failed: {p_mv}, dbg={clf_mv.last_debug}")
+        self.assertFalse(clf_mv.predict_bg_free(bg)[0].is_cup)
+
 
 if __name__ == "__main__":
     unittest.main()

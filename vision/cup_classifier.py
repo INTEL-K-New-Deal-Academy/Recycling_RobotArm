@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from vision.cup_detector import shadow_free_diff
+from vision.cup_manifold import ManifoldRidgeEngine
 
 log = logging.getLogger("vision.cup_classifier")
 
@@ -111,6 +112,8 @@ class CupClassifierConfig:
     bg_free_body_color_threshold: float = 0.38  # V4 부위 결속(Part-Binding): 컵 몸통(row 2..3)+전역 색프로파일 28D OOD 상한
     bg_free_top_color_threshold: float = 0.45  # V4 부위 결속(Part-Binding): 상단 입구/뚜껑(row 0..1) 24D 색대립 OOD 상한 (손+캔 융합 차단)
     bg_free_ring_contrast_min: float = 0.14  # 국소 테두리 링 대비 최소 전경 대비(빈 배경·대형 물체 부분 크롭 차단)
+    enable_manifold_bg_free: bool = True  # 본질 단순화: 140D VB6+Global 단일 매니폴드 PCA 잔차 + 닫힌해 Ridge 엔진 사용
+    manifold_ood_resid_thresh: float = 0.250  # 단일 컵 매니폴드 직교 PCA 잔차 OOD 상한 (0.25 미만 = 등록 컵)
     enable_resnet_fallback: bool = False
     fallback_margin_threshold: float = 0.025
 
@@ -677,6 +680,8 @@ class Stage0CupClassifier:
         self.prev_selected: Optional[int] = None
         self.last_debug: Dict[str, Any] = {}
         self.last_stage0_e: Optional[np.ndarray] = None
+        # 140D VB6+Global 단일 매니폴드 PCA 잔차 + 닫힌해 균형 Ridge 배경 무관 공명 엔진
+        self.manifold = ManifoldRidgeEngine(ood_resid_thresh=self.cfg.manifold_ood_resid_thresh)
 
         # 선택적 ResNet ONNX 보조 라우터 (기본 비활성)
         self._fallback_router: Any = None
@@ -1564,25 +1569,27 @@ class Stage0CupClassifier:
         heights_s: List[int] = []
         areas_t: List[int] = []
         glosses: List[float] = []
+        manifold_es: List[np.ndarray] = []
+        manifold_boxes64: List[Optional[Tuple[int, int, int, int]]] = []
 
         for idx, s_rgb in enumerate(side_frames_rgb):
             t_rgb = None if top_frames_rgb is None else top_frames_rgb[idx]
             harvested_descs: List[Dict[str, Any]] = []
+            s128_enr = self._prep_rgb128(s_rgb)
+            e_enr, _, _, _ = self._run_stage0_pair(s128_enr, None)
             # 비컵(오답) 1클릭 학습 시 현재 화면에서 컵으로 오탐(is_cup=True) 중인 부분 윈도우(예: 나란히 놓인 콜라캔·우유팩)를
             # 정확히 수확해 not_cup 슬롯에 직접 등록하면 다음 프레임부터 1-NN으로 즉시 차단된다.
             if (not is_cup) and (self.bg_side is None or self.bg_e_side is None) and self.keys:
-                s128_hn = self._prep_rgb128(s_rgb)
-                e_hn, _, _, _ = self._run_stage0_pair(s128_hn, None)
-                hits_hn = self._scan_resonance_candidates(e_hn, max_candidates=4)
+                hits_hn = self._scan_resonance_candidates(e_enr, max_candidates=4)
                 for _, box_hn, _ in hits_hn:
-                    ring_hn = self._local_ring_mask_and_bg(s128_hn, e_hn, box_hn)
+                    ring_hn = self._local_ring_mask_and_bg(s128_enr, e_enr, box_hn)
                     if ring_hn is None:
                         continue
                     obj_hn, ref_hn, cxy_hn, area_hn, lbg_hn, lbe_hn, rc_hn = ring_hn
-                    t_hn = self.np_stage0.group_transient(e_hn, lbe_hn)
+                    t_hn = self.np_stage0.group_transient(e_enr, lbe_hn)
                     d_hn = self._build_descriptor_from_blob(
-                        s128=s128_hn,
-                        e_side=e_hn,
+                        s128=s128_enr,
+                        e_side=e_enr,
                         t_side=t_hn,
                         obj_s=obj_hn,
                         box_s=ref_hn,
@@ -1599,6 +1606,15 @@ class Stage0CupClassifier:
             desc = self.extract_descriptor(s_rgb, t_rgb, update_background=False)
             if not desc["empty"] and desc["vec"] is not None:
                 harvested_descs.append(desc)
+                bx128 = desc.get("bbox128")
+                if bx128 and any(bx128):
+                    manifold_boxes64.append((bx128[0] // 2, bx128[1] // 2, bx128[2] // 2, bx128[3] // 2))
+                else:
+                    manifold_boxes64.append(None)
+                manifold_es.append(e_enr)
+            elif not is_cup:
+                manifold_boxes64.append(None)
+                manifold_es.append(e_enr)
 
             for d_cur in harvested_descs:
                 v = d_cur["vec"]
@@ -1807,6 +1823,17 @@ class Stage0CupClassifier:
         }
         if is_cup:
             self._recompute_size_envelopes()
+
+        if manifold_es:
+            self.manifold.enroll_slot(
+                label=label,
+                e_maps=manifold_es,
+                boxes64=manifold_boxes64,
+                is_cup=bool(is_cup),
+                cup_type=cup_type if is_cup else "OTHER_TRASH",
+                has_lid=has_lid if is_cup else None,
+                replace=bool(replace),
+            )
 
         self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
         return {
@@ -2770,6 +2797,43 @@ class Stage0CupClassifier:
         ior_iou_thresh: float = 0.35,
     ) -> List[CupClassification]:
         """이미 계산된 Stage 0 피처맵 위에서 배경 차분 없이 공명하는 모든 등록 컵을 찾는다."""
+        if self.cfg.enable_manifold_bg_free and self.manifold.is_ready:
+            hits_m, dbg_m = self.manifold.predict(
+                e_side, max_objects=max_objects, ior_iou_thresh=ior_iou_thresh
+            )
+            self.last_debug = dbg_m
+            if not hits_m:
+                return []
+            lat = round((time.perf_counter() - t0) * 1000.0, 3)
+            out_m: List[CupClassification] = []
+            for hm in hits_m:
+                meta = self.class_meta.get(
+                    hm.label, {"cup_type": "paper_cup", "is_transparent": False, "has_lid": None}
+                )
+                out_m.append(
+                    CupClassification(
+                        status=hm.label,
+                        cup_type=str(meta.get("cup_type", "paper_cup")),
+                        is_cup=True,
+                        is_transparent=bool(meta.get("is_transparent", False)),
+                        has_lid=meta.get("has_lid"),
+                        confidence=hm.confidence,
+                        u_geom=hm.resid,
+                        margin=hm.margin,
+                        center_xy=hm.center_xy,
+                        bbox=hm.bbox128,
+                        latency_ms=lat,
+                        backend=f"{self.backend}+manifold",
+                        used_fallback=False,
+                    )
+                )
+            if out_m and out_m[0].status in self.class_names:
+                top1_idx = self.class_names.index(out_m[0].status)
+                if len(self.episodic_trace) == len(self.class_names):
+                    self.episodic_trace[top1_idx] = 1.0
+                self.prev_selected = top1_idx
+            return out_m
+
         hits = self._scan_resonance_candidates(e_side, max_candidates=max(4, max_objects + 1))
         verified: List[CupClassification] = []
         neg_rejections: List[CupClassification] = []
@@ -2923,9 +2987,9 @@ class Stage0CupClassifier:
             border_diff = float(
                 np.abs(s128_raw[:6, :, :].astype(np.float32) - self.bg_side[:6, :, :]).mean()
             )
-            bg_drift_suspected = (
+            bg_drift_suspected = border_diff >= 12.0 and (
                 pred.status == "EMPTY"
-                or (border_diff >= 18.0 and box_area128 >= int(0.45 * 128 * 128))
+                or box_area128 >= int(0.45 * 128 * 128)
             )
             if bg_drift_suspected:
                 e_side, _, _, _ = self._run_stage0_pair(s128_raw, None)
@@ -3122,9 +3186,9 @@ class Stage0CupClassifier:
             border_diff = float(
                 np.abs(s128_raw[:6, :, :].astype(np.float32) - self.bg_side[:6, :, :]).mean()
             )
-            bg_drift_multi = (len(candidates) == 0) or (
-                border_diff >= 18.0
-                and any(
+            bg_drift_multi = border_diff >= 12.0 and (
+                len(candidates) == 0
+                or any(
                     (c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]) >= int(0.45 * 128 * 128)
                     for c in candidates
                 )
@@ -3243,6 +3307,7 @@ class Stage0CupClassifier:
             orig_concat=orig_concat,
             rect_lengths=rect_lengths,
             rect_concat=rect_concat,
+            **self.manifold.to_npz_dict(),
         )
         os.replace(tmp_out, out)
         return out
@@ -3301,6 +3366,8 @@ class Stage0CupClassifier:
             self.rect_queries = [_l2_normalize_np(vq[:, :260], axis=-1) for vq in self.val_queries]
         self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
         self.prev_selected = None
+        self.manifold = ManifoldRidgeEngine(ood_resid_thresh=self.cfg.manifold_ood_resid_thresh)
+        self.manifold.load_npz_dict(data)
 
 
 def render_retina_quad(e_side: np.ndarray, tile_size: int = 180) -> np.ndarray:
