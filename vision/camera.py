@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -40,25 +41,33 @@ class OpenCVCameraSource(CameraSource):
         fps: int = 15,
     ) -> None:
         fourcc_mjpg = cv2.VideoWriter_fourcc(*"MJPG")
-        if isinstance(index, int) and os.name == "nt":
-            # 단일 USB 허브 대역폭 절약: open() 시점에 MJPG + 15fps 를 먼저 협상한다 (YUY2 30fps 점유 방지)
-            params = [
-                cv2.CAP_PROP_FOURCC,
-                fourcc_mjpg,
-                cv2.CAP_PROP_FRAME_WIDTH,
-                int(width),
-                cv2.CAP_PROP_FRAME_HEIGHT,
-                int(height),
-                cv2.CAP_PROP_FPS,
-                int(fps),
-            ]
-            try:
-                self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW, params)
-            except TypeError:
-                self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        else:
-            self.cap = cv2.VideoCapture(index)
-        if not self.cap.isOpened():
+        self.cap = None
+        for attempt in range(3):
+            if isinstance(index, int) and os.name == "nt":
+                # 단일 USB 허브 대역폭 절약: open() 시점에 MJPG + 15fps 를 먼저 협상한다 (YUY2 30fps 점유 방지)
+                params = [
+                    cv2.CAP_PROP_FOURCC,
+                    fourcc_mjpg,
+                    cv2.CAP_PROP_FRAME_WIDTH,
+                    int(width),
+                    cv2.CAP_PROP_FRAME_HEIGHT,
+                    int(height),
+                    cv2.CAP_PROP_FPS,
+                    int(fps),
+                ]
+                try:
+                    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW, params)
+                except TypeError:
+                    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            else:
+                cap = cv2.VideoCapture(index)
+            if cap.isOpened():
+                self.cap = cap
+                break
+            cap.release()
+            if attempt < 2:
+                time.sleep(0.5)
+        if self.cap is None or not self.cap.isOpened():
             raise RuntimeError(f"카메라를 열 수 없습니다: index={index}")
         # MJPG + 저대역 FPS 재적용 (미지원 장치는 드라이버가 자동 폴백)
         self.cap.set(cv2.CAP_PROP_FOURCC, fourcc_mjpg)

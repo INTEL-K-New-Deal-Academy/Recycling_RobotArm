@@ -18,12 +18,22 @@
 - 모터 GND → 전원 P1−
 
 ## 파일
-- `relay.py`: 3초 ON / 2초 OFF 반복 동작 테스트
+- `relay.py`: 3초 ON / 2초 OFF 반복 동작 테스트 — **팀 패널을 끈 상태에서만 실행** (아래 "실행" 참고)
 - 벨트는 팀 패널(`panel/panel.py`, Pi :8000)에서 켜고 끕니다.
 
 ## 실행
+> ⚠️ `relay.py`는 **팀 패널(`panel/panel.py`)을 끈 상태에서만** 실행합니다.
+> `relay.py`는 GPIO17을 직접 엽니다(`OutputDevice(17)`). 12/1 결정으로 GPIO17은 팀 패널 한 프로그램만 열기 때문에(#40, #43), Pi에서 팀 패널이 켜져 있으면 `GPIO busy` 오류가 납니다.
+
 ```bash
+# Pi에서 (팀 패널을 먼저 끄고)
 python3 conveyor/relay.py           # 동작 테스트 (Ctrl+C로 정지)
+```
+
+벨트만 시험할 때는 팀 패널을 끄지 않고, 노트북에서 패널을 거쳐 시험할 수도 있습니다.
+```bash
+# 노트북에서 (저장소 루트, Pi의 팀 패널이 켜져 있어야 함)
+python -m interfaces.pi_http --belt-test 1   # 벨트 1초 켰다 끄기
 ```
 
 ## 주의

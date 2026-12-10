@@ -17,8 +17,10 @@ PowerShell 명령 대신 버튼으로 teach.py · run_cup.py 와 같은 일을 �
   기준으로 「움직인 양」만 넘기므로 캘리브레이션이 필요 없고, 시작할 때 튀지 않는다. 멈췄다 다시 시작하면 기준을
   새로 잡는다 (리드암을 편한 자세로 옮길 때). 그리퍼도 따라 하되 hold(잡기)~92% 사이에서만 —
   리드암 그리퍼를 꽉 쥐어도 컵을 hold 보다 세게 쥐지 않는다
-- 팔 연결/놓기: Pi 가 켜질 때 이 화면이 자동으로 켜지지만(arm-ui 서비스) 팔은 바로 잡지 않는다 — 팀 패널(8000)이
-  팔을 쓰고 있기 때문. 「팔 연결」을 누르면 팀 패널을 잠시 멈추고 팔을 잡는다. 「팔 놓기」는 토크를 끄고 팀 패널을 다시 켠다.
+- 팔 연결/놓기: Pi 가 켜질 때 이 화면이 자동으로 켜지지만(arm-ui 서비스) 팔은 「팔 연결」을 누를 때 잡는다.
+  팀 패널(8000)은 부팅 때 켜지지 않고 필요할 때 손으로 켠다 (#127). 팀 패널이 팔을 쓰고 있으면 「팔 연결」이
+  팀 패널을 멈추고 팔을 잡는다. 「팔 놓기」는 토크를 끄고 팔 포트만 놓는다 (팀 패널은 켜지 않는다).
+  팔과 벨트는 한 번에 한 프로그램만 잡는다.
   링크(http://192.168.0.114:8001)만 있으면 같은 와이파이의 팀원 누구나 쓸 수 있다
 - 결과 기록: 실행이 끝나면 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 data/trials.jsonl 에 쌓는다 (#37·#73 기록용)
 """
@@ -169,7 +171,8 @@ class ArmUI:
             self.note(f"팔 연결: {self.bot!r}. 토크는 꺼진 그대로입니다")
             return "팔 연결됨"
 
-    def disconnect(self, start_panel: bool = True) -> str:
+    def disconnect(self, start_panel: bool = False) -> str:
+        """팔 놓기. 팀 패널은 손으로 켜므로 기본은 켜지 않는다 (#127). start_panel=True 일 때만 켠다"""
         with self._lock:
             if self.busy:
                 raise RobotError(f"'{self.busy}' 실행 중입니다. 멈춘 뒤에 누르세요")
@@ -256,7 +259,7 @@ class ArmUI:
         if name == "connect":
             return self.connect(stop_panel=bool(body.get("stop_panel")))
         if name == "disconnect":
-            return self.disconnect(start_panel=bool(body.get("start_panel", True)))
+            return self.disconnect(start_panel=bool(body.get("start_panel", False)))
         if name == "fake_leader" and isinstance(self.leader, FakeLeader):
             sid = int(body["joint"])
             self.leader.pos[sid] += round(float(body["deg"]) / 360 * 4095)
@@ -1483,6 +1486,184 @@ def _state_with_seq(self):
 
 ArmUI.state = _state_with_seq
 # ===== 자세 추가·삭제 끝 =====
+
+
+
+# ===== 세트 자세 관절각 편집 (추가, 2026-12-09) =====
+# 「자세 세트」에서 고른 세트의 자세마다 관절 각도(°, 패널 각도 기준)를 직접 고쳐 저장한다.
+# - 고친 관절만 다시 계산하고, 손대지 않은 관절 값은 파일에 있던 그대로 둔다
+# - 기본은 새 이름으로 저장. 같은 세트에 덮어쓰면 그 전에 <세트>.json.bak-edit-<시각> 으로 남긴다
+# - 지금 쓰는 자세(data/poses.json)는 바꾸지 않는다 → 고친 세트를 「불러오기」 해야 실제 동작에 반영된다
+# - 실제 이동은 calibration.json 가동범위로 잘린다 (어깨 안전 한계는 #81·#102 에서 없앰)
+# Pi ~/arm-test 에서 만든 것을 저장소로 옮김 (#130)
+PROTECTED_SETS = {"새시도4_2단계_후크_개선_"}   # 덮어쓰기 금지 (2026-12-08 C: 완벽한 세트, 복사만)
+EDIT_DEG_RANGE = (-200.0, 200.0)              # 입력 오타 막기용. 실제 이동은 가동범위·안전 한계로 다시 잘린다
+
+
+def _set_path(raw) -> Path:
+    path = _sets_dir() / f"{_set_name(raw)}.json"
+    if not path.exists():
+        raise ValueError(f"'{path.stem}' 세트가 없어요")
+    return path
+
+
+def _entry_raw(entry: dict) -> dict:
+    return R._decode(entry.get("positions"), entry.get("format") == R.POSE_FORMAT)
+
+
+def set_detail(raw_name) -> dict:
+    """세트 안 자세들의 관절 각도 {name, poses:[{name, timestamp, edited, deg:{id: 도}}]}"""
+    path = _set_path(raw_name)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    poses = []
+    for name, entry in data.items():
+        raw = _entry_raw(entry)
+        poses.append({"name": name, "timestamp": entry.get("timestamp"), "edited": entry.get("edited"),
+                      "deg": {str(sid): (None if raw.get(sid) is None else round(R.pos_to_deg(raw[sid]), 1))
+                              for sid in JOINT_IDS}})
+    return {"name": path.stem, "protected": path.stem in PROTECTED_SETS, "poses": poses}
+
+
+def set_edit_save(body: dict) -> str:
+    """body = {name: 원래 세트, changes: {자세: {관절 id: 도}}, save_as: 새 이름(없으면 덮어쓰기)}"""
+    src = _set_path(body.get("name"))
+    changes = body.get("changes") or {}
+    if not changes:
+        raise ValueError("바꾼 값이 없어요")
+    data = json.loads(src.read_text(encoding="utf-8"))
+    count = 0
+    for pose, joints in changes.items():
+        if pose not in data:
+            raise ValueError(f"'{pose}' 자세가 세트에 없어요")
+        entry = dict(data[pose])
+        normalized = entry.get("format") == R.POSE_FORMAT
+        positions = dict(entry.get("positions") or {})
+        raw = _entry_raw(entry)
+        for sid_s, deg in (joints or {}).items():
+            sid = int(sid_s)
+            if sid not in JOINT_IDS:
+                raise ValueError(f"관절 번호 {sid_s} 를 몰라요")
+            deg = float(deg)
+            if not EDIT_DEG_RANGE[0] <= deg <= EDIT_DEG_RANGE[1]:
+                raise ValueError(f"{pose} 관절 {sid}: {deg}° 는 너무 커요")
+            pos = R.deg_to_pos(deg)
+            raw[sid] = pos
+            positions[str(sid)] = (R._encode({sid: pos})[str(sid)] if normalized else pos)
+            count += 1
+        entry["positions"] = positions
+        entry["edited"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        data[pose] = entry
+    save_as = str(body.get("save_as") or "").strip()
+    if save_as:
+        dst = _sets_dir() / f"{_set_name(save_as)}.json"
+        if dst.exists() and not body.get("overwrite"):
+            raise ValueError(f"'{dst.stem}' 세트가 이미 있어요. 다른 이름을 쓰거나 덮어쓰기를 체크하세요")
+    else:
+        dst = src
+    if dst.stem in PROTECTED_SETS:
+        raise ValueError(f"'{dst.stem}' 세트는 보호돼 있어 덮어쓰지 않아요. 새 이름으로 저장하세요")
+    if dst.exists():
+        backup = dst.with_name(f"{dst.name}.bak-edit-{time.strftime('%m%d-%H%M%S')}")
+        backup.write_text(dst.read_text(encoding="utf-8"), encoding="utf-8")
+    dst.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return (f"세트 '{dst.stem}' 저장: {len(changes)}개 자세 · 관절 {count}개 고침"
+            + ("" if dst == src else f" ('{src.stem}' 은 그대로)")
+            + ". 지금 동작에 쓰려면 이 세트를 「불러오기」 하세요")
+
+
+_orig_cmd_setedit = ArmUI.cmd
+
+
+def _cmd_with_set_edit(self, name, body):
+    if name == "set_detail":
+        return set_detail((body or {}).get("name"))     # 응답 msg 에 표 데이터를 그대로 담는다
+    if name == "set_edit_save":
+        msg = set_edit_save(body or {})
+        try:
+            self.note(msg)
+        except Exception:
+            pass
+        return msg
+    return _orig_cmd_setedit(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_set_edit
+# ===== 세트 자세 관절각 편집 끝 =====
+
+
+# ===== 컵 무게 보정 (추가, 2026-12-09) =====
+# lift_cup 에서 무게를 재고 lift_cup·hook_ready 만 보정한다 (weight_comp.py). 여기는 패널 명령·상태만
+from weight_comp import WeightComp
+
+WEIGHT_CMDS = ("weight_calibrate", "weight_try", "weight_feedback", "weight_reset")
+
+
+def _weight_calibrate(ui, wc: WeightComp) -> str:
+    """빈 컵을 잡은 채 measure_pose(lift_cup)로 티칭값 그대로 가서 영점을 잰다"""
+    wc._need()
+    if ui.bot is None:
+        raise RobotError("팔이 연결돼 있지 않습니다")
+    key = wc.measure_pose
+    name = ui.cfg["poses"].get(key, key)
+    target = ui.bot.poses().get(name, {}).get("angles")
+    if not target:
+        raise RobotError(f"'{name}' 자세가 아직 없습니다")
+
+    def work(arm):
+        wc.clear()
+        arm.bot.go_pose(name, speed=arm.speed_carry, wait=False)
+        arm._wait_arrived(name, arm._move_timeout(target, arm.speed_carry))
+        wc.calibrate_empty(arm, target)           # 결과는 arm 로그로 화면 기록에 남는다
+
+    ui._start(f"빈 컵 영점 ({name})", work, [], slow=False)
+    return f"빈 컵 영점: {name} 로 가서 잽니다"
+
+
+def _weight_cmd(ui, name: str, body: dict) -> str:
+    wc = WeightComp.shared(ui.cfg)
+    if name == "weight_calibrate":
+        if ui.busy:
+            raise RobotError(f"'{ui.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
+        return _weight_calibrate(ui, wc)
+    try:
+        if name == "weight_try":
+            msg = wc.set_try(body.get("deg"))
+        elif name == "weight_feedback":
+            msg = wc.feedback(bool(body.get("success")))
+        else:
+            msg = wc.reset()
+    except (RuntimeError, ValueError) as e:
+        raise RobotError(str(e)) from None
+    ui.note(msg)
+    return msg
+
+
+_orig_cmd_weight = ArmUI.cmd
+
+
+def _cmd_with_weight(self, name, body):
+    if name in WEIGHT_CMDS:
+        return _weight_cmd(self, name, body or {})
+    if name == "record" and self.last_run:
+        last = WeightComp.shared(self.cfg).last
+        if last:      # 결과 기록에 이번 컵 무게·보정각을 함께 남긴다
+            self.last_run = {**self.last_run, "weight_w": last["w"], "weight_deg": last["applied_deg"]}
+    return _orig_cmd_weight(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_weight
+
+_orig_state_weight = ArmUI.state
+
+
+def _state_with_weight(self):
+    d = _orig_state_weight(self)
+    d["weight"] = WeightComp.shared(self.cfg).state()
+    return d
+
+
+ArmUI.state = _state_with_weight
+# ===== 컵 무게 보정 끝 =====
 
 
 def main(argv=None) -> int:

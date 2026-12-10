@@ -14,11 +14,17 @@ if str(_REPO) not in sys.path:
 from vision.adaptive_hook import (
     AdaptiveHookConfig,
     AdaptiveHookController,
+    PiWeightMonitor,
     WeightCompRLS,
     WeightReading,
     _go_pose_with_lift_offset,
+    compute_joint_lift_deltas,
+    detect_pose_from_arm_log,
+    estimate_weight_from_arm_state,
+    main as adaptive_hook_main,
     make_arm_cam_lid_checker,
     measure_cup_weight,
+    parse_arm_ui_state,
     run_conveyor_loop,
 )
 from vision.vision_client import FakeVisionClient
@@ -299,6 +305,147 @@ class TestAdaptiveHook(unittest.TestCase):
         self.assertNotIn("pass_board", arm.log)
         self.assertIn("go:hook_ready", arm.log)
         self.assertIn("grip:release", arm.log)
+
+    def test_pi_state_parsing_and_weight_estimation_load_only_and_with_ref(self) -> None:
+        """Pi :8001 /api/state 파싱(부호 포함 부하·자세 로그)과 기준각 유무별 무게 추정을 검증한다."""
+        raw_state = {
+            "real": True,
+            "ok": True,
+            "connected": True,
+            "busy": "pick",
+            "joints": [
+                {"id": 1, "name": "허리", "deg": 0.0, "torque": True, "load": 15, "temp": 34},
+                {"id": 2, "name": "어깨", "deg": -44.0, "torque": True, "load": -400, "temp": 38},
+                {"id": 3, "name": "팔꿈치", "deg": 35.0, "torque": True, "load": 0, "temp": 36},
+                {"id": 4, "name": "손목(위아래)", "deg": 10.0, "torque": True, "load": 20, "temp": 35},
+                {"id": 6, "name": "집게", "deg": 19.0, "torque": True, "load": 180, "temp": 35},
+            ],
+            "log": ["09:19:01 === pick 시작 ===", "09:19:03 자세 이동: lift_cup"],
+        }
+        parsed = parse_arm_ui_state(raw_state)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["pose"], "lift_cup")
+        self.assertEqual(parsed["loads_raw"][2], 400.0)
+        self.assertEqual(parsed["temps_c"][2], 38.0)
+
+        # 1) 기준각 없이도 Present_Load만으로 무게 지수(400/400 = 1.0) 산출
+        wr_load_only = estimate_weight_from_arm_state(raw_state)
+        self.assertTrue(wr_load_only.sensor_ok)
+        self.assertAlmostEqual(wr_load_only.weight_index, 1.0, places=3)
+
+        # 2) 기준각({2: -40.0, 3: 35.0}) 제공 시 처짐(4°/4°=1.0) + 부하(400/400=1.0) 결합 = 1.0
+        wr_both = estimate_weight_from_arm_state(raw_state, target_angles_deg={2: -40.0, 3: 35.0, 4: 10.0})
+        self.assertTrue(wr_both.sensor_ok)
+        self.assertAlmostEqual(wr_both.sag_deg[2], 4.0, places=3)
+        self.assertAlmostEqual(wr_both.weight_index, 1.0, places=3)
+
+        # 3) 연결 끊김 상태는 sensor_ok=False
+        disconnected = dict(raw_state, connected=False)
+        wr_off = estimate_weight_from_arm_state(disconnected)
+        self.assertFalse(wr_off.sensor_ok)
+        self.assertEqual(wr_off.weight_index, 0.0)
+
+        # 4) 관절 분배에 6번 그리퍼 절대 미포함 & ±max_corr_deg 클램프 검증
+        jd = compute_joint_lift_deltas(99.0)
+        self.assertNotIn(6, jd)
+        self.assertAlmostEqual(jd[2], -3.0, places=3)
+        self.assertAlmostEqual(jd[3], -3.0, places=3)
+        self.assertAlmostEqual(jd[4], 6.0, places=3)
+
+        # 5) 자세 로그 파서 edge case
+        self.assertEqual(detect_pose_from_arm_log(["10:00:00 완료"]), (None, None))
+
+    def test_pi_weight_monitor_calibrate_events_feedback_and_jsonl(self) -> None:
+        """PiWeightMonitor의 읽기 전용 영점 보정·lift_cup 이벤트·RLS 피드백·JSONL 로그 저장을 검증한다."""
+        import json
+
+        class _ReadOnlyPiArm:
+            def __init__(self, states):
+                self._states = list(states)
+                self._idx = 0
+
+            def state(self):
+                s = self._states[min(self._idx, len(self._states) - 1)]
+                self._idx += 1
+                return s
+
+        def _mk_state(pose: str, j2: float, load2: int, ts_tag: str):
+            return {
+                "real": True,
+                "ok": True,
+                "connected": True,
+                "busy": "pick" if pose == "lift_cup" else False,
+                "joints": [
+                    {"id": 2, "name": "어깨", "deg": j2, "torque": True, "load": load2, "temp": 36},
+                    {"id": 3, "name": "팔꿈치", "deg": 35.0, "torque": True, "load": 60, "temp": 35},
+                    {"id": 4, "name": "손목(위아래)", "deg": 10.0, "torque": True, "load": 20, "temp": 34},
+                    {"id": 6, "name": "집게", "deg": 19.0, "torque": True, "load": 140, "temp": 34},
+                ],
+                "log": [f"{ts_tag} 자세 이동: {pose}"],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            rls_path = Path(td) / "hook_rls.json"
+            log_path = Path(td) / "weight.jsonl"
+            cfg = AdaptiveHookConfig(weight_samples=2, weight_sample_interval_sec=0.0)
+
+            # 1) 빈 컵 영점 보정 (J2=-40°, load2=120, load3=60 -> load_base=150)
+            empty_pi = _ReadOnlyPiArm([_mk_state("lift_cup", -40.0, 120, "09:10:01")])
+            mon_cal = PiWeightMonitor(empty_pi, rls_path=rls_path, cfg=cfg, log_path=log_path, label="empty_0g")
+            wr_cal = mon_cal.calibrate_empty(save_rls=True)
+            self.assertTrue(wr_cal.sensor_ok)
+            self.assertAlmostEqual(wr_cal.weight_index, 0.0, places=3)
+            self.assertAlmostEqual(mon_cal.cfg.empty_load_baseline, 150.0, places=2)
+            self.assertAlmostEqual(mon_cal.cfg.empty_ref_angles_deg[2], -40.0, places=2)
+
+            # 2) 파일 복원 후 무거운 컵(J2=-44° -> sag=4°, load2=520 -> eff_load=400 -> w=1.0) 모니터링
+            heavy_pi = _ReadOnlyPiArm([
+                _mk_state("home", -40.0, 40, "09:15:00"),
+                _mk_state("lift_cup", -44.0, 520, "09:15:05"),
+                _mk_state("lift_cup", -44.1, 520, "09:15:05"),
+            ])
+            mon = PiWeightMonitor(heavy_pi, rls_path=rls_path, cfg=cfg, log_path=log_path, label="beans_300g")
+            r0 = mon.sample_once()
+            self.assertEqual(r0["event"], "sample")
+            r1 = mon.sample_once()
+            self.assertEqual(r1["event"], "lift_cup_start")
+            self.assertAlmostEqual(r1["weight_index"], 1.0, places=2)
+            self.assertNotIn("6", r1["joint_deltas_deg"])
+            r2 = mon.sample_once()
+            self.assertEqual(r2["event"], "lift_cup_hold")
+            self.assertTrue(r2["settled"])
+
+            # 3) 실패 피드백은 RLS를 오염시키지 않고, 성공 피드백은 즉시 학습·저장됨
+            fb_fail = mon.record_feedback(1.0, 2.0, succeeded=False)
+            self.assertEqual(fb_fail["rls_updates"], 0)
+            fb_ok = mon.record_feedback(1.0, 4.0, succeeded=True)
+            self.assertEqual(fb_ok["rls_updates"], 1)
+            self.assertGreater(fb_ok["pred_after_deg"], 3.0)
+
+            r3 = mon.sample_once()
+            self.assertGreater(r3["recommended_delta_deg"], 3.0)
+            self.assertLess(r3["joint_deltas_deg"]["2"], -1.5)
+            self.assertGreater(r3["joint_deltas_deg"]["4"], 3.0)
+
+            # 4) JSONL 파일이 유효한 JSON 줄들로 기록됐는지 검증
+            lines = [json.loads(x) for x in log_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(len(lines), 6)  # sample 4 + feedback 2
+            self.assertEqual(lines[1]["label"], "beans_300g")
+            self.assertEqual(lines[1]["event"], "lift_cup_start")
+
+            # 5) CLI --pi-monitor --pi-fake 동작 검증 (시리얼 포트 미사용)
+            rc = adaptive_hook_main([
+                "--pi-monitor",
+                "--pi-fake",
+                "--no-log",
+                "--rls-path",
+                str(rls_path),
+                "--poll-sec",
+                "0",
+                "--max-samples",
+                "4",
+            ])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

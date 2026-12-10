@@ -38,6 +38,7 @@ POSE_FORMAT = "normalized"          # 컨트롤러 앱 backend/controller.py 와
 
 DEFAULT_SPEED = 200                 # 서보 목표 속도 (틱/초). 200 ≈ 17.6°/s
 DEFAULT_ACCEL = 32
+SYNC_MIN_SPEED = 5                  # sync 이동에서 가장 느린 관절 속도 (틱/초). 0 은 서보가 '최고 속도'로 읽는다 (#120)
 
 # 관절 이름 → id. soarm.py 와 같은 이름 + LeRobot 이름도 받는다
 JOINT_BY_NAME = {
@@ -234,11 +235,11 @@ class Robot:
         self._goals = {sid: goal}
         self.driver.set_position(sid, goal)
 
-    def move_all(self, angles_deg: dict, speed: Optional[int] = None) -> None:
+    def move_all(self, angles_deg: dict, speed: Optional[int] = None, sync: bool = False) -> None:
         """여러 관절을 한 번에. {"shoulder": 30, "elbow": -20} 또는 {2: 30, 3: -20}.
-        적지 않은 관절은 그대로 둔다."""
+        적지 않은 관절은 그대로 둔다. sync=True 면 모든 관절이 같은 때 도착한다 (_move_positions)"""
         raw = {_resolve_joint(k): deg_to_pos(v) for k, v in angles_deg.items() if v is not None}
-        self._move_positions(raw, speed)
+        self._move_positions(raw, speed, sync=sync)
 
     def gripper(self, percent: float, speed: Optional[int] = None) -> None:
         """그리퍼 0(닫힘) ~ 100(열림)"""
@@ -285,14 +286,32 @@ class Robot:
             time.sleep(0.05)
         return False
 
-    def _move_positions(self, raw: dict[int, int], speed: Optional[int]) -> None:
+    def _move_positions(self, raw: dict[int, int], speed: Optional[int], sync: bool = False) -> None:
+        """여러 관절 목표를 한꺼번에 보낸다.
+
+        sync=False (원래 동작): 모든 관절에 같은 속도 → 조금 도는 관절은 먼저 서고 많이 도는 관절만 계속 돈다.
+          그 사이 출발·도착 어느 자세에도 없던 모양이 생긴다 (#120: 대기 자세로 갈 때 팔이 처져 벨트에 걸림).
+        sync=True (#120 추가): 가장 많이 도는 관절이 speed, 나머지는 회전량에 비례해 느리게 → 모두 같은 때 도착.
+          관절 공간에서 직선으로 간다. STS3215 는 속도 0 = 최고 속도라서 SYNC_MIN_SPEED 아래로는 내리지 않는다.
+        """
         self._require_locked(list(raw))
         sp = self.speed if speed is None else speed
-        for sid in raw:
-            self._set_speed(sid, sp)
         goals = {sid: self._clamp(sid, p) for sid, p in raw.items()}
+        speeds = self._sync_speeds(goals, sp) if sync else {sid: sp for sid in goals}
+        for sid in goals:
+            self._set_speed(sid, speeds[sid])
         self._goals = goals
         self.driver.set_all_positions(goals)
+
+    def _sync_speeds(self, goals: dict[int, int], speed: int) -> dict[int, int]:
+        """관절별 속도 = speed × (그 관절 회전량 ÷ 가장 큰 회전량). 위치를 못 읽은 관절은 speed 그대로"""
+        now = self.positions()
+        dist = {sid: abs(g - now[sid]) for sid, g in goals.items() if now.get(sid) is not None}
+        far = max(dist.values(), default=0)
+        if far <= 0 or not speed or speed <= 0:
+            return {sid: speed for sid in goals}
+        return {sid: (max(SYNC_MIN_SPEED, int(round(speed * dist[sid] / far))) if sid in dist else speed)
+                for sid in goals}
 
     def _require_locked(self, ids) -> None:
         off = [JOINT_NAMES[sid - 1] for sid in ids if not self.driver.get_torque(sid)]
@@ -341,7 +360,7 @@ class Robot:
         return entry
 
     def go_pose(self, name: str, speed: Optional[int] = None, wait: bool = True, timeout: float = 10.0,
-                gripper: bool = False) -> None:
+                gripper: bool = False, sync: bool = False) -> None:
         """저장한 자세로. 기본은 도착할 때까지 기다린다.
 
         그리퍼는 기본으로 그대로 둔다 (gripper=False). 자세에 저장된 그리퍼 값까지 되돌리면
@@ -354,7 +373,7 @@ class Robot:
         raw = _decode(entry.get("positions"), entry.get("format") == POSE_FORMAT)
         if not gripper:
             raw.pop(6, None)
-        self._move_positions(raw, speed)
+        self._move_positions(raw, speed, sync=sync)
         if wait:
             self.wait_until_settled(timeout=timeout)
 

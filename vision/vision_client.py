@@ -174,6 +174,15 @@ class VisionClient:
         """`POST /bg` — 빈 화면을 다시 기억하도록 패널에 요청한다 (컵을 치운 상태에서 호출)."""
         self._request("/bg", method="POST")
 
+    def get_check_lid(self) -> Dict[str, Any]:
+        """CAM 1 보조 뚜껑 확인 구역(`GET /check-lid`) 판별 결과를 조회한다."""
+        return self._request("/check-lid")
+
+    def set_check_lid_roi(self, roi: Optional[Tuple[float, float, float, float]]) -> Dict[str, Any]:
+        """CAM 1 보조 뚜껑 확인 구역(`POST /check-lid-roi`)을 설정하거나 해제한다 (`None`=해제)."""
+        payload = {"roi": None if roi is None else [float(v) for v in roi]}
+        return self._request("/check-lid-roi", method="POST", body=payload)
+
     # ── 제어기용 간편 헬퍼 ──────────────────────────────────────────────
     def _is_fresh_stable(self, d: Dict[str, Any]) -> bool:
         age = d.get("age_sec")
@@ -242,6 +251,77 @@ class VisionClient:
         ok = math.hypot(dx, dy) <= self.max_offset_norm
         return (dx, dy), ok
 
+    def get_offset(self) -> Dict[str, Any]:
+        """`GET /offset` — 기준점 대비 컵 위치 차이(cm, #110)·정규화 오차 및 온라인 RLS 권장 보정각을 읽는다."""
+        return self._request("/offset", method="GET")
+
+    def calibrate_pickup_scale(
+        self,
+        *,
+        known_dx_cm: float = 0.0,
+        known_dy_cm: float = 0.0,
+        px_per_cm_x: Optional[float] = None,
+        px_per_cm_y: Optional[float] = None,
+        sign_x: Optional[int] = None,
+        sign_y: Optional[int] = None,
+        swap_xy: Optional[bool] = None,
+        max_offset_cm: Optional[float] = None,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-scale` — 실측 cm 이동 또는 명시 비율로 px->cm 스케일을 보정한다 (#110)."""
+        body: Dict[str, Any] = {
+            "known_dx_cm": float(known_dx_cm),
+            "known_dy_cm": float(known_dy_cm),
+            "reset": bool(reset),
+        }
+        if px_per_cm_x is not None:
+            body["px_per_cm_x"] = float(px_per_cm_x)
+        if px_per_cm_y is not None:
+            body["px_per_cm_y"] = float(px_per_cm_y)
+        if sign_x is not None:
+            body["sign_x"] = int(sign_x)
+        if sign_y is not None:
+            body["sign_y"] = int(sign_y)
+        if swap_xy is not None:
+            body["swap_xy"] = bool(swap_xy)
+        if max_offset_cm is not None:
+            body["max_offset_cm"] = float(max_offset_cm)
+        return self._request("/pickup-scale", method="POST", body=body)
+
+    def set_pickup_ref(
+        self,
+        ref_center_norm: Optional[Tuple[float, float]] = None,
+        clear: bool = False,
+        max_offset_norm: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-ref` — 현재 감지 컵 또는 지정 좌표를 픽업 기준점으로 저장/해제한다."""
+        body: Dict[str, Any] = {"clear": bool(clear)}
+        if ref_center_norm is not None:
+            body["ref_center_norm"] = [float(ref_center_norm[0]), float(ref_center_norm[1])]
+        if max_offset_norm is not None:
+            body["max_offset_norm"] = float(max_offset_norm)
+        return self._request("/pickup-ref", method="POST", body=body)
+
+    def report_pickup_feedback(
+        self,
+        offset_norm: Optional[Tuple[float, float]],
+        delta_deg: Optional[Dict[Any, float]] = None,
+        succeeded: bool = True,
+        attempt: int = 0,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """`POST /pickup-feedback` — 파지 성공 시 RLS 학습 갱신, 실패 시 다음 재시도 탐색 보정각을 요청한다."""
+        body: Dict[str, Any] = {
+            "succeeded": bool(succeeded),
+            "attempt": int(attempt),
+            "reset": bool(reset),
+        }
+        if offset_norm is not None:
+            body["offset_norm"] = [float(offset_norm[0]), float(offset_norm[1])]
+        if delta_deg is not None:
+            body["delta_deg"] = {str(k): float(v) for k, v in delta_deg.items()}
+        return self._request("/pickup-feedback", method="POST", body=body)
+
 
 class FakeVisionClient(VisionClient):
     """카메라·패널 없이 메인 프로그램(#42) 흐름을 테스트하는 가짜 비전 클라이언트."""
@@ -264,15 +344,47 @@ class FakeVisionClient(VisionClient):
         }
         if initial:
             self._state.update(initial)
+        self._check_lid: Dict[str, Any] = {
+            "has_roi": False,
+            "roi": None,
+            "status": "UNKNOWN",
+            "is_cup": False,
+            "has_lid": None,
+            "lid_removed": False,
+            "stable": False,
+            "confidence": 0.0,
+            "seq": 0,
+            "age_sec": 0.05,
+            "using_dedicated_bank": False,
+        }
 
     def set(self, **fields: Any) -> None:
         self._state.update(fields)
 
+    def set_check_lid(self, **fields: Any) -> None:
+        self._check_lid.update(fields)
+
     def get_cup(self) -> Dict[str, Any]:
         return dict(self._state)
 
+    def get_check_lid(self) -> Dict[str, Any]:
+        return dict(self._check_lid)
+
+    def set_check_lid_roi(self, roi: Optional[Tuple[float, float, float, float]]) -> Dict[str, Any]:
+        r = None if roi is None else [float(v) for v in roi]
+        self._check_lid["has_roi"] = r is not None
+        self._check_lid["roi"] = r
+        return {"ok": True, "roi": r}
+
     def reset_bg(self) -> None:
         self.set(status="EMPTY", is_cup=False, has_lid=None, stable=False, bbox=None, center_px=None, center_norm=None)
+
+    def get_offset(self) -> Dict[str, Any]:
+        from vision.pickup_offset import CmScaleConfig, PickupRef, compute_offset_payload
+
+        ref = PickupRef(ref_center_norm=self.ref_center_norm, max_offset_norm=self.max_offset_norm)
+        scale = CmScaleConfig(px_per_cm_x=24.0, px_per_cm_y=24.0, max_offset_cm=3.0, calibrated=True)
+        return compute_offset_payload(self._state, ref, cm_scale=scale, frame_wh=(320, 240))
 
 
 def _format_line(d: Dict[str, Any]) -> str:

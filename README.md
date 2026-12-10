@@ -76,7 +76,7 @@
 | 항목 | 내용 |
 |---|---|
 | 언어 | Python 3, Bash, YAML, HTML |
-| 통신 | HTTP — 노트북 → Pi 팀 패널(`panel/panel.py`, :8000). ROS 2는 쓰지 않음 (2026-12-01 결정) |
+| 통신 | HTTP — 노트북 → Pi 팔 시험 패널(`arm/arm_ui.py`, :8001). 팀 패널(`panel/panel.py`, :8000)은 점검용. ROS 2는 쓰지 않음 (2026-12-01 결정) |
 | 실행 환경 | 노트북(Windows): Python 3.12 가상환경 / Pi 5: 기본 `python3` (2026-12-01 확인) |
 | 로봇팔 라이브러리 | pyserial, OpenCV, numpy |
 | AI | PyTorch 2.3.1 (Pi) / 2.8 (학습 서버), ONNX Runtime 1.19.2, ONNX 1.16.2 (opset 17) |
@@ -122,7 +122,7 @@ D(승준)가 개발한 오픈소스 모델(B-spline 기반, MIT 라이선스)을
 | 학습 서버 (GPU) | 모델 학습 (계정 확정 후 기록) |
 | 개발 PC (Windows 노트북) | 데이터셋 만들기, 코드 작성, SSH 접속 |
 
-노트북과 Pi 사이의 명령 형식은 [interfaces/](interfaces/README.md)에 정합니다. 벨트와 로봇팔은 Pi의 팀 패널(`panel/panel.py`) 하나가 제어하고, 노트북은 HTTP로 명령합니다.
+노트북과 Pi 사이의 명령 형식은 [interfaces/](interfaces/README.md)에 정합니다. 벨트와 로봇팔은 **한 번에 한 프로그램만** 잡습니다. 시연에서는 Pi의 팔 시험 패널(`arm/arm_ui.py`, 부팅 때 자동 실행)이 잡고, 팀 패널(`panel/panel.py`)은 점검할 때 손으로 켭니다 (#127). 노트북은 HTTP로 명령합니다.
 
 ### Docker
 
