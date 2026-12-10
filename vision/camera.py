@@ -208,11 +208,16 @@ class FakeCameraSource(CameraSource):
         image_dir: Optional[str | Path] = None,
         width: int = 640,
         height: int = 480,
+        fps: Optional[float] = None,
     ) -> None:
         self.mode = mode
         self.width = width
         self.height = height
         self._step = 0
+        # fps 를 주면 실제 카메라처럼 그 간격으로만 프레임을 낸다 (패널이 CPU 한 코어를 다 쓰지 않게).
+        # None 이면 기다리지 않는다 (등록·시험 스크립트는 예전처럼 바로바로)
+        self._period = 1.0 / fps if fps else 0.0
+        self._next_t = 0.0
         self._images: List[Path] = []
         if image_dir is not None:
             p = Path(image_dir)
@@ -221,6 +226,11 @@ class FakeCameraSource(CameraSource):
             )
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        if self._period:
+            now = time.monotonic()
+            if self._next_t > now:
+                time.sleep(self._next_t - now)
+            self._next_t = max(now, self._next_t) + self._period
         if self._images:
             img_path = self._images[self._step % len(self._images)]
             self._step += 1

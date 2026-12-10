@@ -20,13 +20,15 @@ import time
 from collections import deque
 from datetime import datetime
 
-from main.console.pi_link import GRIPPER_ID, POSE_KO, STEP_KO, moves_since_start, run_label
+from main.console.pi_link import GRIPPER_ID, POSE_KO, STEP_KO, PiError, moves_since_start, run_label
 
 # ── 콘솔 쪽 값 (팔 동작 값은 여기 두지 않는다 — 팔 시험 패널에 있다) ─────────
 BELT_DELAY_DEFAULT = 0.1      # 팔 시험 패널 자동 실행 delay 를 못 읽었을 때만 (2026-12-07 0.8 → 0.3 → 12-10 0.1, #138)
 IGNORE_AFTER_PICK_SEC = 1.5   # 컵을 집은 직후 들고 있는 컵을 새 컵으로 착각하지 않게 (arm_ui 와 같음)  # TODO: 실기 확인 필요
 STEP_TIMEOUT_SEC = 90.0       # 단계 하나(pick 등)가 이 시간 안에 끝나지 않으면 멈추고 알림
-POLL_SEC = 0.2
+POLL_SEC = 0.2                # 팔이 움직이는 동안 팔 시험 패널 진행 상태를 묻는 간격
+WAIT_POLL_SEC = 0.05          # 컵을 기다리는 동안 비전 판정을 보는 간격 (메모리만 읽음 — 확정 뒤 벨트 정지가 늦지 않게)
+STATUS_FAIL_MAX = 3           # 팔이 움직이는 동안 상태 조회가 이만큼 연달아 실패해야 운전을 멈춘다 (Wi-Fi 한 번 흔들림은 참음)
 LID_CHECK_POSE = "hook_clear"   # 이 자세에 도착한 직후에만 뚜껑 판정을 쓴다 (뚜껑 단계의 마지막 자세여야 함)
 LID_RETRY_MAX = 3              # 뚜껑이 안 열렸을 때 다시 하는 최대 횟수 (CLAUDE.md 1절)
 LID_CHECK_SEC = 2.0            # hook_clear 도착 뒤 안정 판정(같은 판정 3번)을 기다리는 최대 시간  # TODO: 실기 확인 필요
@@ -54,6 +56,7 @@ class Runner:
         self.phases = [STEP_KO["pick"], STEP_KO["lid"], STEP_KO["pour"], STEP_KO["drop"], "마무리"]
         self.last_seq = None
         self.belt = False
+        self.belt_delay = BELT_DELAY_DEFAULT   # 팔 시험 패널 자동 실행 delay (시작·컵 처리 때 받은 상태에서 갱신)
 
     # ── 화면에 보낼 상태 ─────────────────────────────────────────────────
     def snapshot(self) -> dict:
@@ -89,6 +92,7 @@ class Runner:
         if st["teach"]["missing"]:
             raise RuntimeError("팔 시험 패널에 아직 티칭하지 않은 자세가 있습니다: " + ", ".join(st["teach"]["missing"]))
         self.phases = [STEP_KO.get(s, s) for s in st["steps"]] + ["마무리"]
+        self._update_belt_delay(st)
         self._stop.clear()
         self.last_seq = None
         self._set(mode="running", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="준비",
@@ -199,17 +203,18 @@ class Runner:
         self.belt = on
         self.note(f"벨트 {'출발' if on else '정지'} — {why}")
 
-    def _belt_delay(self) -> float:
-        d = self.arm.status()["teach"].get("belt_delay")
+    def _update_belt_delay(self, st: dict) -> None:
+        """이미 받아 둔 팔 시험 패널 상태에서 delay 를 꺼내 둔다.
+        컵이 확정된 순간에 Pi 에 다시 묻지 않는다 — 그 왕복(수십~수백 ms)만큼 벨트 정지 위치가 흔들렸다"""
         try:
-            return max(0.0, min(5.0, float(d)))
+            self.belt_delay = max(0.0, min(5.0, float(st["teach"].get("belt_delay"))))
         except (TypeError, ValueError):
-            return BELT_DELAY_DEFAULT
+            self.belt_delay = BELT_DELAY_DEFAULT
 
     def _stop_belt_for_cup(self, ev: dict) -> None:
         """새 컵: 벨트가 돌고 있으면 팔 시험 패널과 같은 시간만큼 더 돌린 뒤 끈다"""
         if self.belt:
-            self._wait(self._belt_delay())
+            self._wait(self.belt_delay)
         self._belt(False, f"'{ev['label']}' 도착")
 
     # ── 운전 반복 ────────────────────────────────────────────────────────
@@ -235,7 +240,7 @@ class Runner:
                 elif ev and ev["kind"] == "other":
                     self._count_other(ev)
                     self._belt(True, "기타 쓰레기 통과")
-                self._wait(POLL_SEC)
+                self._wait(WAIT_POLL_SEC)
         except Stopped:
             pass
         except Exception as e:  # noqa: BLE001 — 멈추고 작업자에게 알린다
@@ -261,7 +266,7 @@ class Runner:
             return {"kind": "target" if what == "cup" else "other",
                     "label": pick["name"] if pick else ("가상 컵" if what == "cup" else "가상 쓰레기"),
                     "has_lid": True, "seq": None}
-        names = {t["id"]: t for t in self.store.snapshot()["targets"]}
+        names = self.store.names()
         rec = self.vision.recognition(names)
         if not rec.get("ok"):
             return None
@@ -279,6 +284,7 @@ class Runner:
     def _handle_cup(self, ev: dict) -> dict | None:
         """컵 하나 처리. 처리하는 동안 다음 등록 컵이 오면 그 이벤트를 돌려준다 (벨트는 꺼 둔 채)"""
         st = self.arm.status()
+        self._update_belt_delay(st)
         steps = st["steps"]
         plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
         self.note(f"등록 컵 도착: {ev['label']} → 분리수거 ({' → '.join(steps)})")
@@ -352,9 +358,25 @@ class Runner:
         label = run_label(run)
         self.arm.run(run)
         deadline = time.time() + STEP_TIMEOUT_SEC
+        fails = 0
         while True:
             self._wait(POLL_SEC)
-            st = self.arm.status()
+            try:
+                st = self.arm.status()
+                fails = 0
+            except PiError as e:
+                # 상태 조회만 실패 — 팔은 Pi 에서 계속 움직인다. 연달아 STATUS_FAIL_MAX 번이면 멈춘다
+                fails += 1
+                if fails >= STATUS_FAIL_MAX:
+                    raise
+                self.note(f"팔 상태 조회 실패 {fails}/{STATUS_FAIL_MAX} — 다시 묻습니다 ({e})")
+                if time.time() > deadline:
+                    try:
+                        self.arm.arm_stop()
+                    except Exception:  # noqa: BLE001 — 아래 오류로 멈추고 알린다
+                        pass
+                    raise RuntimeError(f"'{label}' 동작이 {STEP_TIMEOUT_SEC:.0f}초 안에 끝나지 않았습니다") from e
+                continue
             k = min(max(moves_since_start(st["log"], label), 1), len(plan)) if plan else 0
             if plan:
                 phase, pose = plan[k - 1]

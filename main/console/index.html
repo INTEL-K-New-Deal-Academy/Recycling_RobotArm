@@ -722,7 +722,6 @@ function drawLid(v, run) {
   $("#lidLine .dot").className = "dot " + d;
   $("#lidMsg").innerHTML = msg;
 }
-const dur = s => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60), h = Math.floor(m / 60); return h ? `${h}시간 ${m % 60}분` : m ? `${m}분 ${s % 60}초` : `${s}초`; };
 
 /* ───────── 운전 ───────── */
 $("#startBtn").onclick = () => act("/api/run/start", {}).catch(() => {});
@@ -874,7 +873,10 @@ function toJpeg(file) {
 
 /* ───────── 확인 창 ───────── */
 function openModal(s) { $(s).classList.add("on"); }
-function closeModal(s) { $(s).classList.remove("on"); }
+function closeModal(s) {
+  $(s).classList.remove("on");
+  if (s === "#wiz") $("#wBody").innerHTML = "";   // 숨긴 마법사의 카메라 스트림(#wCam)이 계속 돌지 않게
+}
 function ask(title, msg, yes = "삭제") {
   return new Promise(r => {
     $("#cTitle").textContent = title; $("#cMsg").textContent = msg; $("#cYes").textContent = yes; openModal("#confirm");
