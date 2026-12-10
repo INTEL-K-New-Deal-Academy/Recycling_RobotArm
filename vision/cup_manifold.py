@@ -289,16 +289,21 @@ class ManifoldRidgeEngine:
             self._refit()
             return
 
-        # Positive cup slot — 항상 배경 경계 대비 중앙값 2차 모멘트(estimate_auto_box64)로
-        # 팽창 없는 타이트한 대표 컵 창을 추정한다 (배경 띠 혼입 원천 차단).
-        auto_u0, auto_v0, auto_w, auto_h = estimate_auto_box64(e_maps)
+        # Positive cup slot — 각 프레임별로 배경 경계 대비 2차 모멘트(estimate_auto_box64)를 구해
+        # 컵을 좌우/상하로 옮겨 찍어도 매 프레임이 자기 컵 중심으로 정확히 정렬되도록 크롭한다.
+        per_boxes = [estimate_auto_box64([e]) for e in e_maps]
+        bw = int(np.clip(round(float(np.median([b[2] for b in per_boxes]))), 20, 52))
+        bh = int(np.clip(round(float(np.median([b[3] for b in per_boxes]))), 24, 62))
         man_list: List[np.ndarray] = []
         head_list: List[np.ndarray] = []
         top_list: List[np.ndarray] = []
         wh_list: List[Tuple[int, int]] = []
 
-        for e in e_maps:
-            u0, v0, bw, bh = auto_u0, auto_v0, auto_w, auto_h
+        for e, (bu0, bv0, bw_i, bh_i) in zip(e_maps, per_boxes):
+            cx_i = bu0 + 0.5 * bw_i
+            cy_i = bv0 + 0.5 * bh_i
+            u0 = max(0, min(64 - bw, int(round(cx_i - 0.5 * bw))))
+            v0 = max(0, min(64 - bh, int(round(cy_i - 0.5 * bh))))
             wh_list.append((bw, bh))
             crop = e[:, v0 : v0 + bh, u0 : u0 + bw]
             crop_fh = e[:, 0:64, u0 : u0 + bw]

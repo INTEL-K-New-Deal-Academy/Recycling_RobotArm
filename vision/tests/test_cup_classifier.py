@@ -907,6 +907,19 @@ class TestStage0CupClassifier(unittest.TestCase):
             self.assertEqual(p_nolid.status, "paper_cup_no_lid")
             self.assertFalse(p_empty.is_cup)
 
+        # 등록 시 컵을 좌/중/우로 크게 옮겨 찍어도(dx=-18, 0, +18) 프레임별 자동 센터링으로 깨지지 않음
+        clf_mv = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_mv.enroll_class(
+            "paper_cup_with_lid",
+            [_cup(True, d) for d in (-18, 0, 18)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        p_mv = clf_mv.predict_bg_free(_cup(True, dx=10))[0]
+        self.assertEqual(p_mv.status, "paper_cup_with_lid", msg=f"multi-position enroll failed: {p_mv}, dbg={clf_mv.last_debug}")
+        self.assertFalse(clf_mv.predict_bg_free(bg)[0].is_cup)
+
 
 if __name__ == "__main__":
     unittest.main()
