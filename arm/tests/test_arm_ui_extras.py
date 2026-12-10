@@ -169,6 +169,32 @@ def test_run_order_follows_list_and_keeps_gripper(ui, monkeypatch):
     ]
 
 
+def test_seq_add_first(ui):
+    """「맨 앞에」로 단계의 첫 자세 앞에 넣는다 (#149)"""
+    msg = ui.cmd("seq_add", {"name": "pre_approach", "step": "pick", "after": A.SEQ_FIRST})
+    assert "맨 앞" in msg
+    assert A.STEP_POSES["pick"] == ["pre_approach", "approach_cup", "grip_cup", "lift_cup"]
+    ui.cmd("seq_add", {"name": "tail", "step": "pick", "after": ""})          # 빈 값은 예전처럼 맨 끝
+    assert A.STEP_POSES["pick"][-1] == "tail"
+
+
+def test_front_pose_keeps_lid_speed_and_pour_return(ui, monkeypatch):
+    """뚜껑·붓기 단계 맨 앞에 넣어도 hook_ready 는 컵 든 속도, 붓기 끝은 pour_ready 로 돌아온다 (#149)"""
+    ui.cmd("seq_add", {"name": "to_hook", "step": "lid", "after": A.SEQ_FIRST})
+    ui.cmd("seq_add", {"name": "to_pour", "step": "pour", "after": A.SEQ_FIRST})
+    calls = []
+    monkeypatch.setattr(A.CupArm, "go", lambda self, k, speed=None: calls.append((k, speed)))
+    monkeypatch.setattr(A.time, "sleep", lambda s: None)
+    arm = A.CupArm(ui.bot, ui.cfg)
+    A.STEPS["lid"](arm)
+    A.STEPS["pour"](arm)
+    c, h = arm.speed_carry, arm.speed_hook
+    assert calls == [
+        ("to_hook", c), ("hook_ready", c), ("hook_engage", h), ("hook_pull", h), ("hook_clear", h),
+        ("to_pour", c), ("pour_ready", c), ("pour_tilt", c), ("pour_ready", None),
+    ]
+
+
 # ── 멈춤 신호 ─────────────────────────────────────────────────────────
 def test_stop_during_run_does_not_block_jog(ui):
     """실행 중 「멈춤」 뒤에도 미세 조정이 거절되지 않는다 (2026-12-07: 빈 메시지로 계속 거절됨)"""

@@ -617,7 +617,8 @@ function seqOpen() {
 function seqClose() { $('seqAdd').style.display = 'none'; }
 function seqAfterOpts() {
   const lst = S.seq.lists[$('seqStep').value] || [];
-  $('seqAfter').innerHTML = lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
+  $('seqAfter').innerHTML = '<option value="__first__">맨 앞에</option>'
+    + lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
   if (lst.length) $('seqAfter').value = lst[lst.length - 1];
 }
 async function seqAdd() {
