@@ -147,13 +147,6 @@ class VisionLink:
                     pass
 
     # ── 화면 ────────────────────────────────────────────────────────────
-    def annotated_jpeg(self) -> bytes | None:
-        """비전이 그린 화면 (판별 박스 포함)"""
-        if self.panel is None:
-            return None
-        with self.panel.lock:
-            return self.panel.jpeg
-
     def full_jpeg(self) -> bytes | None:
         """카메라 전체 화면 (판별 구역으로 자르기 전, 박스 없음) — 화면 표시용"""
         if self.panel is None:

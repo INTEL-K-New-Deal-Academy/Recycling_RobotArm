@@ -722,7 +722,6 @@ function drawLid(v, run) {
   $("#lidLine .dot").className = "dot " + d;
   $("#lidMsg").innerHTML = msg;
 }
-const dur = s => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60), h = Math.floor(m / 60); return h ? `${h}시간 ${m % 60}분` : m ? `${m}분 ${s % 60}초` : `${s}초`; };
 
 /* ───────── 운전 ───────── */
 $("#startBtn").onclick = () => act("/api/run/start", {}).catch(() => {});
