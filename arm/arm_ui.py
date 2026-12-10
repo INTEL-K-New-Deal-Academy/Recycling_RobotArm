@@ -106,12 +106,57 @@ def panel_active() -> bool | None:
     return r.stdout.strip() == "active"
 
 
+PANEL_STATE_TTL = 3.0      # 화면 상태(state)에 보여 주는 팀 패널 켜짐 여부를 다시 묻는 간격(초)
+_panel_cache: list = [0.0, None]   # [물어본 시각, 결과]
+
+
+def panel_active_cached() -> bool | None:
+    """state() 용. 폴링마다 systemctl 프로세스를 띄우지 않게 PANEL_STATE_TTL 동안 결과를 다시 쓴다.
+    명령(연결·끊기 등)은 panel_active() 로 그때그때 묻는다"""
+    now = time.monotonic()
+    if now - _panel_cache[0] >= PANEL_STATE_TTL:
+        _panel_cache[:] = [now, panel_active()]
+    return _panel_cache[1]
+
+
+_file_cache: dict = {}
+
+
+def read_cached(path, parse, default):
+    """파일이 바뀌었을 때만(수정 시각·크기) 다시 읽어 parse 한다. 없으면 default.
+    상태 폴링마다 같은 파일을 다시 읽고 파싱하지 않으려고 쓴다 — 돌려받은 값은 고치지 말고 읽기만 한다"""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        _file_cache.pop(str(p), None)
+        return default
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _file_cache.get(str(p))
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    val = parse(p.read_text(encoding="utf-8"))
+    _file_cache[str(p)] = (key, val)
+    return val
+
+
 def set_panel(on: bool) -> None:
     """팀 패널 켜기/끄기. 이 서비스 하나만 다룬다 (sudo 비밀번호 없이 되는 Pi 에서)"""
+    _panel_cache[0] = 0.0        # 다음 state() 가 바로 다시 묻게
     r = subprocess.run(["sudo", "-n", "systemctl", "start" if on else "stop", PANEL_SERVICE],
                        capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         raise RobotError(f"팀 패널 {'켜기' if on else '멈추기'} 실패: {(r.stderr or r.stdout).strip()}")
+
+
+def _parse_trials(text: str) -> list[dict]:
+    rows = []
+    for line in text.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
 
 
 def wrap_delta(now: int, start: int) -> int:
@@ -208,7 +253,7 @@ class ArmUI:
 
     # ── 상태 ─────────────────────────────────────────────────────────────
     def state(self) -> dict:
-        saved = R._load_json(R.POSES_FILE, {})
+        saved = read_cached(R.POSES_FILE, json.loads, {})
         poses = {}
         for key, name in self.cfg["poses"].items():
             e = saved.get(name)
@@ -222,13 +267,16 @@ class ArmUI:
             temp = {sid: self.bot.driver.get_temperature(sid) for sid in JOINT_IDS}
             grip = self.bot.gripper_percent()
             ok = True
+            self._state_err = None
         except Exception as e:      # 연결 전, 케이블이 빠진 경우 등
             angles, torque, grip, ok, load, temp = {}, {}, None, False, {}, {}
-            if self.bot is not None:
+            # 같은 실패는 한 번만 남긴다 — 폴링마다 쌓이면 로그 200줄이 금방 밀려난다
+            if self.bot is not None and str(e) != getattr(self, "_state_err", None):
+                self._state_err = str(e)
                 self.note(f"상태 읽기 실패: {e}")
         return {
             "real": self.real, "ok": ok, "busy": self.busy,
-            "connected": self.bot is not None, "panel": panel_active() if self.real else None,
+            "connected": self.bot is not None, "panel": panel_active_cached() if self.real else None,
             "joints": [{"id": s, "name": JOINT_KO[s], "deg": angles.get(s), "torque": torque.get(s),
                         "load": load.get(s), "temp": temp.get(s)} for s in JOINT_IDS],
             "gripper_pct": grip, "gripper_cfg": self.cfg["gripper"],
@@ -241,15 +289,10 @@ class ArmUI:
 
     @staticmethod
     def trials() -> list[dict]:
+        """시험 결과 전체. 파일이 바뀌었을 때만 다시 읽는다 (state() 가 폴링마다 부른다)"""
         if not TRIALS_FILE.exists():
             return []
-        rows = []
-        for line in TRIALS_FILE.read_text(encoding="utf-8").splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
-        return rows
+        return list(read_cached(TRIALS_FILE, _parse_trials, []))
 
     def note(self, msg: str) -> None:
         self.logs.append(f"{time.strftime('%H:%M:%S')} {msg}")
@@ -521,7 +564,7 @@ def list_pose_sets() -> list[dict]:
     files = sorted(_sets_dir().glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for p in files:
         try:
-            n = len(json.loads(p.read_text(encoding="utf-8")))
+            n = len(read_cached(p, json.loads, {}))
         except Exception:
             n = 0
         t = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
@@ -1340,6 +1383,7 @@ SEQ_FILE = DATA_DIR / "step_sequence.json"
 SEQ_STEPS = ("pick", "lid", "pour", "drop")
 SEQ_PROTECTED = {"home", "grip_cup", "pour_tilt", "paper_bin"}
 SEQ_DEFAULT = {s: list(STEP_POSES[s]) for s in SEQ_STEPS}
+SEQ_FIRST = "__first__"            # 자세 추가 위치 「맨 앞에」 (#149). 화면 arm_ui.html seqAfterOpts 와 같은 값
 _SEQ_NAME = _seq_re.compile(r"^[\w가-힣-]{1,40}$")
 
 
@@ -1381,8 +1425,12 @@ def _step_pick(self) -> None:
 
 
 def _step_lid(self) -> None:
-    for i, k in enumerate(STEP_POSES["lid"]):
-        self.go(k, speed=self.speed_carry if i == 0 else self.speed_hook)   # 첫 자세까지는 컵 든 속도, 그 뒤는 걸쇠 속도
+    seq = STEP_POSES["lid"]
+    # hook_ready(걸쇠 옆)까지는 컵 든 속도, 그 뒤는 걸쇠 속도. hook_ready 가 없으면 첫 자세까지.
+    # 맨 앞에 자세를 넣어도(#149) hook_ready 가 걸쇠 속도로 느려지지 않게 한다
+    carry_until = seq.index("hook_ready") if "hook_ready" in seq else 0
+    for i, k in enumerate(seq):
+        self.go(k, speed=self.speed_carry if i <= carry_until else self.speed_hook)
     time.sleep(self.cfg["wait"]["lid_drop_sec"])
 
 
@@ -1392,8 +1440,9 @@ def _step_pour(self) -> None:
         self.go(k, speed=self.speed_carry)
         if k == "pour_tilt":
             time.sleep(self.cfg["wait"]["pour_sec"])
-    if seq and seq[-1] != seq[0]:
-        self.go(seq[0])                         # 처음 자세(pour_ready)로 돌아와 컵을 세운다 (예전과 같음)
+    back = "pour_ready" if "pour_ready" in seq else (seq[0] if seq else None)
+    if back and seq[-1] != back:
+        self.go(back)                           # pour_ready 로 돌아와 컵을 세운다. 맨 앞에 자세를 넣어도(#149) 같은 자리
 
 
 def _step_drop(self) -> None:
@@ -1434,10 +1483,14 @@ def _seq_cmd(ui, name: str, body: dict) -> str:
         if any(key in seq[s] for s in SEQ_STEPS):
             raise RobotError(f"'{key}' 는 다른 단계에 이미 있습니다. 다른 이름을 쓰세요")
         lst = seq[step]
-        pos = lst.index(after) + 1 if after in lst else len(lst)
+        if after == SEQ_FIRST:
+            pos, where = 0, "맨 앞"
+        elif after in lst:
+            pos, where = lst.index(after) + 1, f"{after} 다음"
+        else:
+            pos, where = len(lst), "맨 끝"
         lst.insert(pos, key)
         _seq_save(ui, seq)
-        where = f"{after} 다음" if after in lst else "맨 끝"
         msg = f"자세 추가: {step} 단계 {where}에 '{key}' — 이제 「지금 자세 저장」으로 티칭하세요"
     elif name == "seq_delete":
         keys = [str(k) for k in (body.get("keys") or [])]

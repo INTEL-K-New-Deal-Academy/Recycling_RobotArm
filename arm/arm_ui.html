@@ -136,6 +136,15 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <script>
 const $=id=>document.getElementById(id);
 let S=null, picked=new Set(['pick','lid','pour']), drawn=false;
+// /api/state 를 화면 구역들이 나눠 쓴다. 예전에는 타이머 5개가 따로 불러 1초에 약 4.5번 (Pi 시리얼 읽기도 그만큼).
+// fresh=true 면 새로 묻고, 아니면 STATE_TTL 안에 받은 것을 다시 쓴다 (버튼을 누른 뒤에는 fresh 로 부른다)
+const STATE_TTL=1000; let _stP=null, _stT=0;
+function getState(fresh){
+  const now=Date.now();
+  if(!fresh && _stP && now-_stT<STATE_TTL) return _stP;
+  _stT=now; _stP=fetch('/api/state').then(r=>r.json()); _stP.catch(()=>{_stT=0});
+  return _stP;
+}
 const R={cup:'빈 컵',lid:null,straw:null,dropped:null};
 const Q=[['cup','컵',['빈 컵','물 컵']],['lid','뚜껑 떨어짐',['O','X','부분','없음']],['straw','빨대 떨어짐',['O','X','없음']],['dropped','컵 놓침',['X','O']]];
 function drawRec(){$('rec').innerHTML=Q.map(([k,t,opts])=>`<div class="pose"><b>${t}</b><div class="row">${opts.map(o=>`<button class="${R[k]===o?'primary':''}" onclick="R['${k}']='${o}';drawRec()">${o}</button>`).join('')}</div></div>`).join('')}
@@ -212,7 +221,7 @@ function wcDraw(){
   if(W.max_deg!=null){$('wctry').min=-W.max_deg;$('wctry').max=W.max_deg}
   if(document.activeElement.id!=='wctry')$('wctry').value=W.try_delta==null?'':W.try_delta;
 }
-async function poll(){try{S=await (await fetch('/api/state')).json();draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}
+async function poll(){try{S=await getState(true);draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}
 poll(); setInterval(poll,700);
 
 </script>
@@ -309,9 +318,9 @@ async function seApi(name, body) {
   return r.json();
 }
 function seMsg(t, ok) { const m = document.getElementById('seMsg'); m.textContent = (ok ? '' : '⚠ ') + t; m.style.color = ok ? '#1f9d55' : '#d64545'; }
-async function seRefresh() {
+async function seRefresh(fresh) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(fresh);
     const sel = document.getElementById('seList'), cur = sel.value;
     const sets = s.pose_sets || [];
     sel.innerHTML = sets.length ? sets.map(p => `<option value="${p.name}">${p.name} · ${p.count}개 · ${p.time}</option>`).join('')
@@ -366,7 +375,7 @@ async function seSaveGo() {
   const d = await seApi('set_edit_save', {name: SE.name, changes, save_as: saveAs});
   seMsg(d.msg, d.ok);
   if (d.ok) {
-    await seRefresh(); if (typeof psRefresh === 'function') psRefresh();
+    await seRefresh(true); if (typeof psRefresh === 'function') psRefresh();
     const target = over ? SE.name : saveAs.replace(/[^0-9A-Za-z가-힣_-]+/g, '_').slice(0, 40);
     document.getElementById('seList').value = target;
     const keep = d.msg; await seOpen(target); seMsg(keep, true);
@@ -402,7 +411,7 @@ async function sbApi(name, body) {
   let m = t;
   try { const j = JSON.parse(t); m = j.msg || j.message || t; } catch (e) {}
   document.getElementById('sbMsg').textContent = m;
-  sbRefresh();
+  sbRefresh(true);
 }
 function sbShow() {
   const p = Number(document.getElementById('sbSpeed').value);
@@ -415,9 +424,9 @@ function sbSetSpeed() {
 function sbBelt(on) {
   sbApi('belt_set', {on: on});
 }
-async function sbRefresh() {
+async function sbRefresh(fresh) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(fresh);
     const pct = (s.speed_pct === undefined) ? null : s.speed_pct;
     const ap = document.getElementById('sbApplied');
     if (pct === null) { ap.textContent = '지금 적용 중: 기본(config) — 아주 느림 (컵 들고 80, 걸쇠 50 틱/초). 슬라이더를 움직이면 바로 적용돼요'; ap.style.background = '#fff3d6'; ap.style.color = '#7a5600'; }
@@ -530,7 +539,7 @@ function pssPreview(pose) {
 }
 async function pssRender(force) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(force);
     const sp = s.step_poses || {};
     const cur = s.pose_speeds || {};
     const key = JSON.stringify([sp, cur]);
@@ -581,7 +590,7 @@ function calSave(){
 }
 async function calRefresh(){
   try{
-    const s=await (await fetch('/api/state')).json(); const c=s.calib||{};
+    const s=await getState(!!(S&&S.calib&&S.calib.active)); const c=s.calib||{};   // 기록 중에만 0.5초마다 새로
     const st=document.getElementById('calst');
     if(c.error){st.textContent='오류: '+c.error;st.className='pill bad';return}
     st.textContent=c.active?(c.mid_set?'기록 중 · 기준 자세 있음':'기록 중 · 기준 자세 아직'):(c.saved?'저장됨 '+c.saved_at:'아직 안 함 (예전 따라하기 방식)');
@@ -617,7 +626,8 @@ function seqOpen() {
 function seqClose() { $('seqAdd').style.display = 'none'; }
 function seqAfterOpts() {
   const lst = S.seq.lists[$('seqStep').value] || [];
-  $('seqAfter').innerHTML = lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
+  $('seqAfter').innerHTML = '<option value="__first__">맨 앞에</option>'
+    + lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
   if (lst.length) $('seqAfter').value = lst[lst.length - 1];
 }
 async function seqAdd() {

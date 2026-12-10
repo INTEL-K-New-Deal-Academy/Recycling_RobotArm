@@ -90,9 +90,22 @@ class ArmLink:
         if not self.status()["arm"]["connected"]:
             self.c.connect()
 
-    def belt_on(self) -> str:
+    def _cached_connected(self) -> bool:
+        """콘솔 poller(1초)·runner 가 마지막으로 받은 상태로 본 연결 여부 — 명령마다 상태를 다시 묻지 않으려고"""
+        return bool(self._st.get("arm", {}).get("connected"))
+
+    def _send_connected(self, send):
+        """마지막 상태가 '연결됨'이면 바로 보낸다. 그게 실패하거나 연결 전이면 예전처럼 확인(·연결) 뒤 보낸다"""
+        if self._cached_connected():
+            try:
+                return send()
+            except PiError:
+                pass
         self.ensure_connected()
-        return self.c.belt(True)
+        return send()
+
+    def belt_on(self) -> str:
+        return self._send_connected(lambda: self.c.belt(True))
 
     def belt_off(self) -> str:
         if not self._st.get("arm", {}).get("connected") and not self.status()["arm"]["connected"]:
@@ -101,10 +114,14 @@ class ArmLink:
 
     def torque(self, on: bool, joint: int | None = None) -> str:
         """joint 를 안 주면 모든 관절. GRIPPER_ID 면 그리퍼만"""
-        self.ensure_connected()
-        return self.c.torque(on, joint)
+        return self._send_connected(lambda: self.c.torque(on, joint))
 
     def arm_stop(self) -> str:
+        if self._cached_connected():
+            try:
+                return self.c.stop()          # 정지는 확인 왕복 없이 바로 보낸다
+            except PiError:
+                pass
         if not self.status()["arm"]["connected"]:
             return "팔이 연결돼 있지 않습니다"
         return self.c.stop()

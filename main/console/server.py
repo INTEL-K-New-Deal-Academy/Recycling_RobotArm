@@ -345,11 +345,13 @@ def make_handler(con: Console):
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            sent = None
             try:
                 while not con._stop.is_set():
                     # 카메라 전체 화면을 보내고, 판별 구역·박스·이름은 화면(index.html)이 그린다
-                    jpg = con.vision.full_jpeg()
-                    if jpg:
+                    got = con.vision.full_jpeg()
+                    if got and got[0] != sent:          # 새 프레임만 보낸다
+                        sent, jpg = got
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                          + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
                     time.sleep(1 / STREAM_FPS)
