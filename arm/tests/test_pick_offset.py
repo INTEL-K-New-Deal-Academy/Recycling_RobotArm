@@ -1,0 +1,156 @@
+"""팔캠 위치 차이만큼 집기 자세 보정 — 티칭 보간 시험 (#111). 가상 팔 + 가짜 팔캠 응답
+
+    cd arm && python -m pytest tests -q
+"""
+import pytest
+
+import pick_offset
+from pick_offset import PickOffset, PickOffsetError
+from soarm import RobotError
+from test_cup_arm import cfg, make_arm, poses_file, record_moves  # noqa: F401  (fixture 재사용)
+
+
+def offset(dx, ok=True, stable=True, reason=None):
+    return {"ok": ok, "dx_cm": dx, "dy_cm": 0.0, "stable": stable, "seq": 7, "confidence": 0.9,
+            "reason": reason}
+
+
+@pytest.fixture
+def cam(monkeypatch, cfg):  # noqa: F811
+    """pick_offset 을 켜고 팔캠 응답을 가짜로. cam.replies 에 넣은 순서대로 돌려준다 (마지막 것은 계속)"""
+    class Cam:
+        replies = [offset(0.0)]
+        calls = 0
+
+        def __call__(self, url):
+            self.calls += 1
+            r = self.replies[min(self.calls - 1, len(self.replies) - 1)]
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+    c = Cam()
+    monkeypatch.setattr(pick_offset, "http_get_json", c)
+    cfg["pick_offset"].update(enabled=True, url="http://fake/offset", settle_sec=0, read_interval_sec=0)
+    return c
+
+
+def record_goals(arm, monkeypatch):
+    """move_all 로 보낸 목표 각도 기록 (보간 자세는 go_pose 가 아니라 move_all 로 간다)"""
+    goals = []
+    real = arm.bot.move_all
+
+    def spy(angles, *a, **k):
+        goals.append(dict(angles))
+        return real(angles, *a, **k)
+
+    monkeypatch.setattr(arm.bot, "move_all", spy)
+    return goals
+
+
+def saved(arm, name):
+    return arm.bot.poses()[name]["angles"]
+
+
+def test_off_by_default_goes_to_teaching_poses(make_arm, monkeypatch):  # noqa: F811
+    arm = make_arm()
+    assert not arm.pick_off.enabled
+    visited = record_moves(arm, monkeypatch)
+    arm.pick_cup()
+    assert visited == ["approach_cup", "grip_cup", "lift_cup"]     # look_cup 에 들르지 않음
+
+
+def test_plus_one_cm_goes_halfway_to_p2(make_arm, monkeypatch, cam):  # noqa: F811
+    cam.replies = [offset(1.0)]
+    arm = make_arm()
+    visited = record_moves(arm, monkeypatch)
+    goals = record_goals(arm, monkeypatch)
+    arm.pick_cup()
+    assert visited == ["look_cup"]                                # 집기 자세 셋은 보간 각도로 (move_all)
+    base, p2 = saved(arm, "grip_cup"), saved(arm, "grip_cup_p2")
+    grip_goal = goals[1]                                          # approach, grip, lift 순서
+    for sid in (1, 3):
+        assert grip_goal[sid] == pytest.approx((base[sid] + p2[sid]) / 2)
+    assert 6 not in grip_goal                                     # 그리퍼는 grip() 이 따로
+    assert arm.pick_dx is None                                    # 다음 컵은 다시 본다
+    assert pick_offset._LAST["v"]["dx_cm"] == 1.0
+
+
+def test_minus_two_cm_uses_m2_pose(make_arm, monkeypatch, cam):  # noqa: F811
+    cam.replies = [offset(-2.0)]
+    arm = make_arm()
+    goals = record_goals(arm, monkeypatch)
+    arm.pick_cup()
+    m2 = saved(arm, "approach_cup_m2")
+    assert goals[0][1] == pytest.approx(m2[1]) and goals[0][3] == pytest.approx(m2[3])
+
+
+def test_tiny_offset_keeps_teaching_poses(make_arm, monkeypatch, cam):  # noqa: F811
+    cam.replies = [offset(0.1)]
+    arm = make_arm()
+    visited = record_moves(arm, monkeypatch)
+    arm.pick_cup()
+    assert visited == ["look_cup", "approach_cup", "grip_cup", "lift_cup"]
+
+
+def test_waits_for_usable_result(make_arm, monkeypatch, cam):  # noqa: F811
+    """서버 오류·불안정 결과는 다시 읽는다"""
+    cam.replies = [OSError("down"), offset(1.0, stable=False), offset(0.5)]
+    arm = make_arm()
+    arm.pick_cup()
+    assert cam.calls == 3
+    assert pick_offset._LAST["v"]["dx_cm"] == 0.5
+
+
+@pytest.mark.parametrize("reply, words", [
+    (offset(None, ok=False, reason="컵 미감지"), "컵 미감지"),
+    (offset(3.5, ok=False), "범위 초과"),
+    (offset(2.4), "범위 초과"),                                   # 서버는 ok 여도 팔 쪽 한도(±2 cm)를 넘으면 안 집음
+    (OSError("refused"), "응답 없음"),
+])
+def test_no_usable_result_stops_before_grabbing(make_arm, monkeypatch, cam, reply, words):  # noqa: F811
+    cam.replies = [reply]
+    arm = make_arm()
+    visited = record_moves(arm, monkeypatch)
+    with pytest.raises(RobotError, match=words):
+        arm.pick_cup()
+    assert visited == ["look_cup"]                                # 컵 쪽으로는 가지 않았다
+    assert arm.pick_dx is None
+
+
+def test_out_of_range_is_not_retried(make_arm, cam):  # noqa: F811
+    cam.replies = [offset(3.0)]
+    arm = make_arm()
+    with pytest.raises(RobotError):
+        arm.pick_cup()
+    assert cam.calls == 1
+
+
+def test_missing_side_pose_stops(make_arm, monkeypatch, cam, poses_file):  # noqa: F811
+    import json
+    cam.replies = [offset(1.5)]
+    arm = make_arm()
+    data = json.loads(poses_file.read_text(encoding="utf-8"))
+    del data["approach_cup_p2"]
+    poses_file.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RobotError, match="approach_cup_p2"):
+        arm.pick_cup()
+
+
+def test_panel_pick_step_also_locates(make_arm, monkeypatch, cam):  # noqa: F811
+    """팔 시험 패널의 pick 단계(자세 목록을 화면에서 바꿀 수 있는 것)도 먼저 컵 위치를 본다"""
+    import arm_ui
+    cam.replies = [offset(-1.0)]
+    arm = make_arm()
+    visited = record_moves(arm, monkeypatch)
+    arm_ui._step_pick(arm)
+    assert visited == ["look_cup"] and arm.pick_dx is None
+    assert pick_offset._LAST["v"]["dx_cm"] == -1.0
+
+
+def test_blend_and_side_pose():
+    po = PickOffset({"pick_offset": {"step_cm": 2.0}})
+    assert po.side_pose("grip_cup", 0.5) == "grip_cup_p2" and po.side_pose("grip_cup", -0.5) == "grip_cup_m2"
+    assert po.blend({1: 10.0, 3: 0.0, 6: 50.0}, {1: 14.0, 3: -4.0, 6: 0.0}, -1.5) == {1: 13.0, 3: -3.0}
+    with pytest.raises(PickOffsetError):
+        po.blend({1: 0.0, 2: 0.0}, {1: 1.0}, 1.0)

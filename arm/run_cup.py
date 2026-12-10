@@ -40,7 +40,9 @@ STEP_POSES = {
     "all": None,                      # 위 단계 전부
 }
 # config.yaml 에는 있지만 아직 어느 단계도 쓰지 않는 (제안) 자세 — 실기 실행 전에 저장돼 있지 않아도 된다
-UNUSED_POSES = ["look_cup", "check_lid", "board_bypass"]
+# look_cup·±2 cm 자세(#111)는 pick_offset 을 켰을 때만 pick 이 쓴다. 없으면 그때 pick 이 멈추며 알려 준다
+PICK_OFFSET_POSES = ["look_cup"] + [f"{k}_{s}" for s in ("p2", "m2") for k in ("approach_cup", "grip_cup", "lift_cup")]
+UNUSED_POSES = ["check_lid", "board_bypass"] + PICK_OFFSET_POSES
 
 
 def parse_steps(text: str) -> list[str]:

@@ -39,6 +39,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cup_arm import CupArm, load_config
+from pick_offset import PickOffset
 from run_cup import STEP_POSES, STEPS, needed_poses
 from soarm import Robot, RobotError
 from soarm import robot as R
@@ -1371,13 +1372,17 @@ def _seq_save(ui, seq: dict) -> None:
 
 
 def _step_pick(self) -> None:
-    self.grip("open")
-    holding = False
-    for k in STEP_POSES["pick"]:
-        self.go(k, speed=self.speed_carry if holding else None)
-        if k == "grip_cup":
-            self.grip("hold")
-            holding = True
+    self.locate_cup()                           # 팔캠으로 컵 위치 차이 보기 (#111, pick_offset 을 켰을 때만)
+    try:
+        self.grip("open")
+        holding = False
+        for k in STEP_POSES["pick"]:
+            self.go(k, speed=self.speed_carry if holding else None)
+            if k == "grip_cup":
+                self.grip("hold")
+                holding = True
+    finally:
+        self.pick_dx = None                     # 다음 컵은 다시 본다
 
 
 def _step_lid(self) -> None:
@@ -1659,6 +1664,7 @@ _orig_state_weight = ArmUI.state
 def _state_with_weight(self):
     d = _orig_state_weight(self)
     d["weight"] = WeightComp.shared(self.cfg).state()
+    d["pick_offset"] = PickOffset(self.cfg).state()      # 팔캠 위치 보정 (#111) 켜짐 여부·마지막 결과
     return d
 
 

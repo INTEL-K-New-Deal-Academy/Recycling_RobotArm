@@ -26,6 +26,7 @@ from typing import Optional
 import yaml
 
 from board_pass import straight_waypoints
+from pick_offset import PickOffset, PickOffsetError
 from soarm import Robot, RobotError
 from soarm.robot import deg_to_pos, pos_to_deg
 from weight_comp import WeightComp
@@ -67,6 +68,9 @@ class CupArm:
         self.fold_min_base_deg = float(fold.get("min_base_deg", 10.0))
         # 컵 무게 보정: lift_cup·hook_ready 만 (config.yaml weight_comp). 학습값은 실행이 바뀌어도 남는다
         self.weight = WeightComp.shared(config)
+        # 팔캠 위치 차이만큼 집기 자세 보정 (#111, config.yaml pick_offset). locate_cup() 이 dx 를 정하면 pick 자세에 쓴다
+        self.pick_off = PickOffset(config)
+        self.pick_dx: Optional[float] = None
 
     @classmethod
     def from_config(cls, port: Optional[str] = None, *, slow: bool = False,
@@ -100,13 +104,17 @@ class CupArm:
             log.warning("[가상 팔] 자세 '%s' 가 아직 없어 건너뜁니다", name)
             return
         target = saved.get(name, {}).get("angles", {})
+        shifted = False
+        if target and self.pick_dx is not None and key in self.pick_off.poses:
+            target = self._shift_for_cup(name, target, saved)    # 컵이 어긋난 만큼 ±2 cm 자세 쪽으로 (#111)
+            shifted = True
         if key == "home" and target:
             self._fold_before_home(name, target, speed)
         sync = self.sync and key not in self.no_sync and name not in self.no_sync
         if key == self.weight.measure_pose:
             self.weight.clear()                   # 무게를 재는 자세는 먼저 티칭값 그대로 간다
         offs = self.weight.offsets(key)
-        if offs and target:
+        if (offs or shifted) and target:
             self._go_offset(name, target, offs, speed, sync)
         else:
             timeout = self._move_timeout(target, speed)
@@ -140,11 +148,26 @@ class CupArm:
     def _go_offset(self, name: str, target: dict, offs: dict, speed: int, sync: bool) -> None:
         """티칭한 자세에 관절 보정값(도)을 더해 간다 (컵 무게 보정). 그리퍼(6)는 그대로"""
         goal = {sid: a + offs.get(sid, 0.0) for sid, a in target.items() if sid != 6 and a is not None}
-        log.info("  └ %s 무게 보정: %s", name,
-                 ", ".join(f"{sid}번 {d:+.2f}°" for sid, d in sorted(offs.items())))
+        if offs:
+            log.info("  └ %s 무게 보정: %s", name,
+                     ", ".join(f"{sid}번 {d:+.2f}°" for sid, d in sorted(offs.items())))
         timeout = self._move_timeout(goal, speed)
         self.bot.move_all(goal, speed=speed, sync=sync)
         self._wait_arrived(name, timeout)
+
+    def _shift_for_cup(self, name: str, target: dict, saved: dict) -> dict:
+        """기준 자세와 ±2 cm 자세 사이를 dx 비율로 보간한 각도 (#111). 그리퍼 값은 기준 자세 그대로 둔다"""
+        dx = self.pick_dx
+        side = self.pick_off.side_pose(name, dx)
+        side_angles = saved.get(side, {}).get("angles")
+        if not side_angles:
+            raise RobotError(f"위치 보정 자세 '{side}' 를 아직 저장하지 않았습니다 (팔 시험 패널 1-1)")
+        out = self.pick_off.blend(target, side_angles, dx)
+        if target.get(6) is not None:
+            out[6] = target[6]
+        log.info("  └ %s 위치 보정: 컵 %+.2f cm → %s 쪽으로 %.0f%%", name, dx, side,
+                 abs(dx) / self.pick_off.step_cm * 100)
+        return out
 
     def _fold_before_home(self, name: str, target: dict, speed: int) -> None:
         """대기 자세 1단계 (#120): 베이스는 그대로 두고 어깨·팔꿈치·손목을 대기 자세 값으로 먼저 접는다.
@@ -195,13 +218,38 @@ class CupArm:
     def home(self) -> None:
         self.go("home")
 
+    def locate_cup(self) -> None:
+        """팔캠으로 컵이 티칭 위치에서 얼마나 어긋났는지 본다 (#111). pick_offset 을 끄면 아무것도 안 한다.
+
+        look_cup 으로 가서 잠깐 멈춘 뒤 팔캠 /offset 의 dx_cm 을 읽어 pick_dx 에 둔다.
+        결과가 없거나 범위를 넘으면 RobotError 로 멈춘다 — 컵을 잡으러 가지 않는다 (작업자 확인)
+        """
+        self.pick_dx = None
+        if not self.pick_off.enabled:
+            return
+        self.go(self.pick_off.look_pose)
+        time.sleep(self.pick_off.settle_sec)
+        try:
+            dx = self.pick_off.read_dx()
+        except PickOffsetError as e:
+            raise RobotError(str(e)) from e
+        if abs(dx) < self.pick_off.min_cm:
+            log.info("팔캠: 컵 위치 차이 %+.2f cm — 기준 자세 그대로 잡습니다", dx)
+            return
+        log.info("팔캠: 컵 위치 차이 %+.2f cm (벨트 진행 방향 +) — 집기 자세를 그만큼 옮깁니다", dx)
+        self.pick_dx = dx
+
     def pick_cup(self) -> None:
         """컵에 다가가 중간~아래를 잡고 들어 올린다 (위쪽은 고리가 들어갈 자리로 비워 둔다)"""
-        self.grip("open")
-        self.go("approach_cup")
-        self.go("grip_cup")
-        self.grip("hold")
-        self.go("lift_cup", speed=self.speed_carry)
+        self.locate_cup()
+        try:
+            self.grip("open")
+            self.go("approach_cup")
+            self.go("grip_cup")
+            self.grip("hold")
+            self.go("lift_cup", speed=self.speed_carry)
+        finally:
+            self.pick_dx = None                   # 다음 컵은 다시 본다
 
     def remove_lid(self) -> None:
         """고정 고리에 뚜껑 가장자리를 걸고, 컵을 내리며 기울여 뚜껑·빨대를 벗겨 (가상) 플라스틱함으로 떨어뜨린다.

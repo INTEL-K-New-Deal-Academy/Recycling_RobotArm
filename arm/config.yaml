@@ -61,6 +61,23 @@ weight_comp:
   hold_max_deg: 10            # 관절마다 더하는 양의 한도 (±°)
   hold_min_w: 0.15            # 이 무게 지수 이상인 컵만 맞춘다 (빈 컵 ≈ 0, 덜 찬 컵 0.27, 가득 0.94 — 12/9 실측). 빈 컵은 지금처럼 그대로
 
+# 팔캠 위치 차이만큼 집기 자세 보정 — 티칭 보간 (#111, 12/10 A)
+# pick 단계 맨 앞에서 look_cup 으로 가 팔캠 GET /offset 의 dx_cm(벨트 진행 방향 +) 을 읽고,
+# 기준 자세(approach_cup·grip_cup·lift_cup)와 ±2 cm 자세(_p2·_m2) 사이를 관절 각도로 직선 보간해 간다.
+# 결과가 없거나(ok=false·컵 못 찾음·오래된 화면) 범위를 넘으면 집지 않고 멈춘다 (작업자 확인)
+# false 면 예전처럼 기준 자세 그대로 (look_cup·±2 cm 자세도 안 씀). 자세 7개를 티칭한 뒤 켠다
+pick_offset:
+  enabled: false
+  url: http://192.168.0.61:8766/offset   # 승준 님 노트북 팔캠 서버 (vision/cam_panel.py arm_cam, 포트 8766). IP 는 바뀔 수 있음  # TODO: 실기 확인 필요
+  look_pose: look_cup         # 팔캠으로 컵을 보는 자세. 비전 기준점(ref)도 이 자세에서 정한다
+  poses: [approach_cup, grip_cup, lift_cup]   # 보간하는 자세. 각각 <이름>_p2·<이름>_m2 를 티칭해 둔다
+  step_cm: 2.0                # ± 자세를 티칭한 거리 (cm)
+  max_cm: 2.0                 # 이보다 많이 어긋나면 집지 않음. step_cm 보다 크게 하면 그 바깥은 직선으로 늘려 간다 (티칭 안 한 곳이라 주의)
+  min_cm: 0.2                 # 이보다 작으면 기준 자세 그대로
+  settle_sec: 0.5             # look_cup 도착 뒤 화면이 흔들림을 멈출 때까지  # TODO: 실기 확인 필요
+  read_tries: 10              # 팔캠 결과를 읽는 최대 횟수 (ok·stable 이 될 때까지)
+  read_interval_sec: 0.2
+
 # 그리퍼 열림 정도 (%). 0 = 완전히 닫힘, 100 = 완전히 열림
 # 고무줄을 끼운 상태로 맞춰야 한다 (고무줄 두께만큼 간격이 좁아짐)
 # 2026-12-03 새 그리퍼(#72): 실제로 움직이는 범위는 41%(완전히 닫힘, 패널 11.1°) ~ 92%(완전히 열림, 82.2°)
@@ -97,7 +114,7 @@ wait:
 # 걸쇠·거름망 통·쓰레기통 위치가 실험으로 바뀌면 자세만 다시 저장하면 된다
 poses:
   home: home                    # 대기 자세. Ctrl+C 로 멈출 때도 여기로 돌아간 뒤 토크를 끈다
-  look_cup: look_cup            # (제안) 벨트 위 컵이 팔캠 화면에 잘 보이는 촬영 자세. 뚜껑 유무·위치 차이 판별
+  look_cup: look_cup            # 벨트 위 컵이 팔캠 화면에 잘 보이는 촬영 자세. 위치 차이 판별 (pick_offset 을 켰을 때만 씀, #111)
                                 # 티칭할 때 같은 화면을 비전 기준 사진(vision/config.yaml ref_center_norm)으로 남긴다. home 과 같아도 되면 생략
   approach_cup: approach_cup    # 벨트 위 컵 옆, 그리퍼를 연 채 다가가기 직전
   grip_cup: grip_cup            # 그리퍼가 컵 중간~아래를 감싸는 위치 (위쪽은 고리 자리로 비워 둠)
@@ -116,7 +133,7 @@ poses:
   pour_tilt: pour_tilt          # 거름망 통 위에서 컵을 뒤집은 자세. 한 번만 쏟는다
   paper_bin: paper_bin          # 가상 쓰레기통 위치 (실물 없음, 2026-12-01 결정). 여기서 그리퍼를 열어 빈 컵을 놓는다
   # 위치 보정 자세 (#111) — 컵이 티칭 위치에서 벨트 진행 방향으로 +2 cm(p2)·-2 cm(m2) 벗어났을 때 잡는 자세.
-  # 팔캠이 알려 준 cm 만큼 기준 자세와 이 자세 사이를 보간해 잡는다 (보간 실행은 아직, 지금은 저장만). 어느 단계도 아직 안 씀
+  # 팔캠이 알려 준 cm 만큼 기준 자세와 이 자세 사이를 보간해 잡는다 (위 pick_offset 을 켰을 때만 씀)
   approach_cup_p2: approach_cup_p2
   grip_cup_p2: grip_cup_p2
   lift_cup_p2: lift_cup_p2

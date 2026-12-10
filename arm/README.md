@@ -70,6 +70,7 @@ home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아�
 | `board_pass.py` | 판자 밑 직선 통과 경유점 계산 (IK, 높이·기울기 유지). 12/4부터 안 씀 |
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
+| `pick_offset.py` | 팔캠 위치 차이만큼 집기 자세 보정 (#111): 기준 자세와 ±2 cm 자세 사이 관절 각도 보간. 팔캠 `/offset` 은 `vision/cam_panel.py` (D) |
 | `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게를 재고 `lift_cup`·`hook_ready` 만 높이 보정. 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
 | `check_arm.py` | 연결 점검: 모터 6개 응답·각도·전압·온도 읽기, `--move` 로 관절마다 약 5° 움직여 보기 |
 | `data/poses.json` | 저장된 자세 (teach.py 가 만듦). **아직 Git 에 없음** — #37 티칭을 마친 뒤 올립니다 |
@@ -125,6 +126,7 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 - **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **세트 자세 관절각 고치기** (#130): 고른 세트의 자세마다 관절 각도를 직접 고쳐 새 이름(또는 덮어쓰기, 이전 파일은 `.bak-edit-…`)으로 저장합니다. 지금 동작에 쓰려면 저장한 세트를 「불러오기」 합니다. 「새시도4_2단계_후크_개선_」 세트는 덮어쓰지 않습니다.
+- **컵 위치 보정** (#111, 기본 꺼짐): `config.yaml` `pick_offset.enabled: true` 면 pick 맨 앞에서 `look_cup` 으로 가 팔캠 `GET /offset` 의 `dx_cm`(벨트 진행 방향 +)을 읽고, `approach_cup`·`grip_cup`·`lift_cup` 을 기준 자세와 `_p2`(+2 cm)·`_m2`(−2 cm) 자세 사이에서 그 비율만큼 보간해 갑니다 (+1 cm 면 가운데). 결과가 없거나(ok=false·컵 못 찾음) `max_cm` 를 넘으면 집지 않고 멈추고 이유를 로그·「마지막 실행」에 남깁니다. 켜기 전에 팔 시험 패널에서 `look_cup` 과 ±2 cm 자세 6개를 티칭하고, 팔캠 기준점은 `look_cup` 자세에서 정합니다 (D).
 - **컵 무게 보정** (#131): `lift_cup` 에 도착하면 처짐·부하로 무게 w 를 재고, 배운 보정각 Δθ(w) 를 `lift_cup`·`hook_ready` 에만 더합니다 (`hook_engage` 부터는 티칭값 그대로). **12/9 부터는 비율 보정을 끄고(`weight_comp.poses: []`) 무거운 컵(무게 지수 `hold_min_w` 이상)만 `hook_ready` 에 도착한 뒤 처진 관절을 더 보내 티칭한 자리에 맞춥니다** (`weight_comp.hold_*`). 비율 보정은 컵을 위보다 몸 쪽으로 더 옮겨 보정각이 클수록 실패했습니다. 처음엔 학습값이 0 이라 보정도 0 — 빈 컵을 든 채 「빈 컵 영점」 → 무거운 컵에 시험 보정각(+2° 등)으로 실행 → 뚜껑이 열리면 「성공」으로 배웁니다. 학습값은 `data/hook_rls.json` (Git 에 안 올림), 끄려면 `config.yaml` `weight_comp.enabled: false`.
 - **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다. 판자 통과는 `config.yaml` `board.enabled` 가 true 일 때만 보입니다.
 - **결과 기록**: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl` 에 쌓습니다.

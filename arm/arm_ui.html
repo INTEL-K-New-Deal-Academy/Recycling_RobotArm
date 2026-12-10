@@ -94,7 +94,7 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <section class="wide"><h2>1-1. 위치 보정 자세 (±2 cm, #111)</h2>
 <div class="row" id="offPill"></div>
 <div id="offPoses"></div>
-<p class="hint">컵을 기준 자리에서 <b>벨트 진행 방향으로 2 cm 더 간 자리(+2)</b>와 <b>2 cm 덜 온 자리(−2)</b>에 놓고, 각각 컵 다가가기·잡기·들어올리기 자세를 저장합니다. 기준 자세(approach_cup·grip_cup·lift_cup)와 같은 방법으로 티칭하세요. 지금은 저장만 하고, 실행할 때 쓰는 것은 팔캠 보정(#110·#111)이 붙은 뒤입니다.</p>
+<p class="hint">컵을 기준 자리에서 <b>벨트 진행 방향으로 2 cm 더 간 자리(+2)</b>와 <b>2 cm 덜 온 자리(−2)</b>에 놓고, 각각 컵 다가가기·잡기·들어올리기 자세를 저장합니다. 기준 자세(approach_cup·grip_cup·lift_cup)와 같은 방법으로 티칭하세요. <b>look_cup</b>(팔캠으로 컵을 보는 자세)도 저장하세요. config.yaml <code>pick_offset.enabled: true</code> 로 켜면, 컵 집기 맨 앞에서 look_cup 으로 가 팔캠이 알려 준 cm 만큼 기준 자세와 ±2 cm 자세 사이를 나눠 갑니다 (예: +1 cm 면 가운데). 팔캠 결과가 없거나 ±2 cm 를 넘으면 집지 않고 멈춥니다.</p>
 </section>
 <section class="wide"><h2>2. 실행</h2>
 <div class="row" id="steps"></div>
@@ -199,6 +199,9 @@ function draw(){
   const OFF=[['p2','+2 cm (벨트 진행 방향으로 더 감)'],['m2','−2 cm (덜 옴)']], OFFB=['approach_cup','grip_cup','lift_cup'];
   const offKeys=OFF.flatMap(([s])=>OFFB.map(b=>b+'_'+s)).filter(k=>S.poses[k]), offOk=offKeys.filter(k=>S.poses[k].saved).length;
   $('offPill').innerHTML=offKeys.length?`<span class="pill ${offOk<offKeys.length?'warn':'on'}">저장 ${offOk}/${offKeys.length}</span>`:'<span class="pill bad">config.yaml 에 보정 자세가 없습니다</span>';
+  const PO=S.pick_offset; if(PO){const L=PO.last;
+    $('offPill').innerHTML+=` <span class="pill ${PO.enabled?'on':''}">보간 ${PO.enabled?'켜짐':'꺼짐 (기준 자세 그대로)'}</span>`+
+      (L?` <span class="pill ${L.error?'bad':'on'}">마지막 ${L.time}: ${L.error?L.error:`컵 ${L.dx_cm>=0?'+':''}${Number(L.dx_cm).toFixed(2)} cm`}</span>`:'');}
   $('offPoses').innerHTML=OFF.map(([s,label])=>`<div style="margin:6px 0 2px;font-weight:600">${label}</div>`+OFFB.map(b=>b+'_'+s).filter(k=>S.poses[k]).map(k=>{const p=S.poses[k];
     return `<div class="pose"><div><b>${k}</b> ${p.saved?`<small class="ok">✔ 저장됨 ${p.time||''}</small>`:'<small class="no">아직 없음</small>'}</div>
     <button ${S.busy&&!S.following?'disabled':''} onclick="api('save',{key:'${k}'})">지금 자세 저장</button></div>`}).join('')).join('');
