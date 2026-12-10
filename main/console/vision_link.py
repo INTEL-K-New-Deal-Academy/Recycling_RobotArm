@@ -17,6 +17,7 @@ vision/cam_panel.py 가 바뀌면 같이 확인한다.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import threading
@@ -65,15 +66,18 @@ def lid_result(c: dict) -> str:
 
 class _TapCamera:
     """비전 카메라를 감싸 마지막 원본 프레임(판별 구역으로 자르기 전)을 기억한다. 나머지는 그대로 넘긴다"""
+    _counter = itertools.count(1)    # 카메라를 바꿔 새로 감싸도 번호가 겹치지 않게 모두가 같이 쓴다
 
     def __init__(self, cam):
         self._cam = cam
         self.last = None
+        self.seq = 0                  # 새 프레임마다 바뀌는 번호 — 화면 스트림이 같은 프레임을 다시 인코딩하지 않게
 
     def read(self):
         ok, bgr = self._cam.read()
         if ok and bgr is not None:
             self.last = bgr.copy()   # 비전이 같은 배열 위에 박스를 그리므로 복사해 둔다
+            self.seq = next(self._counter)
         return ok, bgr
 
     def __getattr__(self, name):
@@ -84,6 +88,8 @@ class VisionLink:
     def __init__(self, camera: int, fake: bool, width: int, height: int, bank: Path, fps: int = 15):
         self.bank = Path(bank)
         self.error = ""
+        self._jpeg: tuple[int, bytes] | None = None   # 마지막으로 인코딩한 (프레임 번호, JPEG)
+        self._jpeg_lock = threading.Lock()
         self.panel = None
         self.camera = camera
         self.fake = fake
@@ -147,17 +153,24 @@ class VisionLink:
                     pass
 
     # ── 화면 ────────────────────────────────────────────────────────────
-    def full_jpeg(self) -> bytes | None:
-        """카메라 전체 화면 (판별 구역으로 자르기 전, 박스 없음) — 화면 표시용"""
+    def full_jpeg(self) -> tuple[int, bytes] | None:
+        """(프레임 번호, 카메라 전체 화면 JPEG) — 판별 구역으로 자르기 전, 박스 없음. 화면 표시용.
+        새 프레임일 때만 한 번 인코딩하고, 화면 스트림 여러 개(메인·서랍·마법사)가 같은 결과를 나눠 쓴다"""
         if self.panel is None:
             return None
-        import cv2
         cam = self.panel.cam
-        bgr = getattr(cam, "last", None)
+        seq, bgr = getattr(cam, "seq", 0), getattr(cam, "last", None)
         if bgr is None:
             return None
-        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        return buf.tobytes() if ok else None
+        with self._jpeg_lock:
+            if self._jpeg is not None and self._jpeg[0] == seq:
+                return self._jpeg
+            import cv2
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                return None
+            self._jpeg = (seq, buf.tobytes())
+            return self._jpeg
 
     def raw_jpeg(self) -> bytes:
         """판별 구역만 자른 원본 프레임 (박스 없음) — 비전이 실제로 보는 부분이라 등록 사진으로 쓴다"""

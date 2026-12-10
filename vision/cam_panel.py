@@ -36,6 +36,8 @@ CHECK_LID_BANK = Path("robot_state/memory/check_lid_bank.npz")
 RECORD_DIR = Path("raw_data/recordings")
 RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
+STREAM_IDLE_SEC = 2.0     # /stream 이 이 시간 동안 화면을 안 가져가면 보는 사람이 없다고 보고 그리기·인코딩을 쉰다
+STREAM_DRAW_SEC = 0.05    # 보는 사람이 있을 때 그리기·인코딩 최소 간격 (/stream 은 0.06초마다 가져간다)
 CHECK_LID_MIN_CONF = 0.55      # 닫힌해 Ridge 헤드 소프트맥스 확률 최소 확신도 (자동 보정 확률 공간)
 CHECK_LID_BURST_FRAMES = 1     # 보조 구역 1클릭당 1장 저장 (내부 ±4px 5방향 이동 증강은 자동 적용)
 CHECK_LID_MOTION_THRESH = 4.0  # 보조 구역 내 팔 왕복(왔다갔다) 감지 64x64 평균 픽셀 변화 임계값
@@ -217,6 +219,8 @@ class Panel:
         self.height = height
         self.cam_fps = int(cam_fps)
         self.jpeg: Optional[bytes] = None
+        self._viewer_at = 0.0   # /stream 이 마지막으로 화면을 가져간 시각 (monotonic) — 보는 사람이 없으면 그리지 않는다
+        self._drawn_at = 0.0
         self.fps = 0.0
         self.recog: dict = {"state": "준비 중"}
         self.want_bg = not self.bg_free
@@ -276,7 +280,7 @@ class Panel:
             return
         if fake:
             from vision.camera import FakeCameraSource
-            self.cam = FakeCameraSource(width=width, height=height)
+            self.cam = FakeCameraSource(width=width, height=height, fps=self.cam_fps)
         else:
             from vision.camera import OpenCVCameraSource
             try:
@@ -554,7 +558,8 @@ class Panel:
                                 "state": "카메라 이동·조명 급변 감지 — 빈 화면 자동 재기억 중…",
                                 "decision": "자동 배경 복구",
                             }
-                        self._draw(bgr, None, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
+                        if self._want_draw(raw_bgr is not None):
+                            self._draw(bgr, None, arm, (ox, oy, rgb.shape[1], rgb.shape[0]), roi=cur_roi)
                         if raw_bgr is not None:
                             self._maybe_record_frame(raw_bgr, annot_bgr=bgr, cup=self.cup_state(), roi=cur_roi)
                         continue
@@ -594,21 +599,34 @@ class Panel:
                     lid_res = self._process_check_lid_frame(lid_rgb, roi=cur_lid_roi)
                 except Exception:  # noqa: BLE001 — 보조 구역 오류가 주 벨트 루프를 멈추지 않음
                     lid_res = None
-            self._draw(
-                bgr,
-                dets if dets else res,
-                arm,
-                (ox, oy, rgb.shape[1], rgb.shape[0]),
-                roi=cur_roi,
-                lid_res=lid_res,
-                lid_box=lid_box,
-                lid_roi=cur_lid_roi,
-            )
+            if self._want_draw(raw_bgr is not None):
+                self._draw(
+                    bgr,
+                    dets if dets else res,
+                    arm,
+                    (ox, oy, rgb.shape[1], rgb.shape[0]),
+                    roi=cur_roi,
+                    lid_res=lid_res,
+                    lid_box=lid_box,
+                    lid_roi=cur_lid_roi,
+                )
             if raw_bgr is not None:
                 self._maybe_record_frame(raw_bgr, annot_bgr=bgr, cup=self.cup_state(), roi=cur_roi)
             n += 1
             if time.time() - t_fps >= 1.0:
                 self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
+
+    def _want_draw(self, recording: bool) -> bool:
+        """화면 그리기·JPEG 인코딩(프레임당 2~4ms)을 할지.
+        녹화 중이면 매 프레임(_annot 영상에 그린 프레임이 필요). 아니면 /stream 을 보는 사람이 있을 때만,
+        스트림이 가져가는 만큼(STREAM_DRAW_SEC 간격)만 — 콘솔은 이 화면이 아니라 원본 프레임을 쓴다"""
+        if recording:
+            return True
+        now = time.monotonic()
+        if now - self._viewer_at > STREAM_IDLE_SEC or now - self._drawn_at < STREAM_DRAW_SEC:
+            return False
+        self._drawn_at = now
+        return True
 
     def _draw(self, bgr: np.ndarray, res, arm: dict, box=None, roi=None, lid_res=None, lid_box=None, lid_roi=None) -> None:
         h0, w0 = bgr.shape[:2]
@@ -1851,6 +1869,7 @@ def make_handler(panel: Panel):
                 self.end_headers()
                 try:
                     while panel.running:
+                        panel._viewer_at = time.monotonic()
                         with panel.lock:
                             jpg = panel.jpeg
                         if jpg:
