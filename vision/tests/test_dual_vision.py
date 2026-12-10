@@ -398,6 +398,56 @@ class TestDualVisionIntegration(unittest.TestCase):
             self.assertTrue(st_rec["stable"])
             self.assertTrue(st_rec["lid_removed"])
 
+    def test_check_lid_140d_vb6_large_shift_mislabel_guard_and_dup_warn(self) -> None:
+        """140D VB6+Global CheckLidHead의 큰 좌우/상하(무게 처짐) 외란 내성·오라벨 자동 방어·중복 경고 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_scene(kind: str, shift_xy=(0, 0), seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((160, 160, 3), (182, 152, 112), dtype=np.uint8)
+            cv2.circle(img, (80, 96), 52, (238, 240, 242), 16)
+            cv2.rectangle(img, (18, 122), (142, 156), (232, 235, 238), -1)
+            dx, dy = int(shift_xy[0]), int(shift_xy[1])
+            cx, cy = 80 + dx, 76 + dy
+            if kind in ("closed", "open"):
+                cv2.ellipse(img, (cx, cy + 16), (34, 24), 0, 0, 360, (185, 42, 36), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (120, 26, 22), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (245, 245, 245), 3)
+            if kind == "closed":
+                cv2.ellipse(img, (cx, cy - 2), (38, 24), 0, 0, 360, (230, 234, 238), -1)
+                cv2.line(img, (cx, cy - 2), (cx + 3, cy - 34), (25, 25, 28), 6)
+            if seed > 0:
+                img = np.clip(img.astype(np.float32) + rng.normal(0.0, 2.0, size=img.shape), 0, 255).astype(np.uint8)
+            return img
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_scene("empty", seed=1 + i) for i in range(5)], replace=True)
+        head.enroll("closed", [_make_scene("closed", shift_xy=(i - 2, 0), seed=20 + i) for i in range(5)], replace=True)
+        # 의도적으로 닫힘 사진 1장을 'open'에 실수 등록(오라벨 오염) + 정상 열림 5장
+        dirty_open = [_make_scene("closed", seed=999)] + [
+            _make_scene("open", shift_xy=(i - 2, 0), seed=40 + i) for i in range(5)
+        ]
+        info = head.enroll("open", dirty_open, replace=True)
+        self.assertEqual(info["feature_dim"], 140)
+        self.assertTrue(
+            any(m["class_name"] == "open" and m["sample_index"] == 0 and m["predicted"] == "closed" for m in info["suspected_mislabels"]),
+            msg=f"mislabel not detected: {info['suspected_mislabels']}",
+        )
+
+        # 오라벨 1장이 섞였는데도 큰 좌우(±16px)·상하(±7px) 무게 처짐 외란에서 열림/닫힘 정확 유지
+        for shift in ((16, 0), (-16, 0), (0, 7), (0, -7), (10, -5)):
+            p_op = head.predict(_make_scene("open", shift_xy=shift, seed=200))
+            self.assertTrue(p_op.is_cup and p_op.lid_removed, msg=f"open failed at shift={shift}: {p_op}")
+            p_cl = head.predict(_make_scene("closed", shift_xy=shift, seed=201))
+            self.assertTrue(p_cl.is_cup and p_cl.has_lid is True, msg=f"closed failed at shift={shift}: {p_cl}")
+
+        # 동일 정지 화면 연타 시 duplicate_warn=True 반환
+        static_frame = _make_scene("open", seed=0)
+        head.enroll("open", [static_frame], replace=False)
+        dup_info = head.enroll("open", [static_frame], replace=False)
+        self.assertTrue(dup_info["duplicate_warn"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,16 +1,18 @@
-"""CAM 1 보조 `check_lid` ROI 전용 10ms 즉석 헤드 파인튜닝 모듈 (`vision/check_lid_head.py`).
+"""CAM 1 보조 `check_lid` ROI 전용 5ms 즉석 헤드 파인튜닝 모듈 (`vision/check_lid_head.py`).
 
-설계 철학 (Zero-Torch, 라즈베리파이 단독 구동 호환):
+설계 철학 (Zero-Torch, 라즈베리파이 단독 구동 호환, 본질 단순화 VB6+Global 140D):
 - Stage-0 생체모방 망막 특징(20ch, 64x64)은 고정(frozen)으로 재사용한다.
+- 340D 고정 4x3 격자 대신 좌우 흔들림에 완전 불변이고 세로 해상도가 1.5배 높은
+  `VB6+Global` (세로 6단 가로평균 120D + 전역 20D = 140D) 특징만 사용한다.
 - 사용자가 `[+ 뚜껑 닫힘]`, `[+ 뚜껑 해제됨]`, `[✕ 빈 구역]`을 1클릭할 때마다
-  소폭 이동 증강(±4px, 걸쇠 반동 외란 내성)을 적용한 뒤 NumPy 닫힌해(Closed-Form
-  클래스 균형 Ridge 회귀)로 선형 판별 헤드 W를 ~5ms 만에 즉석 재학습한다.
+  상하·좌우 이동 증강(±8px, 무게 처짐·걸쇠 반동 내성) 및 좌우 반전 증강을 적용한 뒤
+  NumPy 닫힌해(Closed-Form 클래스 균형 Ridge 회귀)로 선형 판별 헤드 W를 ~3ms 만에 즉석 재학습한다.
 - 결과:
-  1. `0.93` 같은 취약한 절대 임계값·오답 침범 상한 하드코딩을 제거한다.
-  2. 세 상태에 공통으로 들어 있는 흰 그리퍼·나무 받침 차원은 가중치 ≈ 0으로 자동 무시하고,
-     실제로 달라지는 뚜껑·빨대·림 영역에 가중치를 집중한다.
-  3. 교차검증(LOGO CV)으로 현재 등록 품질(`cv_acc`, 분리도 %)을 즉시 산출한다.
-  4. 뚜껑이 반쯤 걸려 애매할 때는 안전 측(`닫힘` / 재시도)으로 보수 판정한다.
+  1. 차원을 절반 이하(340D → 140D)로 줄여 10~20장 소량 샘플의 배경·그리퍼 과적합을 차단한다.
+  2. 좌우 이동 불변(VB6) + 상하 ±8px 증강으로 두 번째 컵 이후 위치·무게 처짐 외란에 강건하다.
+  3. 교차검증(LOGO CV)으로 분리도(`cv_acc`)와 오라벨 의심 샘플(`suspected_mislabels`)을 자동 탐지하고,
+     강한 오라벨 1장이 전체 경계를 망가뜨리지 않도록 1-step 가중치 감쇠로 방어한다.
+  4. 뚜껑이 반쯤 걸려 애매할 때만 안전 측(`닫힘` / 재시도)으로 보수 판정한다.
 """
 from __future__ import annotations
 
@@ -24,7 +26,9 @@ import numpy as np
 
 from vision.cup_classifier import PureNumpyStage0
 
-HEAD_FORMAT = "check_lid_ridge_v1"
+HEAD_FORMAT = "check_lid_ridge_v2"
+CHECK_LID_N_BANDS = 6
+CHECK_LID_FEAT_DIM = 20 * (CHECK_LID_N_BANDS + 1)  # 140D (VB6 + Global)
 CANONICAL_CLASSES: Tuple[str, ...] = ("empty", "closed", "open")
 SLOT_TO_CLASS: Dict[str, str] = {
     "paper_cup_with_lid": "closed",
@@ -43,13 +47,22 @@ CLASS_TO_STATUS: Dict[str, Tuple[str, bool, Optional[bool]]] = {
     "open": ("paper_cup_no_lid", True, False),
 }
 
-# 64x64 Stage-0 피처맵 기준 소폭 이동 증강 (±2px == 128x128 기준 ±4px, 반동 흔들림 내성)
+# 64x64 Stage-0 피처맵 기준 이동 증강:
+# - 상하 ±4px == 128x128 기준 ±8px (컵 무게 처짐·걸쇠 반동 높이 변화 내성)
+# - 좌우 ±3px == 128x128 기준 ±6px (+ VB6 자체 좌우 불변성)
 _SHIFT_OFFSETS: Tuple[Tuple[int, int], ...] = (
     (0, 0),
     (-2, 0),
     (2, 0),
-    (0, -2),
-    (0, 2),
+    (-4, 0),
+    (4, 0),
+    (0, -3),
+    (0, 3),
+)
+_HFLIP_SHIFT_OFFSETS: Tuple[Tuple[int, int], ...] = (
+    (0, 0),
+    (-2, 0),
+    (2, 0),
 )
 
 
@@ -79,36 +92,32 @@ def _shift_map(feat: np.ndarray, dy: int, dx: int) -> np.ndarray:
     return padded[:, y0 : y0 + h, x0 : x0 + w]
 
 
-def _pool_stage0_map(e_norm: np.ndarray) -> np.ndarray:
-    """정규화된 (20, 64, 64) Stage-0 맵에서 340D 이동 강건 특징 벡터를 추출한다.
+def _hflip_map(feat: np.ndarray) -> np.ndarray:
+    """(20, 64, 64) 피처맵을 좌우 반전하고 ±45° Gabor 채널(5↔7, 9↔11)을 대칭 교환한다."""
+    ef = feat[:, :, ::-1].copy()
+    ef[[5, 7, 9, 11]] = ef[[7, 5, 11, 9]]
+    return ef
+
+
+def _pool_stage0_map(e_norm: np.ndarray, n_bands: int = CHECK_LID_N_BANDS) -> np.ndarray:
+    """정규화된 (20, 64, 64) Stage-0 맵에서 140D `VB6+Global` 이동 불변 특징 벡터를 추출한다.
 
     구성:
-      - 4x3 공간 격자 (20 * 4 * 3 = 240D): 상단 뚜껑·빨대·림 위치 보존
-      - 4x1 수평 불변 세로 띠 (20 * 4 = 80D): 반동 좌우 흔들림에 완전 불변
+      - 6x1 수평 불변 세로 띠 (20 * 6 = 120D): 좌우 흔들림에 완전 불변 + 상단 뚜껑·빨대·림 6단 정밀 포착
       - 전역 20ch 프로파일 (20D): 전체 색상·엣지·반투명 에너지
     """
-    c, h, w = e_norm.shape
-    # 4x3 grid
-    ys = np.linspace(0, h, 5, dtype=int)
-    xs = np.linspace(0, w, 4, dtype=int)
-    grid = np.empty((c, 4, 3), dtype=np.float32)
-    bands = np.empty((c, 4), dtype=np.float32)
-    for r in range(4):
-        y0, y1 = ys[r], ys[r + 1]
-        row_slice = e_norm[:, y0:y1, :]
-        bands[:, r] = row_slice.mean(axis=(1, 2))
-        for col in range(3):
-            x0, x1 = xs[col], xs[col + 1]
-            grid[:, r, col] = row_slice[:, :, x0:x1].mean(axis=(1, 2))
-    prof = e_norm.mean(axis=(1, 2))
-    vec = np.concatenate([grid.reshape(-1), bands.reshape(-1), prof], axis=0).astype(np.float32)
+    _, h, _ = e_norm.shape
+    ys = np.linspace(0, h, n_bands + 1, dtype=int)
+    parts = [e_norm[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :].mean(axis=(1, 2)) for r in range(n_bands)]
+    parts.append(e_norm.mean(axis=(1, 2)))
+    vec = np.concatenate(parts, axis=0).astype(np.float32)
     norm = float(np.linalg.norm(vec))
     if norm > 1e-8:
         vec = vec / norm
     return vec
 
 
-def _softmax(logits: np.ndarray, temp: float = 0.25) -> np.ndarray:
+def _softmax(logits: np.ndarray, temp: float = 0.20) -> np.ndarray:
     z = np.asarray(logits, dtype=np.float64) / max(float(temp), 1e-4)
     z = z - float(np.max(z))
     e = np.exp(z)
@@ -120,23 +129,31 @@ def _solve_balanced_ridge(
     X: np.ndarray,
     y_idx: np.ndarray,
     num_classes: int,
-    reg_lambda: float = 0.15,
+    reg_lambda: float = 0.18,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """클래스 균형 닫힌해 Ridge 회귀: W = (X^T S X + λI)^-1 (X^T S Y).
 
     반환: (mean_vec[D], W[D, K], b[K])
     """
     n, d = X.shape
-    mean_vec = X.mean(axis=0).astype(np.float32)
-    Xc = (X - mean_vec).astype(np.float64)
+    sw = np.ones(n, dtype=np.float64) if sample_weights is None else np.asarray(sample_weights, dtype=np.float64)
 
     # 클래스별 총 가중치가 동일(1/K)하도록 균형 가중치 부여 -> 샘플 수 불균형 편향 제거
     weights = np.zeros(n, dtype=np.float64)
     for c in range(num_classes):
         mask = y_idx == c
-        cnt = int(mask.sum())
-        if cnt > 0:
-            weights[mask] = 1.0 / (float(num_classes) * float(cnt))
+        if mask.any():
+            denom = float(sw[mask].sum())
+            if denom > 1e-12:
+                weights[mask] = sw[mask] / (float(num_classes) * denom)
+
+    w_sum = float(weights.sum())
+    if w_sum > 1e-12:
+        mean_vec = (weights @ X.astype(np.float64) / w_sum).astype(np.float32)
+    else:
+        mean_vec = X.mean(axis=0).astype(np.float32)
+    Xc = (X - mean_vec).astype(np.float64)
 
     ones = np.ones((n, 1), dtype=np.float64)
     Xa = np.concatenate([Xc, ones], axis=1)  # (N, D+1)
@@ -146,7 +163,7 @@ def _solve_balanced_ridge(
     Xw = Xa * weights[:, None]
     A = Xw.T @ Xa
     # 데이터 중심화 분산(tr_cov)에 비례하는 스케일 불변 규제:
-    # 흰 그리퍼 배경이 ROI의 80~90%를 공유해 분산이 작아져도 가중치가 0으로 과도하게 수축되지 않는다.
+    # 흰 그리퍼 배경이 ROI 상당 부분을 공유해 분산이 작아져도 가중치가 0으로 과도하게 수축되지 않는다.
     tr_cov = float(np.trace(A[:d, :d]))
     eff_lambda = max(1e-5, float(reg_lambda) * max(tr_cov, 1e-4) / float(max(1, num_classes)))
     # 가중치 벡터에만 L2 규제 적용 (절편 bias는 규제 제외)
@@ -163,14 +180,14 @@ def _solve_balanced_ridge(
 
 
 class CheckLidHead:
-    """보조 `check_lid` 구역 전용 Zero-Torch 닫힌해 Ridge 헤드 분류기."""
+    """보조 `check_lid` 구역 전용 Zero-Torch 140D VB6+Global 닫힌해 Ridge 헤드 분류기."""
 
     def __init__(
         self,
-        reg_lambda: float = 0.15,
-        temperature: float = 0.25,
+        reg_lambda: float = 0.18,
+        temperature: float = 0.20,
         max_samples_per_class: int = 40,
-        open_safety_margin: float = 0.12,
+        open_safety_margin: float = 0.06,
         stage0: Optional[PureNumpyStage0] = None,
     ) -> None:
         self.reg_lambda = float(reg_lambda)
@@ -182,7 +199,7 @@ class CheckLidHead:
         # 채널별 표준 스케일 (DoG, Gabor, Color, Transparent) — 모든 시각 모달리티 균형화
         self._ch_scale = (1.0 / np.maximum(self.stage0.sigma_ch, 1e-4)).astype(np.float32)
 
-        # 클래스별 저장 샘플: 각 원소는 (5, 340) [원본 + 4방향 이동 증강]
+        # 클래스별 저장 샘플: 각 원소는 (10, 140) [원본 + 6이동 + 3좌우반전 이동 증강]
         self.raw_samples: Dict[str, List[np.ndarray]] = {}
         self.active_classes: List[str] = []
         self.mean_vec: Optional[np.ndarray] = None
@@ -190,6 +207,7 @@ class CheckLidHead:
         self.b: Optional[np.ndarray] = None
         self.class_centroids: Dict[str, np.ndarray] = {}
         self.cv_acc: Optional[float] = None
+        self.suspected_mislabels: List[dict] = []
         self.fit_ms: float = 0.0
 
     @property
@@ -226,9 +244,11 @@ class CheckLidHead:
         return _pool_stage0_map(self._extract_stage0_norm(rgb))
 
     def extract_augmented_group(self, rgb: np.ndarray) -> np.ndarray:
-        """단일 프레임에서 원본 + 4방향 소폭 이동(±4px) 5개 340D 특징을 추출한다."""
+        """단일 프레임에서 원본 + 상하·좌우 이동(±8px) + 좌우 반전 10개 140D 특징을 추출한다."""
         e_norm = self._extract_stage0_norm(rgb)
         vecs = [_pool_stage0_map(_shift_map(e_norm, dy, dx)) for dy, dx in _SHIFT_OFFSETS]
+        e_flip = _hflip_map(e_norm)
+        vecs.extend(_pool_stage0_map(_shift_map(e_flip, dy, dx)) for dy, dx in _HFLIP_SHIFT_OFFSETS)
         return np.stack(vecs, axis=0).astype(np.float32)
 
     @staticmethod
@@ -252,6 +272,17 @@ class CheckLidHead:
             raise ValueError("등록할 보조 구역 프레임이 비어 있습니다.")
 
         new_groups = [self.extract_augmented_group(f) for f in frames_rgb]
+        existing = [] if (replace or cls not in self.raw_samples) else list(self.raw_samples[cls])
+
+        # 동일 정지 화면 연타 경고(유사도 >= 0.996): 다양성 부족 안내용 (저장은 유지해 API 호환)
+        dup_warn = False
+        if existing:
+            prev_bases = np.stack([g[0] for g in existing], axis=0)
+            for ng in new_groups:
+                if float((prev_bases @ ng[0]).max()) >= 0.996:
+                    dup_warn = True
+                    break
+
         if replace or cls not in self.raw_samples:
             self.raw_samples[cls] = list(new_groups)
         else:
@@ -279,12 +310,16 @@ class CheckLidHead:
             "cv_acc": self.cv_acc,
             "fit_ms": round(self.fit_ms, 2),
             "skipped_encroaching": 0,
+            "duplicate_warn": dup_warn,
+            "suspected_mislabels": list(self.suspected_mislabels),
+            "feature_dim": CHECK_LID_FEAT_DIM,
         }
 
     def _refit(self) -> None:
         t0 = time.perf_counter()
         self.active_classes = [c for c in CANONICAL_CLASSES if len(self.raw_samples.get(c, [])) > 0]
         self.class_centroids = {}
+        self.suspected_mislabels = []
         for c in self.active_classes:
             bases = np.stack([g[0] for g in self.raw_samples[c]], axis=0)
             cent = bases.mean(axis=0)
@@ -301,36 +336,55 @@ class CheckLidHead:
 
         xs: List[np.ndarray] = []
         ys: List[np.ndarray] = []
-        raw_groups: List[Tuple[int, np.ndarray]] = []
+        raw_groups: List[Tuple[int, int, np.ndarray]] = []
         for ci, c in enumerate(self.active_classes):
-            for grp in self.raw_samples[c]:
+            for local_idx, grp in enumerate(self.raw_samples[c]):
                 xs.append(grp)
                 ys.append(np.full(grp.shape[0], ci, dtype=np.int32))
-                raw_groups.append((ci, grp))
+                raw_groups.append((ci, local_idx, grp))
 
         X = np.concatenate(xs, axis=0)
         y = np.concatenate(ys, axis=0)
+        self.cv_acc, outliers = self._compute_logo_cv(raw_groups, num_classes=len(self.active_classes))
+        self.suspected_mislabels = outliers
+
+        # 1-step 강건 가중치 감쇠: 클래스당 4장 이상일 때 LOGO가 반대 클래스로 강하게(>=0.80) 확신하는
+        # 실수 오라벨 1장이 전체 Ridge 경계를 망가뜨리지 않도록 가중치를 0.20으로 낮춰 재학습한다.
+        cls_counts = {ci: len(self.raw_samples[c]) for ci, c in enumerate(self.active_classes)}
+        bad_keys = {
+            (o["class_name"], int(o["sample_index"]))
+            for o in outliers
+            if float(o["pred_prob"]) >= 0.80
+        }
+        if bad_keys:
+            sw_parts = []
+            for ci, local_idx, grp in raw_groups:
+                c_name = self.active_classes[ci]
+                w_val = 0.20 if (cls_counts[ci] >= 4 and (c_name, local_idx) in bad_keys) else 1.0
+                sw_parts.append(np.full(grp.shape[0], w_val, dtype=np.float64))
+            sample_w = np.concatenate(sw_parts, axis=0)
+        else:
+            sample_w = None
+
         self.mean_vec, self.W, self.b = _solve_balanced_ridge(
-            X, y, num_classes=len(self.active_classes), reg_lambda=self.reg_lambda
+            X, y, num_classes=len(self.active_classes), reg_lambda=self.reg_lambda, sample_weights=sample_w
         )
-        self.cv_acc = self._compute_logo_cv(raw_groups, num_classes=len(self.active_classes))
         self.fit_ms = (time.perf_counter() - t0) * 1000.0
 
     def _compute_logo_cv(
         self,
-        raw_groups: List[Tuple[int, np.ndarray]],
+        raw_groups: List[Tuple[int, int, np.ndarray]],
         num_classes: int,
-    ) -> Optional[float]:
-        """원본 프레임 단위 Leave-One-Group-Out(또는 5-Fold) 교차검증으로 누수 없는 분리도를 계산한다."""
-        # 각 클래스에 최소 2장 이상 있어야 누수 없는 교차검증 가능
+    ) -> Tuple[Optional[float], List[dict]]:
+        """원본 프레임 단위 Leave-One-Group-Out(또는 5-Fold) 교차검증으로 분리도와 오라벨 의심 샘플을 계산한다."""
         counts = [0] * num_classes
-        for ci, _ in raw_groups:
+        for ci, _, _ in raw_groups:
             counts[ci] += 1
         if any(cnt < 2 for cnt in counts):
-            return None
+            return None, []
 
         total = len(raw_groups)
-        if total <= 18:
+        if total <= 24:
             folds = [[i] for i in range(total)]
         else:
             k_folds = 5
@@ -338,12 +392,13 @@ class CheckLidHead:
 
         correct = 0
         evaluated = 0
+        outliers: List[dict] = []
         for val_indices in folds:
             val_set = set(val_indices)
             tr_x = []
             tr_y = []
             present = set()
-            for i, (ci, grp) in enumerate(raw_groups):
+            for i, (ci, _, grp) in enumerate(raw_groups):
                 if i not in val_set:
                     tr_x.append(grp)
                     tr_y.append(np.full(grp.shape[0], ci, dtype=np.int32))
@@ -357,15 +412,25 @@ class CheckLidHead:
                 reg_lambda=self.reg_lambda,
             )
             for vi in val_indices:
-                ci, grp = raw_groups[vi]
+                ci, local_idx, grp = raw_groups[vi]
                 logits = (grp[0] - mu) @ W + b
-                pred_ci = int(np.argmax(logits))
+                probs = _softmax(logits, temp=self.temperature)
+                pred_ci = int(np.argmax(probs))
                 if pred_ci == ci:
                     correct += 1
+                elif float(probs[pred_ci]) >= 0.75:
+                    outliers.append(
+                        {
+                            "class_name": self.active_classes[ci],
+                            "sample_index": int(local_idx),
+                            "predicted": self.active_classes[pred_ci],
+                            "pred_prob": round(float(probs[pred_ci]), 3),
+                        }
+                    )
                 evaluated += 1
         if evaluated == 0:
-            return None
-        return round(float(correct) / float(evaluated), 4)
+            return None, []
+        return round(float(correct) / float(evaluated), 4), outliers
 
     def predict(self, rgb: np.ndarray) -> CheckLidPrediction:
         """보조 구역 RGB 프레임 1장을 판별한다 (닫힌해 Ridge 헤드 + 안전 측 경계 처리)."""
@@ -485,7 +550,7 @@ class CheckLidHead:
             key = f"samples_{c}"
             if key in data.files:
                 arr = np.asarray(data[key], dtype=np.float32)
-                if arr.ndim == 3 and arr.shape[0] > 0:
+                if arr.ndim == 3 and arr.shape[0] > 0 and arr.shape[2] == CHECK_LID_FEAT_DIM:
                     self.raw_samples[c] = [arr[i] for i in range(arr.shape[0])]
         self._refit()
-        return True
+        return self.is_ready
