@@ -960,6 +960,64 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertEqual(p_x_nl.status, "paper_cup_no_lid", msg=f"cross-bg no_lid failed: {p_x_nl}, dbg={clf_x.last_debug}")
         self.assertEqual(p_x_wl.status, "paper_cup_with_lid", msg=f"cross-bg with_lid failed: {p_x_wl}, dbg={clf_x.last_debug}")
 
+    def test_manifold_local_min_watershed_prevents_single_cup_double_box(self) -> None:
+        """단일 컵 잔차 계곡 경사면의 이중 박스 오탐 차단 + 인접/분리 2컵 동시 탐지 유지 검증."""
+        bg = np.full((128, 128, 3), (175, 178, 182), dtype=np.uint8)
+        bg[92:128, :] = (40, 76, 62)
+
+        def _draw_cup(im: np.ndarray, cx: int) -> np.ndarray:
+            u0, u1 = cx - 20, cx + 20
+            im[44:114, u0:u1] = (205, 28, 32)
+            im[32:44, u0 - 2 : u1 + 2] = (240, 242, 244)
+            im[10:32, cx - 2 : cx + 2] = (20, 20, 24)
+            return im
+
+        clf = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf.enroll_class(
+            "paper_cup_with_lid",
+            [_draw_cup(bg.copy(), 64), _draw_cup(bg.copy(), 64)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+
+        # 단일 컵(좌/중/우): IoU 반경 바깥 경사면이 가짜 2번째 박스로 튀지 않고 정확히 1개만 반환
+        for cx in (42, 64, 80):
+            dets = [d for d in clf.predict_bg_free(_draw_cup(bg.copy(), cx)) if d.is_cup]
+            self.assertEqual(len(dets), 1, msg=f"single cup at cx={cx} produced duplicate boxes: {dets}")
+
+        # 고대비 흰 로고 줄무늬가 좌/우로 회전한 넓은 단일 컵에서도 이중 박스(IoU≈0.34, dx≈0.45w) 차단
+        def _draw_logo_wide_cup(logo_side: int = 0) -> np.ndarray:
+            im = bg.copy()
+            im[38:118, 18:106] = (205, 28, 32)
+            im[24:38, 14:110] = (240, 242, 244)
+            im[4:24, 58:64] = (20, 20, 24)
+            # 대각선 흰 로고(코카콜라 등)를 좌/중/우에 배치해 국소 잔차 봉우리 유발
+            lx = 34 if logo_side < 0 else (76 if logo_side > 0 else 56)
+            for row in range(44, 112):
+                col = int(np.clip(lx + (row - 78) // 3, 22, 98))
+                im[row, col - 5 : col + 5] = (245, 245, 245)
+            return im
+
+        clf_logo = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_logo.enroll_class(
+            "paper_cup_with_lid",
+            [_draw_logo_wide_cup(0), _draw_logo_wide_cup(0)],
+            cup_type="paper_cup",
+            is_cup=True,
+            has_lid=True,
+        )
+        for side in (-1, 0, 1):
+            dets_l = [d for d in clf_logo.predict_bg_free(_draw_logo_wide_cup(side)) if d.is_cup]
+            self.assertEqual(len(dets_l), 1, msg=f"rotated logo cup (side={side}) produced duplicate boxes: {dets_l}")
+
+        # 실제 2컵(분리 및 2px 간격 밀착): 분수령 능선이 존재하므로 2개 모두 유지, 3번째 유령 박스 없음
+        dets_sep = [d for d in clf.predict_bg_free(_draw_cup(_draw_cup(bg.copy(), 32), 92)) if d.is_cup]
+        self.assertEqual(len(dets_sep), 2, msg=f"separated 2 cups expected 2 boxes, got: {dets_sep}")
+
+        dets_touch = [d for d in clf.predict_bg_free(_draw_cup(_draw_cup(bg.copy(), 42), 84)) if d.is_cup]
+        self.assertEqual(len(dets_touch), 2, msg=f"touching 2 cups expected 2 boxes, got: {dets_touch}")
+
 
 if __name__ == "__main__":
     unittest.main()
