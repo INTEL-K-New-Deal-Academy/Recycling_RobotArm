@@ -528,7 +528,9 @@ class ManifoldRidgeEngine:
         w, h = self.win_wh
         feats, xs, ys = self._scan_windows(e_side, w, h)
         resids = self._pca_residuals(feats)
+        ny = len(ys)
         nx = len(xs)
+        resids_2d = resids.reshape(ny, nx)
 
         order = np.argsort(resids)
         best_resid = float(resids[order[0]])
@@ -544,6 +546,11 @@ class ManifoldRidgeEngine:
         }
 
         kept: List[ManifoldHit] = []
+        kept_grid: List[Tuple[int, int]] = []
+        ridge_prominence = 0.03
+        # 동일 크기 슬라이딩 창(w x h)은 중심이 0.45w만 어긋나도 IoU≈0.34로 0.35를 통과하므로
+        # 물리적으로 불가능한 동일 컵 중첩(IoU>=0.15 또는 중심거리 <0.75w & <0.75h)을 함께 차단한다.
+        eff_iou_thresh = min(float(ior_iou_thresh), 0.15)
         for idx_flat in order:
             r_val = float(resids[idx_flat])
             if r_val >= eff_thresh:
@@ -551,9 +558,39 @@ class ManifoldRidgeEngine:
             gy, gx = divmod(int(idx_flat), nx)
             u0, v0 = int(xs[gx]), int(ys[gy])
             box128 = (u0 * 2, v0 * 2, min(127, (u0 + w - 1) * 2 + 1), min(127, (v0 + h - 1) * 2 + 1))
+            cx_c = 0.5 * (box128[0] + box128[2])
+            cy_c = 0.5 * (box128[1] + box128[3])
+            bw128 = max(1.0, float(box128[2] - box128[0]))
+            bh128 = max(1.0, float(box128[3] - box128[1]))
 
-            if any(_bbox_iou(box128, k.bbox128) >= ior_iou_thresh for k in kept):
-                continue
+            if kept:
+                if any(
+                    _bbox_iou(box128, k.bbox128) >= eff_iou_thresh
+                    or (abs(cx_c - k.center_xy[0]) < 0.75 * bw128 and abs(cy_c - k.center_xy[1]) < 0.75 * bh128)
+                    for k in kept
+                ):
+                    continue
+                # 2D 잔차 지형 국소 최솟값(3x3) 검증: 단일 컵 잔차 계곡의 단조 경사면이
+                # IoU 반경 바깥에서 가짜 2번째 박스로 튀어나오는 이중 박스 현상을 원천 차단.
+                patch = resids_2d[max(0, gy - 1) : min(ny, gy + 2), max(0, gx - 1) : min(nx, gx + 2)]
+                if r_val > float(patch.min()) + 1e-6:
+                    continue
+                # 분수령 능선(watershed ridge) 검증: 이미 채택된 컵과 직선 경로 사이에
+                # 뚜렷한 잔차 능선(>= r_val + 0.03)이 없으면 같은 컵 계곡 내부 잔물결로 간주.
+                same_basin = False
+                for k_gx, k_gy in kept_grid:
+                    steps = max(abs(gx - k_gx), abs(gy - k_gy))
+                    if steps <= 1:
+                        same_basin = True
+                        break
+                    ts = np.linspace(0.0, 1.0, steps + 1, dtype=np.float32)
+                    ls_x = np.rint(gx + ts * (k_gx - gx)).astype(np.int32)
+                    ls_y = np.rint(gy + ts * (k_gy - gy)).astype(np.int32)
+                    if float(resids_2d[ls_y, ls_x].max()) < r_val + ridge_prominence:
+                        same_basin = True
+                        break
+                if same_basin:
+                    continue
 
             feat_win = feats[idx_flat]
             # 선택적 오답 슬롯(not_cup_*) 1-NN 경쟁 차단
@@ -604,6 +641,7 @@ class ManifoldRidgeEngine:
                     center_xy=(cx, cy),
                 )
             )
+            kept_grid.append((gx, gy))
             if len(kept) >= max_objects:
                 break
 
