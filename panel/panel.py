@@ -1,6 +1,6 @@
 """로봇팔·컨베이어 동시 구동 시험 패널 (#21) — Pi 본체에서 실행한다.
 
-    python3 panel/panel.py                       # 실물: 팔 /dev/ttyACM0, 벨트 GPIO17
+    python3 panel/panel.py                       # 실물: 팔 by-id 포트(아래 ARM_PORT), 벨트 GPIO17
     python3 panel/panel.py --arm fake --belt fake   # 노트북에서 화면·흐름만 확인
     브라우저: http://<Pi IP>:8000      (끄기: Ctrl+C)
 
@@ -14,8 +14,9 @@
 끝낼 때 (Ctrl+C · SIGTERM): 벨트 끄기 → 'home' 자세가 저장돼 있으면 천천히 이동 → 토크 끄기.
   home 자세가 없으면 바로 토크를 끄므로 팔이 처진다 — 끄기 전에 손으로 받치거나 접힌 자세로 둔다.
 
-벨트(GPIO17)와 로봇팔 포트는 이 패널 하나만 연다 (2026-12-01 결정, #40). 노트북 메인 프로그램은
-interfaces/pi_http.py 로 이 패널의 /api/* 를 HTTP 로 부른다. 팔 포트를 여는 다른 프로그램과 같이 켜지 않는다.
+점검용이다 (#127). 시연에서는 팔 시험 패널(arm/arm_ui.py, :8001)이 벨트(GPIO17)와 로봇팔 포트를 잡고,
+이 패널은 부팅 때 켜지지 않아 필요할 때 손으로 켠다. 팔 포트를 여는 다른 프로그램과 같이 켜지 않는다
+(팔 시험 패널의 「팔 연결」은 이 패널을 멈추고 포트를 넘겨받는다).
 """
 from __future__ import annotations
 

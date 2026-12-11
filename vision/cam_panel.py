@@ -5,13 +5,16 @@
     python -m vision.cam_panel --camera 2 --host 0.0.0.0   # 비전 노트북에서 띄우고 같은 네트워크 기기에서도 보기
 
 - ① 카메라: MJPEG 실시간 스트림. 인식한 물체에 상자·이름을 겹쳐 그린다.
-- ② 인식: `vision.enroll_cups` 또는 웹 1클릭으로 등록한 컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
+- ② 인식: 패널의 1클릭 등록 버튼(또는 사용자 콘솔의 컵 등록, 터미널 `vision.enroll_cups`)으로 등록한
+     컵 기억(robot_state/memory/cup_bank.npz)으로 학습 없이 판별한다.
      팔 부착 암캠(`--pause-on-arm-move`)은 팔이 움직이는 동안 판별을 쉰다.
 - 메인 프로그램용: GET http://<노트북>:8765/cup → {"status": "paper_cup_with_lid", "has_lid": true,
      "confidence": 0.93, "stable": true, "seq": 1, ...}  (평탄 12키, stable = 같은 판별 연속 3회)
      카메라 두 대면 패널을 두 개 띄운다: 캠1 --role cam1 --port 8765, 암캠 --role arm_cam --port 8766 --bank robot_state/memory/arm_bank.npz
 - ③ 행동: `vision.run_dtra_arm` 이 남기는 robot_state/arm_status.json 을 읽어 현재 단계·자세·관절 명령을 보여 준다.
      (팔 포트는 열지 않는다 — 구동 프로그램과 포트를 다투지 않음)
+     이 행동 표시(follow 모드·arm_status.json)는 노트북에서 팔을 직접 움직이던 실험 도구용이다.
+     시연에서는 Pi 팔 시험 패널(arm/arm_ui.py :8001)이 팔을 잡으므로 이 칸은 비어 있어도 된다 (#127).
 """
 from __future__ import annotations
 

@@ -38,7 +38,7 @@ if /i not "%ANS%"=="Y" goto :fail
 echo.
 echo Pi 에 접속합니다 (%PI_USER%@%PI%). 비밀번호를 물으면 Pi 비밀번호를 입력하세요.
 rem restart_ui.sh 는 토크가 켜져 있거나 동작 중이면 다시 켜지 않습니다 (팔이 처지지 않게)
-ssh -o ConnectTimeout=8 %PI_USER%@%PI% "bash ~/arm-test/restart_ui.sh"
+ssh -o ConnectTimeout=8 %PI_USER%@%PI% "bash ~/Recycling_RobotArm/arm/restart_ui.sh"
 if errorlevel 1 (
   echo.
   echo [오류] 다시 켜지 못했습니다. 위 메시지를 확인하세요.

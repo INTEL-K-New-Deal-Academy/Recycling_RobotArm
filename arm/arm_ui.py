@@ -2,14 +2,14 @@
 
 PowerShell 명령 대신 버튼으로 teach.py · run_cup.py 와 같은 일을 한다.
 
-    # Pi 에서 (팀 패널을 끈 뒤 — 팔 포트는 한 프로그램만 연다). 브라우저: http://192.168.0.114:8001
+    # Pi 에서는 arm-ui 서비스로 부팅 때 켜진다 (팔 포트는 한 프로그램만 연다). 브라우저: http://192.168.0.114:8001
     python3 arm_ui.py
     # 노트북에서 실물 없이 화면만 확인
     python arm_ui.py --port fake
 
 - 자세 저장: 토크를 끄고 팔을 손으로 옮긴 뒤 「지금 자세 저장」
 - 그리퍼 버튼: 그리퍼만 토크를 켜서 열기·잡기 (티칭할 때 컵을 쥐어 두기 좋다)
-- 실행: 고른 단계를 이어서 (run_cup.py --step pick,board 와 같다). 끝나면 그 자리에서 잡고 있다
+- 실행: 고른 단계를 이어서 (run_cup.py --step pick,lid 와 같다). 끝나면 그 자리에서 잡고 있다
 - 멈춤: 그 자리에서 멈추고 다음 동작으로 가지 않는다. 토크는 켜 둔 채 (컵을 놓치지 않게)
 - 미세 조정: 토크를 켠 채 관절을 0.5~5° 씩. 팔이 스스로 버티는 상태(실제 동작과 같은 부하)에서 자세를 맞춘다
   토크가 켜져 있으면 「지금 자세 저장」은 모터 목표 위치를 저장한다 — 다시 갈 때 처짐까지 같게 재현된다
@@ -1645,7 +1645,7 @@ ArmUI.cmd = _cmd_with_set_edit
 
 
 # ===== 컵 무게 보정 (추가, 2026-12-09) =====
-# lift_cup 에서 무게를 재고 lift_cup·hook_ready 만 보정한다 (weight_comp.py). 여기는 패널 명령·상태만
+# lift_cup 에서 무게만 재고, 무거운 컵이면 hook_ready 도착 뒤 처진 관절만 맞춘다 (weight_comp.py, 12/9). 여기는 패널 명령·상태만
 from weight_comp import WeightComp
 
 WEIGHT_CMDS = ("weight_calibrate", "weight_try", "weight_feedback", "weight_reset")

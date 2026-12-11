@@ -17,7 +17,7 @@ SO-ARM101(Feetech STS3215) 조립과 동작을 맡습니다.
 home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아래를 잡음) → lift_cup
      → hook_ready → hook_engage → hook_pull → hook_clear
                                         (3D 프린트 걸쇠에 뚜껑 가장자리를 걸고, 내리며 기울여 연다)
-     → 팔캠으로 뚜껑이 열렸는지 확인       (안 열렸으면 걸쇠 단계를 다시, 최대 3회)
+     → CAM 1 보조 구역으로 뚜껑이 열렸는지 확인 (안 열렸으면 걸쇠 단계를 다시, 최대 3회, #134)
      → pour_ready → pour_tilt → pour_ready (가상 거름망 통 위에서 한 번 쏟음 — 뚜껑·빨대·얼음·음료 함께)
      → paper_bin, 그리퍼 열기               (가상 쓰레기통에 빈 컵)
      → home
@@ -38,7 +38,7 @@ home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아�
 2. `hook_engage`: 컵을 살짝 내려 스커트 아래 가장자리를 고리 끝에 얹습니다.
 3. `hook_pull`: 컵을 더 내리면서 고리 반대쪽으로 기울입니다. 병따개처럼 뚜껑이 한쪽부터 벗겨집니다.
 4. `hook_clear`: 컵을 고리에서 뗍니다.
-5. 팔캠으로 뚜껑이 열렸는지 봅니다. 안 열렸으면 1번부터 다시 합니다 (최대 3회).
+5. 사용자 콘솔이 CAM 1 보조 구역(뚜껑 확인 구역)으로 뚜껑이 열렸는지 봅니다. 안 열렸으면 1번부터 다시 합니다 (최대 3회, #134).
 
 고리 설계안은 다음과 같습니다. 정확한 치수는 실제 컵을 재서 정합니다.
 - 고리 끝은 컵 벽 쪽으로 얇아지는 쐐기 모양입니다.
@@ -70,9 +70,9 @@ home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아�
 | `board_pass.py` | 판자 밑 직선 통과 경유점 계산 (IK, 높이·기울기 유지). 12/4부터 안 씀 |
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
-| `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게를 재고 `lift_cup`·`hook_ready` 만 높이 보정. 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
+| `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게만 재고, 무거운 컵이면 `hook_ready` 도착 뒤 처진 관절만 맞춤 (12/9). 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
 | `check_arm.py` | 연결 점검: 모터 6개 응답·각도·전압·온도 읽기, `--move` 로 관절마다 약 5° 움직여 보기 |
-| `data/poses.json` | 저장된 자세 (teach.py 가 만듦). **아직 Git 에 없음** — #37 티칭을 마친 뒤 올립니다 |
+| `data/poses.json` | 저장된 자세 (팔 시험 패널·teach.py 가 만듦). Pi 실측값이라 `.gitignore` 로 뺌 (#122) — 세트는 `data/pose_sets/` |
 | `soarm/`, `model/` | 로봇팔 SDK — 아래 "가져온 코드" 참고 |
 | `tests/` | 가상 팔로 돌리는 시험 |
 
@@ -86,7 +86,7 @@ python run_cup.py --port fake              # 가상 팔로 흐름 확인 (자세
 
 # Pi: 팔 포트는 by-id 경로로 (ttyACM 번호는 꽂는 순서에 따라 바뀜)
 PORT=/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00
-sudo systemctl stop recycle-panel arm-ui  # 팔을 잡은 프로그램을 먼저 끈다 (팔과 벨트는 한 번에 한 프로그램만 잡는다)
+sudo systemctl stop arm-ui                # 팔을 잡은 프로그램을 먼저 끈다 (팔과 벨트는 한 번에 한 프로그램만 잡는다, 팀 패널을 켰다면 recycle-panel 도)
 python check_arm.py --port $PORT          # 모터 6개 응답 확인 (팔이 움직이지 않음)
 python teach.py --port $PORT              # config.yaml 의 자세를 차례로 저장
 python teach.py --port $PORT --list       # 저장 상태 보기
@@ -94,11 +94,11 @@ python run_cup.py --port $PORT --slow                   # 처음엔 느리게
 python run_cup.py --port $PORT --step lid               # 한 단계만 (home, pick, lid, board, pour, drop)
 python run_cup.py --port $PORT --step pick,lid --slow   # 여러 단계를 이어서 (컵을 쥔 채 뚜껑 열기 시험)
 python run_cup.py --port $PORT --count 10               # 10회 연속 (성공률 기록용)
-sudo systemctl start recycle-panel         # 끝나면 팀 패널을 다시 켠다
+sudo systemctl start arm-ui               # 끝나면 팔 시험 패널을 다시 켠다 (팀 패널은 부팅 때 켜지 않음, #127)
 python -m pytest tests -q                  # 시험
 ```
 
-> **팀 패널을 켠 채 `teach.py`·`run_cup.py`·`check_arm.py` 를 실행하지 마세요.** 두 프로그램이 같은 팔 포트를 열면 명령이 섞여 팔이 이상하게 움직입니다. Windows 노트북에 팔을 직접 꽂을 때는 `--port COM4` 같은 이름을 씁니다.
+> **팔 시험 패널(arm-ui)이나 팀 패널을 켠 채 `teach.py`·`run_cup.py`·`check_arm.py` 를 실행하지 마세요.** 두 프로그램이 같은 팔 포트를 열면 명령이 섞여 팔이 이상하게 움직입니다. Windows 노트북에 팔을 직접 꽂을 때는 `--port COM4` 같은 이름을 씁니다.
 > 실물로 처음 돌릴 때는 물로 시험하고, Pi·배선을 거름망 통에서 멀리 두세요 (CLAUDE.md 4.3).
 > `safe_stop` 은 토크를 끄므로 팔이 힘이 빠져 내려옵니다. 대기 자세(home)를 팔이 내려와도 안전한 자세로 저장하세요.
 
@@ -121,7 +121,7 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 
 > Pi 는 저장소 checkout 에서 바로 돕니다 (#122). 코드를 바꿀 때는 Pi 에서 직접 고치지 말고 브랜치·PR 로 올린 뒤 Pi 에서 `git pull` → `./restart_ui.sh` 합니다. 자세·속도·순서 같은 실측값(`data/poses.json`, `data/pose_sets/` 등)은 `.gitignore` 로 빠져 있어 `git pull` 이 덮지 않습니다.
 
-- **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 팀 패널을 다시 켭니다. 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
+- **팔 연결/놓기**: 켜질 때는 팔 포트를 잡지 않습니다. 「팔 연결」을 누르면 팀 패널(`recycle-panel`)을 잠시 멈추고 팔을 잡습니다. 「팔 놓기」를 누르면 토크를 끄고 포트를 놓습니다 (팀 패널은 다시 켜지 않음, #127). 다른 프로그램이 포트를 쓰고 있으면 연결하지 않습니다.
 - **자세 저장(티칭)**: 토크를 끄고 손으로 옮기거나, 리드암 따라하기·관절 미세 조정으로 맞춘 뒤 「지금 자세 저장」. 토크가 켜져 있으면 모터 목표 위치를 저장해서, 다시 갈 때 처짐까지 같게 재현됩니다.
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **세트 자세 관절각 고치기** (#130): 고른 세트의 자세마다 관절 각도를 직접 고쳐 새 이름(또는 덮어쓰기, 이전 파일은 `.bak-edit-…`)으로 저장합니다. 지금 동작에 쓰려면 저장한 세트를 「불러오기」 합니다. 「새시도4_2단계_후크_개선_」 세트는 덮어쓰지 않습니다.

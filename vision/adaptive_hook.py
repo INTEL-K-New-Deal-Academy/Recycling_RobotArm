@@ -13,6 +13,9 @@
        - 성공(`has_lid == False`): 이번 `(w, Δθ)`를 RLS 메모리에 강화 저장 → 바로 `pour → drop → home`.
        - 실패(`has_lid == True`): `board_bypass`로 판자를 피해 복귀 후 탐색 스케줄(`+2°, -2°, +4°`)로
          최대 3회 시행착오 재시도 → 성공한 `(w, Δθ)`를 RLS에 즉시 학습해 다음부터 첫 시도 성공!
+  ※ 2·3번의 판자(`pass_board`·`board_bypass`) 흐름은 12/4에 판자를 쓰지 않기로 하면서(#96·#98) 시연에서 쓰지 않는다.
+     지금 Pi 팔 경로에서는 무게 보정 부분(`AdaptiveHookConfig`, `WeightCompRLS`, `measure_cup_weight`,
+     `compute_joint_lift_deltas`)만 `arm/weight_comp.py`가 가져다 쓴다 (#131). 나머지는 노트북 단독 실험용이다.
 
 실행 예시:
   python -m vision.adaptive_hook --port fake                        # 가상 팔로 무거운 컵 시행착오 학습 검증

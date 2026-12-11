@@ -4,7 +4,7 @@
     python run_cup.py --port fake        # 가상 팔로 흐름만 확인
     python run_cup.py --port COM4 --slow # 처음 시험할 때: 모든 동작을 느리게
     python run_cup.py --step pour        # 한 단계만 (home, pick, lid, board, pour, drop)
-    python run_cup.py --step pick,board  # 여러 단계를 이어서 (컵을 쥔 채로 다음 단계, #73)
+    python run_cup.py --step pick,lid    # 여러 단계를 이어서 (컵을 쥔 채로 다음 단계, #73)
 
 config.yaml board.enabled 가 false 면 all 은 판자 통과를 건너뛴다. --step board 로 직접 고르면 시험용으로 실행한다.
     python run_cup.py --count 3          # 컵 3개 연속 (Enter 를 눌러 다음 컵)
@@ -40,7 +40,7 @@ STEP_POSES = {
     "all": None,                      # 위 단계 전부
 }
 # config.yaml 에는 있지만 아직 어느 단계도 쓰지 않는 (제안) 자세 — 실기 실행 전에 저장돼 있지 않아도 된다
-UNUSED_POSES = ["look_cup", "check_lid", "board_bypass"]
+UNUSED_POSES = ["check_lid", "board_bypass"]
 
 
 def parse_steps(text: str) -> list[str]:

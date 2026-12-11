@@ -5,6 +5,9 @@
   - 암캠 (`GET /cup`, 12키): 초근접 손목 카메라로 **컵 존재 유무(파지 성공 vs 빈손)** 전용 판별
   - CAM 1 보조 ROI (`GET /check-lid`): 걸쇠 해제 후 **뚜껑 닫힘 vs 해제됨** 전용 판별 (초근접 암캠 FoV 한계 해결)
 
+※ 지금은 시연 흐름에 연결되어 있지 않다. 사용자 콘솔은 `vision.cam_panel.Panel`을 같은 프로세스에서 띄워 쓰고,
+  Pi 팔 시험 패널(`arm/arm_ui.py`)은 CAM 1 `GET /cup`을 직접 읽는다. 아래는 연동할 때의 사용 예다.
+
 메인 콘솔(C) · 제어(A) 연동 예:
     from vision.dual_vision import DualVisionClient
 
