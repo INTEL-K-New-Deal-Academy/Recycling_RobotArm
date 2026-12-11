@@ -1,12 +1,13 @@
 """노트북(제어 PC) ↔ Raspberry Pi HTTP 통신 약속과 클라이언트 (이슈 #43).
 
-Pi 에서 실행 중인 패널(panel/panel.py)의 /api/* 를 그대로 약속으로 쓴다.
-다른 폴더의 코드는 주소·명령 이름을 문자열로 직접 쓰지 말고 이 파일의 PiClient 를 쓴다.
+Pi 에서 팔·벨트를 잡는 프로그램은 팔 시험 패널(arm/arm_ui.py, :8001) — 시연에서는 이쪽에 ArmTestClient 로 명령한다 (#108·#127).
+팀 패널(panel/panel.py, :8000)은 점검용이라 필요할 때만 손으로 켠다. PiClient 는 그 팀 패널의 상태·벨트만 다룬다.
+다른 폴더의 코드는 주소·명령 이름을 문자열로 직접 쓰지 말고 이 파일의 클라이언트를 쓴다.
 약속을 바꿔야 하면 "팀 합의 필요"로 C 에게 알린다.
 
 통신은 HTTP 로 정했다 (2026-12-01, ROS 2 는 쓰지 않음).
 
-연결 확인 (저장소 루트에서):
+팀 패널 연결 확인 (저장소 루트에서, Pi 에서 팀 패널이 켜져 있어야 함):
     python -m interfaces.pi_http                 # 상태만 읽기 (아무것도 움직이지 않음)
     python -m interfaces.pi_http --belt-test 1   # 벨트 1초 켰다 끄기
     python -m interfaces.pi_http --host 192.168.0.114
@@ -31,10 +32,7 @@ TIMEOUT_SEC = 3.0
 STATUS = "/api/status"          # → {"belt": {"on", "since", "fake"}, "arm": {"connected", "joints", ...}, "pi", "sim", "log", "now"}
 # POST (본문 JSON) → 성공 200 {"ok": true, "msg"}, 실패 400 {"ok": false, "msg"}
 BELT = "/api/belt"              # {"on": true|false}
-STOP = "/api/stop"              # {}  팔을 그 자리에서 멈춤 (진행 중 시뮬레이션도 중지)
-TORQUE = "/api/torque"          # {"on": true|false, "joint": 1~6 | "all"}
-RECONNECT = "/api/reconnect"    # {}  팔 다시 연결
-SIM = "/api/sim"                # {"action": "step"|"reset"|"cancel", "dir": 1|-1, "speed": 60|200}
+# 팀 패널의 팔 명령(/api/stop·torque·reconnect·sim)은 팀 패널 화면에서만 쓴다 — interfaces/README.md 표 참고
 
 
 class PiError(RuntimeError):
@@ -42,6 +40,8 @@ class PiError(RuntimeError):
 
 
 class PiClient:
+    """팀 패널(:8000) 클라이언트 — 상태 읽기와 벨트만 (점검용, vision/adaptive_hook 실험 루프·아래 연결 확인 CLI 가 쓴다)"""
+
     def __init__(self, host: str = PI_HOST, port: int = PI_PORT, timeout: float = TIMEOUT_SEC):
         self.base = f"http://{host}:{port}"
         self.timeout = timeout
@@ -72,26 +72,6 @@ class PiClient:
 
     def belt_off(self) -> str:
         return self._call(BELT, {"on": False})["msg"]
-
-    # 팔
-    def arm_stop(self) -> str:
-        return self._call(STOP, {})["msg"]
-
-    def torque(self, on: bool, joint: int | str = "all") -> str:
-        return self._call(TORQUE, {"on": on, "joint": joint})["msg"]
-
-    def reconnect_arm(self) -> str:
-        return self._call(RECONNECT, {})["msg"]
-
-    # 전체 흐름 시뮬레이션 (panel/sim_sequence.json 의 자세를 한 단계씩)
-    def sim_step(self, direction: int = 1, speed: int = 60) -> str:
-        return self._call(SIM, {"action": "step", "dir": direction, "speed": speed})["msg"]
-
-    def sim_reset(self) -> str:
-        return self._call(SIM, {"action": "reset"})["msg"]
-
-    def sim_cancel(self) -> str:
-        return self._call(SIM, {"action": "cancel"})["msg"]
 
 
 # ── 팔 시험 패널 (arm/arm_ui.py, Pi :8001) ─────────────────────────────

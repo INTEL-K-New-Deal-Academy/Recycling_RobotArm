@@ -3,10 +3,9 @@
     python run_cup.py                    # config.yaml 의 port 로 컵 1개 처리
     python run_cup.py --port fake        # 가상 팔로 흐름만 확인
     python run_cup.py --port COM4 --slow # 처음 시험할 때: 모든 동작을 느리게
-    python run_cup.py --step pour        # 한 단계만 (home, pick, lid, board, pour, drop)
-    python run_cup.py --step pick,board  # 여러 단계를 이어서 (컵을 쥔 채로 다음 단계, #73)
+    python run_cup.py --step pour        # 한 단계만 (home, pick, lid, pour, drop)
+    python run_cup.py --step pick,lid    # 여러 단계를 이어서 (컵을 쥔 채로 다음 단계, #73)
 
-config.yaml board.enabled 가 false 면 all 은 판자 통과를 건너뛴다. --step board 로 직접 고르면 시험용으로 실행한다.
     python run_cup.py --count 3          # 컵 3개 연속 (Enter 를 눌러 다음 컵)
 """
 from __future__ import annotations
@@ -22,7 +21,6 @@ STEPS = {
     "home": CupArm.home,
     "pick": CupArm.pick_cup,
     "lid": CupArm.remove_lid,
-    "board": CupArm.pass_board,
     "pour": CupArm.pour,
     "drop": CupArm.drop_cup,
     "all": CupArm.process_cup,
@@ -32,19 +30,18 @@ STEPS = {
 # home 은 멈출 때(safe_stop) 항상 쓰므로 늘 필요하다
 STEP_POSES = {
     "home": ["home"],
-    "pick": ["approach_cup", "grip_cup", "lift_cup"],
+    "pick": ["approach_cup", "approach_grip", "grip_cup", "lift_cup"],
     "lid": ["hook_ready", "hook_engage", "hook_pull", "hook_clear"],
-    "board": ["board_start", "board_end"],
-    "pour": ["pour_ready", "pour_tilt"],
-    "drop": ["paper_bin"],
+    "pour": ["pour_pre_ready", "pour_ready", "pour_tilt"],
+    "drop": ["paper_bin", "cup_drop", "come_back_home"],
     "all": None,                      # 위 단계 전부
 }
-# config.yaml 에는 있지만 아직 어느 단계도 쓰지 않는 (제안) 자세 — 실기 실행 전에 저장돼 있지 않아도 된다
-UNUSED_POSES = ["look_cup", "check_lid", "board_bypass"]
+# 위 기본 순서는 Pi 팔 시험 패널에서 쓰는 순서(data/step_sequence.json, 12/11 확인)와 같게 둔다.
+# 팔 시험 패널은 화면에서 바꾼 순서를 따로 저장해 쓰고, 이 값은 그 파일이 없을 때의 기본값이다
 
 
 def parse_steps(text: str) -> list[str]:
-    """'pick,board' → ['pick', 'board']. 단계 사이에는 대기 자세로 돌아가지 않고 그대로 이어간다"""
+    """'pick,lid' → ['pick', 'lid']. 단계 사이에는 대기 자세로 돌아가지 않고 그대로 이어간다"""
     steps = [s.strip() for s in text.split(",") if s.strip()]
     bad = [s for s in steps if s not in STEPS]
     if not steps or bad:
@@ -55,10 +52,10 @@ def parse_steps(text: str) -> list[str]:
     return steps
 
 
-def needed_poses(steps: list[str], use_board: bool = True) -> list[str]:
-    """고른 단계에 필요한 자세 key. use_board=False 면 all 에서 판자 자세는 빼고 본다"""
+def needed_poses(steps: list[str]) -> list[str]:
+    """고른 단계에 필요한 자세 key"""
     if "all" in steps:
-        steps = [s for s in STEPS if s != "all" and (use_board or s != "board")]
+        steps = [s for s in STEPS if s != "all"]
     keys = ["home"]
     for s in steps:
         keys += [k for k in STEP_POSES[s] if k not in keys]
@@ -70,7 +67,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", help='포트 (기본: config.yaml). "fake" = 가상 팔')
     ap.add_argument("--slow", action="store_true", help="처음 시험하는 동작: 모두 느리게")
     ap.add_argument("--step", type=parse_steps, default=["all"],
-                    help=f"실행할 단계. 쉼표로 이어서 여러 개 (예: pick,board). {', '.join(STEPS)} (기본: all)")
+                    help=f"실행할 단계. 쉼표로 이어서 여러 개 (예: pick,lid). {', '.join(STEPS)} (기본: all)")
     ap.add_argument("--count", type=int, default=1, help="반복 횟수 (기본 1)")
     args = ap.parse_args(argv)
 
@@ -82,7 +79,7 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     arm = CupArm.from_config(args.port, slow=args.slow)
-    missing = arm.missing_poses(needed_poses(args.step, use_board=arm.use_board))
+    missing = arm.missing_poses(needed_poses(args.step))
     if missing and not arm.is_fake:
         log.error("아직 저장하지 않은 자세가 있습니다: %s  →  python teach.py 로 먼저 저장하세요", missing)
         arm.bot.torque(False)

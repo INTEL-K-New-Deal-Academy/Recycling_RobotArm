@@ -1,17 +1,13 @@
-"""판자 밑 직선 통과 경로 (#60).
+"""서보 원시값 ↔ URDF 관절 각도 변환과 손끝 위치·기울기 IK (역기구학).
 
-시작·끝 자세만 티칭해서 가면 관절이 따로따로 움직여 중간에 컵 높이가 출렁인다.
-그래서 두 자세 사이를 짧은 간격의 경유점으로 나누고, 각 경유점을 IK(역기구학)로 풀어
-**손끝이 직선 위에 있고 컵 기울기(손끝 방향의 위아래 각도)가 시작 자세와 같도록** 한다.
-
-    from board_pass import straight_waypoints
-    path = straight_waypoints(start_positions, end_positions, step_m=0.01)
-    # → [{1: 2010, 2: 1500, ...}, ...]  서보 원시값. 마지막은 끝 자세
+처음에는 판자 밑 직선 통과(#60)의 경유점 계산용으로 만들었다. 판자는 12/4부터 쓰지 않아 12/11 경로 계산은 지웠고(#157),
+컵 위치 보정(#111, arm/pick_offset.py)이 아래 변환·IK 함수를 가져다 쓰므로 이 부분만 남긴다.
+파일 이름은 그 코드가 import 하고 있어 그대로 둔다.
 
 각도 기준이 두 가지라 바꿔 가며 쓴다.
 - 서보 원시값 0~4095 (Robot.positions(), poses.json)
 - URDF 관절 각도 (soarm.kinematics 의 fk·IK). Robot.joint_radians() 와 같은 식으로 바꾼다
-TODO: 실기 확인 필요 — 관절 부호·0점이 URDF 와 맞는지 아직 재지 않았다. 처음엔 --slow 로, 손을 팔 옆에 두고 시험한다.
+TODO: 실기 확인 필요 — 관절 부호·0점이 URDF 와 맞는지 아직 재지 않았다.
 """
 from __future__ import annotations
 
@@ -22,12 +18,8 @@ import numpy as np
 from soarm.driver_sdk import JOINT_LIMITS, POS_CENTER, position_from_fraction, window_fraction
 from soarm.kinematics import LIMITS_DEG, fk, frames
 
-ARM_JOINTS = (1, 2, 3, 4, 5)       # 서보 id. 그리퍼(6)는 경로에서 건드리지 않는다
-MAX_JOINT_STEP_DEG = 15.0           # 경유점 사이에 관절이 이보다 많이 돌면 IK 가 이상한 해로 튄 것
-
-
-class PathError(RuntimeError):
-    """직선 경로를 만들 수 없음 (닿지 않거나, 관절이 크게 튐). 팔은 움직이지 않은 상태"""
+ARM_JOINTS = (1, 2, 3, 4, 5)       # 서보 id. 그리퍼(6)는 건드리지 않는다
+MAX_JOINT_STEP_DEG = 15.0           # IK 한 번에 관절이 이보다 많이 돌면 이상한 해로 튄 것 (pick_offset 이 쓴다)
 
 
 # ── 각도 변환 ────────────────────────────────────────────────────────────
@@ -91,30 +83,3 @@ def _solve(target, pitch, q0, iters=200, tol=1e-4, w_pitch=0.05, damping=0.01):
         q = np.clip(q, LIMITS_DEG[:, 0], LIMITS_DEG[:, 1])
     e = err(q)
     return q if np.linalg.norm(e[:3]) < 1e-3 and abs(e[3]) < 1e-3 else None
-
-
-def straight_waypoints(start: dict, end: dict, step_m: float = 0.01) -> list[dict[int, int]]:
-    """시작 자세 → 끝 자세를 손끝 직선 + 일정한 기울기로 잇는 경유점 (서보 원시값 목록, 마지막 = 끝 자세).
-
-    start, end: 서보 원시값 {id: 0~4095} (poses.json 의 자세)
-    못 만들면 PathError — 팔을 움직이기 전에 경로 전체를 먼저 계산한다.
-    """
-    q_start, q_end = servo_to_urdf_deg(start), servo_to_urdf_deg(end)
-    p0, p1 = fk(q_start), fk(q_end)
-    pitch = tool_pitch(q_start)
-    n = max(1, math.ceil(np.linalg.norm(p1 - p0) / step_m))
-
-    path, q = [], q_start
-    for i in range(1, n + 1):
-        target = p0 + (p1 - p0) * i / n
-        q_next = _solve(target, pitch, q)
-        if q_next is None:
-            raise PathError(f"경유점 {i}/{n} ({np.round(target, 3)} m) 에 손끝이 닿지 않습니다")
-        jump = float(np.max(np.abs(q_next - q)))
-        if jump > MAX_JOINT_STEP_DEG:
-            raise PathError(f"경유점 {i}/{n} 에서 관절이 {jump:.0f}° 튑니다 (IK 해가 바뀜)")
-        q_next[4] = q_start[4]                      # 손목 회전은 시작 자세 그대로
-        path.append(urdf_deg_to_servo(q_next))
-        q = q_next
-    path[-1] = {sid: end[sid] for sid in ARM_JOINTS}   # 끝은 티칭한 자세 그대로
-    return path

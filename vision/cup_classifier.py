@@ -14,7 +14,9 @@
   4. 몇 장의 예시만으로 슬롯을 등록(`enroll_class`, No-Encroachment 키 정제 + `<=96` 대표 벡터)하고,
      별도 `.npz` 파일(`vision/weights/dtra_stage0_cup_bank.npz` 등)로 저장·복원한다.
      기존 `vision/weights/dtra_bank.npz`는 절대 건드리지 않는다.
-  5. 선택 스위치(`enable_resnet_fallback=True`)를 켜면 마진이 아주 낮을 때만 ONNX 보조 라우터에 위임한다.
+  5. 배경 없이 판별하는 기본 경로(`predict_bg_free`, 사용자 콘솔·카메라 패널의 `bg_free=True`)는
+     `vision/cup_manifold.py`의 140D VB6+Global 매니폴드(PCA 잔차로 컵 찾기·OOD) + 닫힌해 Ridge 판별을 먼저 쓴다
+     (#137, `enable_manifold_bg_free`). 매니폴드가 준비되지 않았을 때만 위 3번의 슬롯 공명 판별로 넘어간다.
 
 런타임 의존성: NumPy + OpenCV (+ 선택 ONNX Runtime). PyTorch(`torch`)를 전혀 임포트하지 않는다.
 """
@@ -100,7 +102,6 @@ class CupClassifierConfig:
     max_negative_exemplars: int = 48  # 오답 정예 보초(Bounded Coreset) 상한: 96+장 포화·보로노이 침범 원천 방지
     neg_encroachment_ceiling: float = 0.90  # 오답 입장 심사(No-Encroachment Gate): 등록 컵과 이 이상 닮은 오염 샷은 저장 거부
     neg_dedup_cos: float = 0.96  # 오답 온라인 중복 억제 임계값 (동일 각도 연사 시 병합)
-    self_mask_dilate_px: int = 2
     bg_alpha: float = 0.05
     fg_dilate_px: int = 3
     enable_bg_free_resonance: bool = True  # 배경 차분 없이 Stage 0 적분 영상 + 국소 테두리 링(Center-Surround)으로 컵 직접 공명 탐지
@@ -114,8 +115,6 @@ class CupClassifierConfig:
     bg_free_ring_contrast_min: float = 0.14  # 국소 테두리 링 대비 최소 전경 대비(빈 배경·대형 물체 부분 크롭 차단)
     enable_manifold_bg_free: bool = True  # 본질 단순화: 140D VB6+Global 단일 매니폴드 PCA 잔차 + 닫힌해 Ridge 엔진 사용
     manifold_ood_resid_thresh: float = 0.250  # 단일 컵 매니폴드 직교 PCA 잔차 OOD 상한 (0.25 미만 = 등록 컵)
-    enable_resnet_fallback: bool = False
-    fallback_margin_threshold: float = 0.025
 
 
 def _l2_normalize_np(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
@@ -608,8 +607,6 @@ class Stage0CupClassifier:
         self,
         cfg: Optional[CupClassifierConfig] = None,
         stage0_onnx_path: Optional[str | Path] = _DEFAULT_STAGE0_ONNX,
-        fallback_onnx_path: Optional[str | Path] = None,
-        fallback_bank_path: Optional[str | Path] = None,
     ) -> None:
         self.cfg = cfg or CupClassifierConfig()
         self.ort_session = None
@@ -653,8 +650,6 @@ class Stage0CupClassifier:
         self.bg_t1_floor_top: Optional[np.ndarray] = None
         self.bg_t3_floor_top: Optional[np.ndarray] = None
         self.bg_rgb_std_top: Optional[np.ndarray] = None
-        self.bg_mask_side: Optional[np.ndarray] = None
-        self.bg_mask_top: Optional[np.ndarray] = None
         # 다중 배경 메모리(Multi-Mode Background Bank): 조명·그림자·보드 변화가 다른 빈 화면을 최대 8개 동시 기억
         self.bg_modes_side: List[Tuple[np.ndarray, np.ndarray]] = []  # [(bg_rgb128_f32, bg_e64_f32), ...]
         self.max_bg_modes: int = 8
@@ -675,25 +670,10 @@ class Stage0CupClassifier:
         self.max_enrolled_width_side: float = 0.0
         self.max_enrolled_area_top: float = 0.0
 
-        # 에피소드 추적 버퍼 (episode_snap_back 시 exact 0.0000 초기화)
-        self.episodic_trace: np.ndarray = np.zeros(0, dtype=np.float32)
-        self.prev_selected: Optional[int] = None
         self.last_debug: Dict[str, Any] = {}
         self.last_stage0_e: Optional[np.ndarray] = None
         # 140D VB6+Global 단일 매니폴드 PCA 잔차 + 닫힌해 균형 Ridge 배경 무관 공명 엔진
         self.manifold = ManifoldRidgeEngine(ood_resid_thresh=self.cfg.manifold_ood_resid_thresh)
-
-        # 선택적 ResNet ONNX 보조 라우터 (기본 비활성)
-        self._fallback_router: Any = None
-        if self.cfg.enable_resnet_fallback and fallback_onnx_path is not None and Path(fallback_onnx_path).exists():
-            from vision.dtra_adapter import DTRAVisionRouter
-
-            self._fallback_router = DTRAVisionRouter(
-                pretrained_backbone=False,
-                onnx_path=fallback_onnx_path,
-            )
-            if fallback_bank_path is not None and Path(fallback_bank_path).exists():
-                self._fallback_router.load_bank(fallback_bank_path)
 
     # ------------------------------------------------------------------
     # Stage 0 실행 및 전경 추출
@@ -750,8 +730,6 @@ class Stage0CupClassifier:
         self,
         empty_side_rgb: Union[np.ndarray, Sequence[np.ndarray]],
         empty_top_rgb: Optional[Union[np.ndarray, Sequence[np.ndarray]]] = None,
-        self_mask_side: Optional[np.ndarray] = None,
-        self_mask_top: Optional[np.ndarray] = None,
     ) -> None:
         """빈 벨트 기준 화면(1장 또는 다중 프레임)과 픽셀별 평소 흔들림 분산을 저장한다."""
         side_list = self._normalize_frame_burst(empty_side_rgb)
@@ -856,8 +834,6 @@ class Stage0CupClassifier:
                 ).astype(np.float32)
                 self.bg_rgb_std_top = np.maximum(dt_arr.std(axis=0), 1.5).astype(np.float32)
 
-        self.bg_mask_side = None if self_mask_side is None else self._prep_mask64(self_mask_side)
-        self.bg_mask_top = None if self_mask_top is None else self._prep_mask64(self_mask_top)
         self.bg_modes_side = [(self.bg_side.copy(), self.bg_e_side.copy())]
 
     def add_background_mode(self, empty_side_rgb: Union[np.ndarray, Sequence[np.ndarray]]) -> int:
@@ -877,26 +853,6 @@ class Stage0CupClassifier:
             # 기본 기준(0번)은 유지하고 가장 오래된 추가 모드를 교체
             self.bg_modes_side = [self.bg_modes_side[0]] + self.bg_modes_side[-(self.max_bg_modes - 1) :]
         return len(self.bg_modes_side)
-
-    def _prep_mask64(self, mask: np.ndarray) -> np.ndarray:
-        m = mask.astype(np.uint8)
-        if m.shape != (64, 64):
-            m = cv2.resize(m, (64, 64), interpolation=cv2.INTER_NEAREST)
-        return m.astype(bool)
-
-    def _changed_arm_excl64(
-        self,
-        mask: Optional[np.ndarray],
-        bg_mask64: Optional[np.ndarray],
-    ) -> np.ndarray:
-        if mask is None:
-            return np.zeros((64, 64), dtype=bool)
-        m64 = self._prep_mask64(mask)
-        changed = m64 if bg_mask64 is None else (m64 ^ bg_mask64)
-        if not changed.any():
-            return np.zeros((64, 64), dtype=bool)
-        k = 2 * max(1, self.cfg.self_mask_dilate_px // 2) + 1
-        return cv2.dilate(changed.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
 
     def _shift_invariant_transient(
         self,
@@ -1362,8 +1318,6 @@ class Stage0CupClassifier:
         self,
         frame_side_rgb: np.ndarray,
         frame_top_rgb: Optional[np.ndarray] = None,
-        self_mask_side: Optional[np.ndarray] = None,
-        self_mask_top: Optional[np.ndarray] = None,
         update_background: bool = False,
     ) -> Dict[str, Any]:
         """단일/이중 카메라 화면에서 Stage 0 공간 격자 + 실루엣 + 투명도·뚜껑 308차원 특징 벡터를 뽑는다.
@@ -1416,7 +1370,7 @@ class Stage0CupClassifier:
         t128 = None if (t128_raw is None or self.bg_top is None) else _align_input_to_bg(t128_raw, self.bg_top)
 
         e_side, e_top, t_side, t_top = self._run_stage0_pair(s128, t128, self.bg_e_side, self.bg_e_top)
-        excl_side = self._changed_arm_excl64(self_mask_side, self.bg_mask_side)
+        excl_side = np.zeros((64, 64), dtype=bool)
         obj_s, box_s, center_xy, area_s = self._extract_blob64(
             s128,
             self.bg_side,
@@ -1443,7 +1397,6 @@ class Stage0CupClassifier:
         obj_t_mask = np.zeros((64, 64), dtype=bool)
         top_quiet = False
         if t128 is not None and self.bg_top is not None:
-            excl_top = self._changed_arm_excl64(self_mask_top, self.bg_mask_top)
             obj_t_mask, box_t, _, area_t = self._extract_blob64(
                 t128,
                 self.bg_top,
@@ -1835,7 +1788,6 @@ class Stage0CupClassifier:
                 replace=bool(replace),
             )
 
-        self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
         return {
             "label": label,
             "num_samples": stored_count,
@@ -1923,7 +1875,6 @@ class Stage0CupClassifier:
         self,
         desc: Dict[str, Any],
         t0: float,
-        frame_side_rgb: Optional[np.ndarray] = None,
         update_debug: bool = True,
     ) -> CupClassification:
         """단일 물체 특징 딕셔너리에 대해 물리 포락선·광택·이중 서브스페이스 ART 경계도 OOD 판별을 수행한다."""
@@ -2170,38 +2121,6 @@ class Stage0CupClassifier:
         if update_debug and head_dbg is not None:
             self.last_debug["lid_head_scores"] = head_dbg
 
-        used_fallback = False
-        if (
-            frame_side_rgb is not None
-            and self.cfg.enable_resnet_fallback
-            and self._fallback_router is not None
-            and margin < self.cfg.fallback_margin_threshold
-        ):
-            fb_bgr = cv2.cvtColor(frame_side_rgb, cv2.COLOR_RGB2BGR)
-            fb_pred = self._fallback_router.predict(fb_bgr)
-            used_fallback = True
-            if not fb_pred.is_cup:
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                return CupClassification(
-                    status="OTHER_TRASH",
-                    cup_type="OTHER_TRASH",
-                    is_cup=False,
-                    is_transparent=False,
-                    has_lid=None,
-                    confidence=fb_pred.confidence,
-                    u_geom=fb_pred.u_geom,
-                    margin=fb_pred.margin,
-                    center_xy=desc["center_xy"],
-                    bbox=desc["bbox128"],
-                    latency_ms=latency_ms,
-                    backend=f"{self.backend}+resnet_fallback",
-                    used_fallback=True,
-                )
-
-        if len(self.episodic_trace) == len(self.class_names):
-            self.episodic_trace[top1_idx] = 1.0
-        self.prev_selected = top1_idx
-
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return CupClassification(
             status=selected_label,
@@ -2216,7 +2135,7 @@ class Stage0CupClassifier:
             bbox=desc["bbox128"],
             latency_ms=latency_ms,
             backend=self.backend,
-            used_fallback=used_fallback,
+            used_fallback=False,
         )
 
     # ------------------------------------------------------------------
@@ -2768,10 +2687,6 @@ class Stage0CupClassifier:
         if update_debug and head_dbg is not None:
             self.last_debug["lid_head_scores"] = head_dbg
 
-        if len(self.episodic_trace) == len(self.class_names):
-            self.episodic_trace[top1_idx] = 1.0
-        self.prev_selected = top1_idx
-
         return CupClassification(
             status=selected_label,
             cup_type=str(meta["cup_type"]),
@@ -2827,11 +2742,6 @@ class Stage0CupClassifier:
                         used_fallback=False,
                     )
                 )
-            if out_m and out_m[0].status in self.class_names:
-                top1_idx = self.class_names.index(out_m[0].status)
-                if len(self.episodic_trace) == len(self.class_names):
-                    self.episodic_trace[top1_idx] = 1.0
-                self.prev_selected = top1_idx
             return out_m
 
         hits = self._scan_resonance_candidates(e_side, max_candidates=max(4, max_objects + 1))
@@ -2956,8 +2866,6 @@ class Stage0CupClassifier:
         self,
         frame_side_rgb: np.ndarray,
         frame_top_rgb: Optional[np.ndarray] = None,
-        self_mask_side: Optional[np.ndarray] = None,
-        self_mask_top: Optional[np.ndarray] = None,
         update_background: bool = False,
     ) -> CupClassification:
         """컵 종류(`paper_cup` vs `clear_pet`), 뚜껑 유무, 비컵/OOD(`OTHER_TRASH`), 빈 벨트(`EMPTY`)를 판별한다."""
@@ -2971,11 +2879,9 @@ class Stage0CupClassifier:
         desc = self.extract_descriptor(
             frame_side_rgb=frame_side_rgb,
             frame_top_rgb=frame_top_rgb,
-            self_mask_side=self_mask_side,
-            self_mask_top=self_mask_top,
             update_background=update_background,
         )
-        pred = self._classify_descriptor(desc, t0=t0, frame_side_rgb=frame_side_rgb, update_debug=True)
+        pred = self._classify_descriptor(desc, t0=t0, update_debug=True)
         # Option B 하이브리드 구제:
         # 배경 차분이 (a) 아무것도 못 찾았거나(EMPTY), (b) 프레임 외곽 테두리까지 변해
         # 배경 자체의 교체·이동(bg_border_drifted)이 감지되었을 때만 배경 무관 공명으로 컵을 구제한다.
@@ -3091,7 +2997,6 @@ class Stage0CupClassifier:
     def predict_multi(
         self,
         frame_side_rgb: np.ndarray,
-        self_mask_side: Optional[np.ndarray] = None,
         update_background: bool = False,
         max_objects: int = 5,
         ior_iou_thresh: float = 0.35,
@@ -3111,7 +3016,7 @@ class Stage0CupClassifier:
         s128_raw = self._prep_rgb128(frame_side_rgb)
         s128 = _align_input_to_bg(s128_raw, self.bg_side)
         e_side, _, t_side, _ = self._run_stage0_pair(s128, None, self.bg_e_side, None)
-        excl_side = self._changed_arm_excl64(self_mask_side, self.bg_mask_side)
+        excl_side = np.zeros((64, 64), dtype=bool)
         blobs, t_mag = self._extract_blobs_multi64(
             s128,
             self.bg_side,
@@ -3146,7 +3051,7 @@ class Stage0CupClassifier:
                 center_xy=center_xy,
                 area_s=area_s,
             )
-            pred = self._classify_descriptor(desc, t0=t0, frame_side_rgb=frame_side_rgb, update_debug=(idx_b == 0))
+            pred = self._classify_descriptor(desc, t0=t0, update_debug=(idx_b == 0))
             if pred.status == "EMPTY":
                 continue
 
@@ -3172,7 +3077,7 @@ class Stage0CupClassifier:
                         center_xy=scxy,
                         area_s=sarea,
                     )
-                    sp = self._classify_descriptor(sdesc, t0=t0, frame_side_rgb=None, update_debug=False)
+                    sp = self._classify_descriptor(sdesc, t0=t0, update_debug=False)
                     if sp.status != "EMPTY":
                         sub_preds.append(sp)
                 if any(sp.is_cup for sp in sub_preds):
@@ -3250,14 +3155,6 @@ class Stage0CupClassifier:
             k.latency_ms = total_ms
         return kept
 
-    def episode_snap_back(self) -> float:
-        """에피소드 종료 시 임시 추적 상태를 exact 0.0000으로 초기화한다."""
-        self.episodic_trace.fill(0.0)
-        self.prev_selected = None
-        if len(self.episodic_trace) == 0:
-            return 0.0
-        return float(np.max(np.abs(self.episodic_trace)))
-
     def save_bank(self, path: str | Path) -> Path:
         """등록된 Stage 0 컵 슬롯 뱅크를 새 `.npz` 파일로 저장한다 (`allow_pickle=False` 호환)."""
         if not self.keys:
@@ -3321,7 +3218,8 @@ class Stage0CupClassifier:
         if file_ver != _FEATURE_VERSION or keys_arr.ndim != 2 or int(keys_arr.shape[1]) != _FEATURE_DIM:
             raise ValueError(
                 f"호환되지 않는 구형 뱅크 파일입니다 (기대 v{_FEATURE_VERSION}/{_FEATURE_DIM}D, 파일 v{file_ver}/{keys_arr.shape}). "
-                "vision/enroll_cups.py로 컵을 새로 등록해 주세요."
+                "카메라 패널의 1클릭 등록 버튼이나 사용자 콘솔의 컵 등록으로 컵을 새로 등록해 주세요 "
+                "(터미널에서는 vision/enroll_cups.py)."
             )
         self.class_names = list(meta["class_names"])
         self.class_meta = dict(meta["class_meta"])
@@ -3364,8 +3262,6 @@ class Stage0CupClassifier:
                 rc += length
         else:
             self.rect_queries = [_l2_normalize_np(vq[:, :260], axis=-1) for vq in self.val_queries]
-        self.episodic_trace = np.zeros(len(self.class_names), dtype=np.float32)
-        self.prev_selected = None
         self.manifold = ManifoldRidgeEngine(ood_resid_thresh=self.cfg.manifold_ood_resid_thresh)
         self.manifold.load_npz_dict(data)
 

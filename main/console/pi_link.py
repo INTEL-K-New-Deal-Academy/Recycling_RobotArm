@@ -18,14 +18,14 @@ from interfaces.pi_http import ArmTestClient, PiError  # noqa: F401 — PiError 
 # 화면에 보일 자세 이름 (표시용. 자세 값은 팔 시험 패널에 있다). 모르는 자세는 key 그대로 보인다
 POSE_KO = {
     "home": "대기 자세로",
-    "approach_cup": "컵 쪽으로 다가가기", "grip_cup": "컵 잡기", "lift_cup": "컵 들어올리기",
+    "approach_cup": "컵 쪽으로 다가가기", "approach_grip": "컵 잡기 직전 위치로", "grip_cup": "컵 잡기",
+    "lift_cup": "컵 들어올리기",
     "hook_ready": "걸쇠 앞으로", "hook_engage": "걸쇠에 뚜껑 걸기", "hook_pull": "뚜껑 당겨 열기",
     "hook_clear": "걸쇠에서 빠지기",
-    "board_start": "판자 앞으로", "board_end": "판자 밑 통과",
-    "pour_ready": "거름망 통 위로", "pour_tilt": "컵 기울여 쏟기",
-    "paper_bin": "쓰레기통에 컵 놓기",
+    "pour_pre_ready": "거름망 통 쪽으로", "pour_ready": "거름망 통 위로", "pour_tilt": "컵 기울여 쏟기",
+    "paper_bin": "쓰레기통에 컵 놓기", "cup_drop": "컵 놓고 빠지기", "come_back_home": "대기 자세로 돌아오기",
 }
-STEP_KO = {"home": "대기 자세", "pick": "컵 집기", "lid": "뚜껑 열기", "board": "판자 통과",
+STEP_KO = {"home": "대기 자세", "pick": "컵 집기", "lid": "뚜껑 열기",
            "pour": "쏟기", "drop": "버리기"}
 GRIPPER_ID = 6                    # SO-ARM101 그리퍼 모터 ID (arm_ui JOINT_KO 와 같음)
 MOVE_MARK = "자세 이동:"          # arm/cup_arm.py CupArm.go 가 남기는 기록 (진행 표시에 쓴다)
@@ -58,16 +58,15 @@ def _norm(st: dict) -> dict:
     return {
         "belt": {"on": bool(st.get("belt_on"))},
         "arm": {"connected": bool(st.get("connected")), "joints": joints, "busy": st.get("busy")},
-        "panel": st.get("panel"),
-        "torque_joint": bool(st.get("torque_joint")),   # 팔 시험 패널이 그리퍼만 토크 끄기를 지원하는지 (옛 버전은 없음)                       # 팀 패널(:8000) 켜짐 여부 (팔 시험 패널이 팔을 잡으면 False)
-        "steps": [s for s in step_poses if s != "home"],   # 화면 순서 = run_cup.STEPS 순서, 판자는 config 로 빠짐
+        "panel": st.get("panel"),                          # 팀 패널(:8000) 켜짐 여부 (팔 시험 패널이 팔을 잡으면 False)
+        "steps": [s for s in step_poses if s != "home"],   # 화면 순서 = run_cup.STEPS 순서
         "step_poses": step_poses,
         "last_run": st.get("last_run"),
         "log": list(st.get("log") or []),
         # 아래는 화면에 '읽기 전용'으로 보여 주는 티칭 값 요약
         "teach": {"speed_pct": st.get("speed_pct"), "pose_speeds": st.get("pose_speeds") or {},
                   "gripper": st.get("gripper_cfg") or {}, "belt_delay": auto.get("delay"),
-                  # 실행에 쓰는 자세 중 아직 저장 안 된 것 (config 에만 있는 제안 자세·판자 자세는 빼고)
+                  # 실행에 쓰는 자세 중 아직 저장 안 된 것
                   "missing": [k for k in dict.fromkeys(["home"] + [p for v in step_poses.values() for p in v])
                               if (st.get("poses") or {}).get(k, {}).get("saved") is False]},
     }
@@ -158,7 +157,6 @@ class FakeArm:
                       "joints": [{"id": i, "name": str(i), "deg": 0.0,
                                   "torque": self.grip_on if i == GRIPPER_ID else self.torque_on} for i in range(1, 7)],
                       "step_poses": self.STEP_POSES, "last_run": self.last_run, "log": self.log, "panel": False,
-                      "torque_joint": True,
                       "speed_pct": None, "pose_speeds": {"approach_cup": 30, "hook_ready": 10},
                       "gripper_cfg": {"open": 90, "hold": 47, "release": 90}, "auto": {"delay": 0.1},
                       "poses": {k: {"saved": True} for v in self.STEP_POSES.values() for k in v}})

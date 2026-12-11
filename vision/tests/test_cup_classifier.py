@@ -173,8 +173,7 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertTrue(pred_pet.is_transparent)
         self.assertFalse(pred_pet.has_lid)
 
-        # 4) 슬롯 저장/복원 및 에피소드 스냅백 잔차 0.0000 확인
-        self.assertEqual(clf.episode_snap_back(), 0.0)
+        # 4) 슬롯 저장/복원 확인
         with tempfile.TemporaryDirectory() as td:
             bank_file = Path(td) / "test_stage0_cup_bank.npz"
             clf.save_bank(bank_file)

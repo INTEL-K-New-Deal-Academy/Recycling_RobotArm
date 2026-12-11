@@ -21,12 +21,12 @@
 - 노트북 안: 비전은 메인과 **별도 프로그램**으로 띄우고, 메인이 `127.0.0.1`로 최신 결과를 물어봅니다 (2026-12-03 결정, #74). 카메라는 비전 프로그램만 엽니다.
 - 웹캠 2는 쓰지 않습니다 (2026-12-01 결정).
 
-## 정한 것: 노트북 → Pi (HTTP) — 이슈 #40, #43
+## 팀 패널 (점검용): 노트북 → Pi (HTTP) — 이슈 #40, #43
 
-Pi에서 실행 중인 팀 패널(`panel/panel.py`)에 HTTP로 명령합니다.
+> 시연에서는 팀 패널이 아니라 **팔 시험 패널(`arm/arm_ui.py`, :8001)** 이 팔·벨트를 잡습니다 (#127). 아래는 점검할 때 손으로 켜는 팀 패널(`panel/panel.py`)의 주소입니다.
 
 - 주소: `http://192.168.0.114:8000` — 바뀌면 환경변수 `PI_HOST`, `PI_PORT`로 덮어씁니다.
-- 코드에서는 [pi_http.py](pi_http.py)의 `PiClient`만 씁니다 (`belt_on()`, `belt_off()`, `arm_stop()`, `torque()`, `status()`, 시뮬레이션 `sim_step()`·`sim_reset()`·`sim_cancel()`).
+- 코드에서는 [pi_http.py](pi_http.py)의 `PiClient`로 상태와 벨트만 다룹니다 (`status()`, `belt_on()`, `belt_off()`). 팔 명령(멈춤·토크·다시 연결)은 팀 패널 화면에서만 씁니다.
 - 벨트 속도는 고정입니다. 켜기/끄기만 있습니다.
 
 | 방법 | 주소 | 본문 | 하는 일 |
@@ -36,7 +36,6 @@ Pi에서 실행 중인 팀 패널(`panel/panel.py`)에 HTTP로 명령합니다.
 | POST | `/api/stop` | `{}` | 팔 그 자리에서 멈춤 |
 | POST | `/api/torque` | `{"on": bool, "joint": 1~6\|"all"}` | 토크 켜기/끄기 |
 | POST | `/api/reconnect` | `{}` | 팔 다시 연결 |
-| POST | `/api/sim` | `{"action": "step"\|"reset"\|"cancel", "dir": 1\|-1, "speed": 60\|200}` | 전체 흐름 시뮬레이션 |
 
 POST 응답: 성공 `200 {"ok": true, "msg": ...}`, 실패 `400 {"ok": false, "msg": 이유}` (`PiError`로 올라옵니다).
 

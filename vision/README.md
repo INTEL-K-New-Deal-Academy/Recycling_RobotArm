@@ -9,7 +9,7 @@
 ## 1. 현재 카메라 및 실행 환경 구성 (#54, #87 반영)
 
 - **실행 환경**: **노트북 (Python 3.12 가상환경)** — Docker를 사용하지 않습니다 (`#54` 결정).
-- **로봇팔 포트 소유권**: 평상시 로봇팔 USB 포트는 **라즈베리파이 팀 패널(`panel/panel.py :8000`)만** 엽니다. 비전 모듈은 팔 포트를 열지 않고 HTTP(`GET /cup`)로만 결과를 제공합니다.
+- **로봇팔 포트 소유권**: 평상시 로봇팔 USB 포트는 **라즈베리파이 팔 시험 패널(`arm/arm_ui.py :8001`)만** 엽니다 (#127, 팀 패널 `panel/panel.py :8000`은 점검용). 비전 모듈은 팔 포트를 열지 않고 HTTP(`GET /cup`)로만 결과를 제공합니다.
 
 | 카메라 | 기본 인덱스 (`config.yaml`) | HTTP 포트 / 뱅크 | 역할 |
 |---|---|---|---|
@@ -58,17 +58,20 @@ if snap["is_cup"] and snap["seq"] != last_seq:
     # snap["offset"], snap["offset_ok"] -> 기준점 대비 오차 및 허용 범위 여부
 ```
 - 실시간 터미널 모니터링: `python -m vision.launch watch --role cam1`
-- 단위 테스트 검증 (39 tests):
+- 단위 테스트 검증 (`vision/tests/` 8개 파일 84 tests, 2026-12-11 기준):
   ```powershell
-  python -m unittest vision/tests/test_adaptive_hook.py vision/tests/test_cup_classifier.py vision/tests/test_vision_client.py vision/tests/test_cup_detector.py -v
+  python -m pytest -q vision/tests --ignore=vision/tests/test_vision_dtra.py
   ```
+  `test_vision_dtra.py`(레거시 ResNet-18 어댑터)는 PyTorch가 있어야 돌아가므로 노트북 기본 환경에서는 뺍니다.
 
 ---
 
 ## 2. 모듈 구성
 
 ### 핵심 실전 비전 모듈
-- [`cup_classifier.py`](cup_classifier.py): **DTRA Stage 0 컵·뚜껑·OOD 판별기** (`39.3 KB` ONNX / 순수 NumPy, PyTorch 0, 배경 무관 적분영상 `rect_260` 3-스케일 공명, 중심와 Row 0~1 뚜껑 판별, 무채색 금속 광택 게이트, 비컵 256장 1-NN)
+- [`cup_classifier.py`](cup_classifier.py): **DTRA Stage 0 컵·뚜껑·OOD 판별기** (`39.3 KB` ONNX / 순수 NumPy, PyTorch 0). 배경 없이 판별하는 기본 경로(`bg_free`)는 `cup_manifold.py`의 140D VB6+Global + PCA 잔차 + 닫힌해 Ridge를 먼저 쓰고(#137), 매니폴드가 준비되지 않았을 때만 적분영상 `rect_260` 3-스케일 공명·중심와 Row 0~1 뚜껑 판별로 넘어갑니다.
+- [`cup_manifold.py`](cup_manifold.py): 140D VB6+Global 단일 컵 매니폴드(PCA 잔차로 컵 찾기·OOD) + 닫힌해 균형 Ridge 상태 판별 + `[✕ 컵 아님]` 오답 1-NN 차단 (#137)
+- [`check_lid_head.py`](check_lid_head.py): CAM 1 보조 `check_lid` 구역의 뚜껑 열림 판별기 v4 (컵 찾기·OOD 뒤 닫힘/열림 Ridge, 지속 명도 ON/OFF + 중심와 동심원·채널 공분산, #137·#156)
 - [`cam_panel.py`](cam_panel.py): **실시간 웹 패널 + `GET /cup` 12키 HTTP 서버** (`StableVoter(n=3)`, 1클릭 온라인 학습 `POST /enroll`, 15fps 무드리프트 3종 동시 녹화 `.mp4`/`_annot.mp4`/`.jsonl`, 역할별 UI 분기)
 - [`vision_client.py`](vision_client.py): **메인/팀원 공용 표준 HTTP 클라이언트** (`VisionClient`, `FakeVisionClient`, `poll_cup()` 원자적 스냅샷)
 - [`launch.py`](launch.py): [`config.yaml`](config.yaml)의 `vision_runtime` 설정 기반 통합 실행기 (`panel`, `enroll`, `enroll-menu`, `watch`)
@@ -76,9 +79,9 @@ if snap["is_cup"] and snap["seq"] != last_seq:
 - [`config.yaml`](config.yaml): 카메라 인덱스(`cam1=2`, `arm_cam=3`), 해상도·FPS, 뱅크 경로 등 실측 설정 모음
 
 ### 보조·실험 모듈 (단독 테스트 및 확장용)
-- [`adaptive_hook.py`](adaptive_hook.py): 무게 변화 대응 걸쇠 보정(`WeightCompRLS`) + 실패 시 시행착오 자가학습 + DTRA 단조 3차 B-스플라인(`--no-board` 거름망 모드, `--loop` 통합 루프 포함, `arm/` 무수정)
+- [`adaptive_hook.py`](adaptive_hook.py): 무게 변화 대응 걸쇠 보정(`WeightCompRLS`) + 실패 시 시행착오 자가학습 + DTRA 단조 3차 B-스플라인(걸쇠 → 거름망 쏟기 흐름, `--loop` 통합 루프 포함, `arm/` 무수정. 판자 모드는 #157에서 뺐고 `--no-board`·`--with-board`는 호환용으로 무시). 단, 무게 보정 부분(`AdaptiveHookConfig`·`WeightCompRLS`·`measure_cup_weight`·`compute_joint_lift_deltas`)은 Pi 팔 경로의 `arm/weight_comp.py`가 실제로 씁니다 (#131).
 - [`dtra_skills.py`](dtra_skills.py) / [`so101_kinematics_np.py`](so101_kinematics_np.py): 순수 NumPy 단조 3차 스플라인(`MonotoneJointSpline`) 및 SO-101 기구학(FK/Jacobian)
-- [`enroll_cups.py`](enroll_cups.py) / [`cup_detector.py`](cup_detector.py) / [`dtra_see.py`](dtra_see.py): 터미널 CLI 컵 등록, 초기 배경 차분 탐지기, `StableVoter`·좌표 변환 헬퍼
+- [`enroll_cups.py`](enroll_cups.py) / [`cup_detector.py`](cup_detector.py) / [`dtra_see.py`](dtra_see.py): 터미널 CLI 컵 등록, 그림자를 뺀 배경 차이 함수(`shadow_free_diff`, `cup_classifier.py`가 씀), `StableVoter`·좌표 변환 헬퍼
 - [`teach_dtra.py`](teach_dtra.py) / [`run_dtra_arm.py`](run_dtra_arm.py) / [`babble_learn.py`](babble_learn.py) / [`handeye_calib.py`](handeye_calib.py): DTRA 단독 팔 구동·바블링·핸드아이 보정 실험 스크립트
 - [`dtra_adapter.py`](dtra_adapter.py) / [`enroll.py`](enroll.py) / [`infer.py`](infer.py) / [`export_onnx.py`](export_onnx.py): 초기 `5Color/dtra@v3.1.0` ResNet-18 기반 레거시 어댑터 (현재 경량 Stage 0 채택으로 비교·백업용)
 
@@ -100,14 +103,14 @@ python -m vision.enroll_cups --fake                 # 카메라 없이 연습
 
 ## 4. 단독 팔 제어·자가학습 실험용 CLI (선택)
 
-> **주의 (포트 소유권):** 평상시 로봇팔 USB는 라즈베리파이 팀 패널(`panel/panel.py`)만 엽니다. 아래 `--port COM*` 직접 실행 명령은 **팔 USB를 노트북으로 옮기고 라즈베리파이 패널을 끈 단독 실험용**입니다. (가상 팔 연습은 `--port fake`)
+> **주의 (포트 소유권):** 평상시 로봇팔 USB는 라즈베리파이 팔 시험 패널(`arm/arm_ui.py :8001`)만 엽니다 (#127). 아래 `--port COM*` 직접 실행 명령은 **팔 USB를 노트북으로 옮기고 라즈베리파이 패널을 끈 단독 실험용**입니다. (가상 팔 연습은 `--port fake`)
 
 ```powershell
 # 1) 무게 대응 걸쇠 자가학습 + 거름망 모드 (arm/ 무수정)
-python -m vision.adaptive_hook --port fake --no-board                       # 가상 팔 시행착오 시연
+python -m vision.adaptive_hook --port fake                                  # 가상 팔 시행착오 시연
 python -m vision.adaptive_hook --port COM4 --slow --calibrate-empty         # 빈 컵 영점 1회
-python -m vision.adaptive_hook --port COM4 --slow --no-board --manual-check # 수동(y/n) 무게 학습
-python -m vision.adaptive_hook --port COM4 --slow --no-board --loop --arm-cam --pi-host <Pi IP>
+python -m vision.adaptive_hook --port COM4 --slow --manual-check            # 수동(y/n) 무게 학습
+python -m vision.adaptive_hook --port COM4 --slow --loop --arm-cam --pi-host <Pi IP>
 
 # 2) DTRA 스킬 등록·단독 구동 및 바블링 실험 (단독 실험용)
 python -m vision.teach_dtra --port fake
