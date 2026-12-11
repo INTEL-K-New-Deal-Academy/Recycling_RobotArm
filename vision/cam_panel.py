@@ -326,7 +326,7 @@ class Panel:
                     loaded_lid = False
                 if not loaded_lid:
                     self.lid_roi_note = (
-                        "구형 뚜껑 학습 파일 — 새 버전(v3)으로 [빈 구역 / 닫힘 / 해제됨]을 다시 학습해 주세요"
+                        "구형 뚜껑 학습 파일 — 최신 버전(v4)으로 [빈 구역 / 닫힘 / 해제됨]을 다시 학습해 주세요"
                     )
             self.lid_head = lid_head
             self.check_lid = _unknown_check_lid(
@@ -1097,6 +1097,8 @@ class Panel:
                 saved_path = self.lid_head.save(self.lid_bank)
             with self._state_lock:
                 self.lid_voter.reset()
+                cv_str = f" · CV {round(float(info['cv_acc']) * 100)}%" if info.get("cv_acc") is not None else ""
+                self.lid_roi_note = f"뚜껑 모델 최신 저장 완료 ({info['class_name']} {info['num_samples']}장{cv_str})"
             return {
                 "ok": True,
                 "zone": "check_lid",

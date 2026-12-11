@@ -428,8 +428,10 @@ class TestDualVisionIntegration(unittest.TestCase):
         dirty_open = [_make_scene("closed", seed=999)] + [
             _make_scene("open", shift_xy=(i - 2, 0), seed=40 + i) for i in range(5)
         ]
+        from vision.check_lid_head import CHECK_LID_HEAD_DIM
+
         info = head.enroll("open", dirty_open, replace=True)
-        self.assertEqual(info["feature_dim"], 260)
+        self.assertEqual(info["feature_dim"], CHECK_LID_HEAD_DIM)
         self.assertTrue(
             any(m["class_name"] == "open" and m["sample_index"] == 0 and m["predicted"] == "closed" for m in info["suspected_mislabels"]),
             msg=f"mislabel not detected: {info['suspected_mislabels']}",
@@ -535,8 +537,46 @@ class TestDualVisionIntegration(unittest.TestCase):
         # allow_pickle=False 보안 검증: object dtype pickle 포함 구형 npz는 안전하게 False 반환
         with tempfile.TemporaryDirectory() as td:
             pkl_path = Path(td) / "legacy_obj.npz"
-            np.savez(pkl_path, format=np.array(["check_lid_manifold_v3"], dtype=object))
+            np.savez(pkl_path, format=np.array(["check_lid_manifold_v4"], dtype=object))
             self.assertFalse(CheckLidHead().load(pkl_path))
+
+    def test_check_lid_v4_topdown_white_gripper_tonic_luminance_invariance(self) -> None:
+        """상단 대각선 흰 그리퍼 시점(하얀 무채색 뚜껑 vs 어두운 빈 구멍, 빨대 없음) + ±25% 조명 변화 내성 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_topdown(kind: str, dx: int = 0, dy: int = 0, bright: float = 1.0, seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((180, 180, 3), (140, 142, 145), dtype=np.uint8)
+            cx, cy = 90 + dx, 90 + dy
+            # 양옆 흰색 3D프린트 그리퍼 (닫힘/열림 공통 — VB6 max 독식 유발 조건)
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, 140, 230, (245, 246, 248), 16)
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, -50, 40, (245, 246, 248), 16)
+            if kind in ("closed", "open"):
+                cv2.ellipse(img, (cx, cy + 22), (38, 30), 0, 0, 360, (185, 42, 34), -1)
+                cv2.ellipse(img, (cx, cy - 6), (40, 28), 0, 0, 360, (240, 240, 242), -1)
+                if kind == "open":
+                    cv2.ellipse(img, (cx, cy - 6), (34, 22), 0, 0, 360, (52, 46, 44), -1)
+                    cv2.ellipse(img, (cx, cy - 10), (24, 14), 0, 0, 360, (30, 26, 26), -1)
+                else:
+                    cv2.ellipse(img, (cx, cy - 6), (37, 25), 0, 0, 360, (224, 227, 230), -1)
+                    cv2.ellipse(img, (cx, cy - 6), (31, 20), 0, 0, 360, (206, 210, 214), 2)
+            return np.clip(img.astype(np.float32) * bright + rng.normal(0.0, 2.5, img.shape), 0, 255).astype(np.uint8)
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_topdown("empty", seed=1 + i) for i in range(4)], replace=True)
+        head.enroll("closed", [_make_topdown("closed", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=10 + i) for i in range(5)], replace=True)
+        info = head.enroll("open", [_make_topdown("open", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=20 + i) for i in range(5)], replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.99)
+
+        for br in (0.75, 1.0, 1.25):
+            for dx, dy in ((0, 0), (-10, 6), (10, -6)):
+                pe = head.predict(_make_topdown("empty", dx=dx, dy=dy, bright=br, seed=100))
+                self.assertFalse(pe.is_cup, msg=f"empty failed br={br} shift={(dx,dy)}: {pe}")
+                pc = head.predict(_make_topdown("closed", dx=dx, dy=dy, bright=br, seed=101))
+                self.assertTrue(pc.is_cup and pc.has_lid is True, msg=f"closed failed br={br} shift={(dx,dy)}: {pc}")
+                po = head.predict(_make_topdown("open", dx=dx, dy=dy, bright=br, seed=102))
+                self.assertTrue(po.is_cup and po.lid_removed, msg=f"open failed br={br} shift={(dx,dy)}: {po}")
 
 
 if __name__ == "__main__":
