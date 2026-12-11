@@ -164,7 +164,7 @@ def test_run_order_follows_list_and_keeps_gripper(ui, monkeypatch):
         ("grip", "open"), ("go", "approach_cup", None), ("go", "approach_grip", None), ("go", "grip_cup", None),
         ("grip", "hold"), ("go", "lift_cup", c), ("go", "lift_high", c),
         ("go", "hook_ready", c), ("go", "hook_engage", h), ("go", "hook_pull", h), ("go", "hook_clear", h),
-        ("go", "pour_ready", c), ("go", "pour_positon", c), ("go", "pour_tilt", c), ("go", "pour_ready", None),
+        ("go", "pour_pre_ready", c), ("go", "pour_ready", c), ("go", "pour_tilt", c), ("go", "pour_ready", None),
         ("go", "paper_bin", None), ("grip", "release"), ("go", "cup_drop", None), ("go", "come_back_home", None),
     ]
 
@@ -191,7 +191,7 @@ def test_front_pose_keeps_lid_speed_and_pour_return(ui, monkeypatch):
     c, h = arm.speed_carry, arm.speed_hook
     assert calls == [
         ("to_hook", c), ("hook_ready", c), ("hook_engage", h), ("hook_pull", h), ("hook_clear", h),
-        ("to_pour", c), ("pour_ready", c), ("pour_positon", c), ("pour_tilt", c), ("pour_ready", None),
+        ("to_pour", c), ("pour_pre_ready", c), ("pour_ready", c), ("pour_tilt", c), ("pour_ready", None),
     ]
 
 

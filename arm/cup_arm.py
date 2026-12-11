@@ -214,8 +214,8 @@ class CupArm:
 
     def pour(self) -> None:
         """(가상) 배수통 위에서 기울여 음료와 얼음을 한꺼번에 버린다"""
+        self.go("pour_pre_ready", speed=self.speed_carry)
         self.go("pour_ready", speed=self.speed_carry)
-        self.go("pour_positon", speed=self.speed_carry)
         self.go("pour_tilt", speed=self.speed_carry)
         time.sleep(self.cfg["wait"]["pour_sec"])
         self.go("pour_ready")

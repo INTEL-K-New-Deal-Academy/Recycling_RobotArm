@@ -72,7 +72,7 @@ def test_process_cup_order(make_arm, monkeypatch):
     assert visited == [
         "approach_cup", "approach_grip", "grip_cup", "lift_cup",
         "hook_ready", "hook_engage", "hook_pull", "hook_clear",
-        "pour_ready", "pour_positon", "pour_tilt", "pour_ready",
+        "pour_pre_ready", "pour_ready", "pour_tilt", "pour_ready",
         "paper_bin", "cup_drop", "come_back_home", "home",
     ]
 

@@ -18,7 +18,7 @@ home → 컵 잡기(open → approach_cup → approach_grip → grip_cup → hol
      → hook_ready → hook_engage → hook_pull → hook_clear
                                         (3D 프린트 걸쇠에 뚜껑 가장자리를 걸고, 내리며 기울여 연다)
      → CAM 1 보조 구역으로 뚜껑이 열렸는지 확인 (안 열렸으면 걸쇠 단계를 다시, 최대 3회, #134)
-     → pour_ready → pour_positon → pour_tilt → pour_ready (가상 거름망 통 위에서 한 번 쏟음 — 뚜껑·빨대·얼음·음료 함께)
+     → pour_pre_ready → pour_ready → pour_tilt → pour_ready (가상 거름망 통 위에서 한 번 쏟음 — 뚜껑·빨대·얼음·음료 함께)
      → paper_bin, 그리퍼 열기 → cup_drop → come_back_home (가상 쓰레기통에 빈 컵)
      → home
 ```

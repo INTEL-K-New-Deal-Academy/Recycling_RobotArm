@@ -22,7 +22,7 @@ POSE_KO = {
     "lift_cup": "컵 들어올리기",
     "hook_ready": "걸쇠 앞으로", "hook_engage": "걸쇠에 뚜껑 걸기", "hook_pull": "뚜껑 당겨 열기",
     "hook_clear": "걸쇠에서 빠지기",
-    "pour_ready": "거름망 통 위로", "pour_positon": "쏟을 자리로", "pour_tilt": "컵 기울여 쏟기",
+    "pour_pre_ready": "거름망 통 쪽으로", "pour_ready": "거름망 통 위로", "pour_tilt": "컵 기울여 쏟기",
     "paper_bin": "쓰레기통에 컵 놓기", "cup_drop": "컵 놓고 빠지기", "come_back_home": "대기 자세로 돌아오기",
 }
 STEP_KO = {"home": "대기 자세", "pick": "컵 집기", "lid": "뚜껑 열기",

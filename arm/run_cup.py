@@ -32,7 +32,7 @@ STEP_POSES = {
     "home": ["home"],
     "pick": ["approach_cup", "approach_grip", "grip_cup", "lift_cup"],
     "lid": ["hook_ready", "hook_engage", "hook_pull", "hook_clear"],
-    "pour": ["pour_ready", "pour_positon", "pour_tilt"],
+    "pour": ["pour_pre_ready", "pour_ready", "pour_tilt"],
     "drop": ["paper_bin", "cup_drop", "come_back_home"],
     "all": None,                      # 위 단계 전부
 }
