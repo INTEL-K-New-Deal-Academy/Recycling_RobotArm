@@ -7,10 +7,11 @@
      - 컵 매니폴드 직교 PCA 잔차가 자동 보정 임계값(`ood_resid_thresh`) 이상이면
        즉시 `빈 구역(no_cup)`으로 판정 → `열림`과 `빈 구역`의 라벨 충돌을 원천 소멸시킨다.
   2. 2단계 — What (정렬된 컵 창 기준 `닫힘 vs 열림` 2-클래스 닫힌해 Ridge):
-     - 1단계가 찾아낸 정렬 컵 창에서만 확장 망막(Stage-0 20ch + Weber-적응 지속 명도 Tonic ON/OFF 2ch)을
-       `4×3` 2D 공간 격자(좌·중앙·우 × 4단)로 균형 풀링(504D)한다.
-     - 좌·우 흰색 그리퍼와 정중앙 컵 입구(하얀 뚜껑 면 vs 어두운 빈 구멍 + 빨대·투명 림)를 공간적으로
-       완전 분리하고, `mean`/`max`/`Tonic ON/OFF` 3개 스트림을 독립 L2 정규화해 한쪽 독식을 막는다.
+     - 1단계가 찾아낸 정렬 컵 창에서 확장 망막(Stage-0 20ch + Weber-적응 지속 명도 Tonic ON/OFF 2ch = 22ch)을
+       **중심와 동심원 5영역(Fovea 중심원 + Parafovea 상/하 + Periphery 상/하)** +
+       **V2/V4 채널 공분산(22×22 Gram 상삼각 253D)**으로 균형 풀링(463D)한다.
+     - 사각 격자 없이 정중앙 컵 입구(하얀 뚜껑 면 vs 어두운 빈 구멍)와 바깥 흰색 그리퍼를 동심원으로 자연 분리하고,
+       채널 간 동시 발화(예: `Tonic ON × Gloss`)로 회전·기울기·재질 변화에 강한 V2/V4 표현을 얻는다.
      - `vision.cup_manifold`의 공통 수학 연산(Dual/Woodbury 고속 Ridge, O(1) 적분 스캔)을 재사용하고,
        Stage-1 + Stage-2 통합 out-of-fold LOGO 교차검증으로 누수 없는 `cv_acc`와 오라벨을 산출한다.
 """
@@ -37,11 +38,12 @@ from vision.cup_manifold import (
 
 HEAD_FORMAT = "check_lid_manifold_v4"
 CHECK_LID_N_BANDS = 6
-CHECK_LID_GRID_ROWS = 4
-CHECK_LID_GRID_COLS = 3
+CHECK_LID_FOVEAL_SECTORS = 5                                                         # 중심원 + 중간(상/하) + 외곽(상/하)
+CHECK_LID_GRAM_DIM = (22 * 23) // 2                                                  # 253D (22x22 채널 공분산 상삼각)
 CHECK_LID_MAN_DIM = 20 * (CHECK_LID_N_BANDS + 1)                                     # 140D (VB6 mean + Global) — Where+OOD
-CHECK_LID_HEAD_DIM = (20 * 2 + 2) * (CHECK_LID_GRID_ROWS * CHECK_LID_GRID_COLS)      # 504D (4x3 mean240 + max240 + tonic24) — What
+CHECK_LID_HEAD_DIM = (20 * 2 + 2) * CHECK_LID_FOVEAL_SECTORS + CHECK_LID_GRAM_DIM    # 463D (Foveal 210 + Gram 253) — What
 CHECK_LID_FEAT_DIM = CHECK_LID_HEAD_DIM
+_GRAM_TRIU_IDX = np.triu_indices(22)
 CANONICAL_CLASSES: Tuple[str, ...] = ("empty", "closed", "open")
 CUP_CLASSES: Tuple[str, ...] = ("closed", "open")
 SLOT_TO_CLASS: Dict[str, str] = {
@@ -140,45 +142,60 @@ def _compute_tonic_on_off(lum_crop: np.ndarray) -> np.ndarray:
     return np.stack([np.maximum(z, 0.0), np.maximum(-z, 0.0)], axis=0).astype(np.float32)
 
 
-def _pool_grid_2d(
+def _pool_foveal_gram(
     e20_crop: np.ndarray,
     tonic2_crop: np.ndarray,
-    rows: int = CHECK_LID_GRID_ROWS,
-    cols: int = CHECK_LID_GRID_COLS,
 ) -> np.ndarray:
-    """정렬 컵 창에서 `4×3` 2D 공간 격자 기반 3-스트림 균형 특징(504D)을 추출한다.
+    """정렬 컵 창에서 중심와 동심원 5영역 + V2/V4 채널 공분산(22×22 Gram) 4-스트림 균형 특징(463D)을 추출한다.
 
-    1) Stage-0 20ch `4×3` mean (240D, L2=1.0, 가중치 1.00) — 좌·중·우 윤곽/색/광택 분포
-    2) Stage-0 20ch `4×3` max  (240D, L2=1.0, 가중치 0.65) — 얇은 투명 림·빨대 피크 보존
-    3) Tonic ON/OFF 2ch `4×3` mean (24D, L2=1.0, 가중치 0.85) — 하얀 뚜껑 면 vs 어두운 구멍
+    1) 중심와 동심원 5영역 Stage-0 mean (100D, L2=1.0, 가중치 1.00) — 중심(컵 입구) / 중간(림 상·하) / 외곽(그리퍼 상·하)
+    2) 중심와 동심원 5영역 Stage-0 max  (100D, L2=1.0, 가중치 0.55) — 얇은 투명 돔 림·빨대 피크 보존
+    3) 중심와 동심원 5영역 Tonic ON/OFF (10D,  L2=1.0, 가중치 0.85) — 정중앙 하얀 뚜껑 면 vs 어두운 빈 구멍
+    4) V2/V4 채널 공분산 Gram 상삼각     (253D, L2=1.0, 가중치 0.85) — 위치·회전 무관 채널 동시 발화(재질·질감 결속)
     """
     h, w = int(e20_crop.shape[1]), int(e20_crop.shape[2])
-    ys = np.linspace(0, h, rows + 1).round().astype(int)
-    xs = np.linspace(0, w, cols + 1).round().astype(int)
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    rr = np.sqrt(xx * xx + yy * yy)
+
+    m0 = rr <= 0.42
+    if not m0.any():
+        m0[h // 2, w // 2] = True
+    m1 = (rr > 0.42) & (rr <= 0.78)
+    m2 = rr > 0.78
+    top_m = yy <= 0.0
+    bot_m = yy > 0.0
+    raw_masks = (m0, m1 & top_m, m1 & bot_m, m2 & top_m, m2 & bot_m)
+    masks = [m if m.any() else m0 for m in raw_masks]
 
     mean_parts: List[np.ndarray] = []
     max_parts: List[np.ndarray] = []
     tonic_parts: List[np.ndarray] = []
-    for r in range(rows):
-        y0 = int(ys[r])
-        y1 = max(y0 + 1, int(ys[r + 1]))
-        if y0 >= h:
-            y0, y1 = max(0, h - 1), h
-        for c in range(cols):
-            x0 = int(xs[c])
-            x1 = max(x0 + 1, int(xs[c + 1]))
-            if x0 >= w:
-                x0, x1 = max(0, w - 1), w
-            cell_e = e20_crop[:, y0:y1, x0:x1]
-            cell_t = tonic2_crop[:, y0:y1, x0:x1]
-            mean_parts.append(cell_e.mean(axis=(1, 2)))
-            max_parts.append(cell_e.max(axis=(1, 2)))
-            tonic_parts.append(cell_t.mean(axis=(1, 2)))
+    for m in masks:
+        ce = e20_crop[:, m]
+        ct = tonic2_crop[:, m]
+        mean_parts.append(ce.mean(axis=1))
+        max_parts.append(ce.max(axis=1))
+        tonic_parts.append(ct.mean(axis=1))
 
     v_mean = l2_normalize(np.concatenate(mean_parts, axis=0).astype(np.float32))
     v_max = l2_normalize(np.concatenate(max_parts, axis=0).astype(np.float32))
     v_tonic = l2_normalize(np.concatenate(tonic_parts, axis=0).astype(np.float32))
-    return l2_normalize(np.concatenate([v_mean, 0.65 * v_max, 0.85 * v_tonic], axis=0).astype(np.float32))
+
+    # V2/V4 2차 통계: 중심+중간(rr <= 0.85) 영역에서 22ch 채널 공분산(Gram) + signed-sqrt 파워 정규화
+    e22 = np.concatenate([e20_crop, tonic2_crop], axis=0)
+    fov_m = rr <= 0.85
+    if not fov_m.any():
+        fov_m = np.ones((h, w), dtype=bool)
+    x_mat = e22[:, fov_m]  # (22, N)
+    gram = (x_mat @ x_mat.T) / max(float(x_mat.shape[1]), 1.0)
+    g_tri = gram[_GRAM_TRIU_IDX]
+    g_tri = np.sign(g_tri) * np.sqrt(np.abs(g_tri) + 1e-8)
+    v_gram = l2_normalize(g_tri.astype(np.float32))
+
+    return l2_normalize(
+        np.concatenate([v_mean, 0.55 * v_max, 0.85 * v_tonic, 0.85 * v_gram], axis=0).astype(np.float32)
+    )
 
 
 class CheckLidHead:
@@ -210,7 +227,7 @@ class CheckLidHead:
         self.raw_lums: Dict[str, List[np.ndarray]] = {}
         # 저장/복원 및 증분 학습용 특징 캐시
         self.raw_man_samples: Dict[str, List[np.ndarray]] = {}   # closed/open -> [(8, 140), ...]
-        self.raw_head_samples: Dict[str, List[np.ndarray]] = {}  # closed/open -> [(8, 504), ...]
+        self.raw_head_samples: Dict[str, List[np.ndarray]] = {}  # closed/open -> [(8, 463), ...]
         self.full_bases: Dict[str, List[np.ndarray]] = {}        # empty/closed/open -> [(140,), ...]
         self.empty_map_med: Optional[np.ndarray] = None          # (20, 64, 64) float32
         self.empty_min_resids: List[float] = []
@@ -298,7 +315,7 @@ class CheckLidHead:
         bw: int,
         bh: int,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """정렬된 (u0, v0, bw, bh) 컵 창에서 8개 증강 뷰의 (Where 140D, What 504D) 쌍을 추출한다."""
+        """정렬된 (u0, v0, bw, bh) 컵 창에서 8개 증강 뷰의 (Where 140D, What 463D) 쌍을 추출한다."""
         crop = e_map[:, v0 : v0 + bh, u0 : u0 + bw]
         tonic = _compute_tonic_on_off(lum_map[v0 : v0 + bh, u0 : u0 + bw])
         c_flip = hflip_stage0(crop)
@@ -309,12 +326,12 @@ class CheckLidHead:
             sc = shift_stage0(crop, dy, dx)
             st = shift_stage0(tonic, dy, dx)
             man_vecs.append(pool_vbands(sc, CHECK_LID_N_BANDS))
-            head_vecs.append(_pool_grid_2d(sc, st))
+            head_vecs.append(_pool_foveal_gram(sc, st))
         for dy, dx in _ALIGN_HFLIP_SHIFTS:
             sc = shift_stage0(c_flip, dy, dx)
             st = shift_stage0(t_flip, dy, dx)
             man_vecs.append(pool_vbands(sc, CHECK_LID_N_BANDS))
-            head_vecs.append(_pool_grid_2d(sc, st))
+            head_vecs.append(_pool_foveal_gram(sc, st))
         return np.stack(man_vecs, axis=0).astype(np.float32), np.stack(head_vecs, axis=0).astype(np.float32)
 
     def _scan_where(
@@ -832,10 +849,10 @@ class CheckLidHead:
                 where_resid=round(best_resid, 4),
             )
 
-        # 2단계: What — 찾아낸 정렬 컵 창 (u0, v0, bw, bh) 위에서 `4×3` 2D 확장 망막(20ch + Tonic ON/OFF 2ch) Ridge
+        # 2단계: What — 찾아낸 정렬 컵 창 (u0, v0, bw, bh) 위에서 중심와 동심원 + 22x22 채널 공분산(Gram) Ridge
         cup_crop = e_map[:, v0 : v0 + bh, u0 : u0 + bw]
         tonic_crop = _compute_tonic_on_off(lum_map[v0 : v0 + bh, u0 : u0 + bw])
-        q_head = _pool_grid_2d(cup_crop, tonic_crop)
+        q_head = _pool_foveal_gram(cup_crop, tonic_crop)
         logits = (q_head - self.mean_vec) @ self.W + self.b
         p_cup_arr = _softmax(logits, temp=self.temperature)
 
