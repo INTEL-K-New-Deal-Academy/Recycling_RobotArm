@@ -64,30 +64,17 @@ def record_moves(arm, monkeypatch):
     return visited
 
 
-def test_process_cup_order(make_arm, monkeypatch, cfg):
-    """판자를 켜면 걸쇠 다음 판자 밑을 지나간다"""
-    cfg["board"]["enabled"] = True
+def test_process_cup_order(make_arm, monkeypatch):
+    """걸쇠로 뚜껑을 연 뒤 바로 거름망 통 위에서 쏟는다 (판자는 12/4부터 안 씀, #96·#157)"""
     arm = make_arm()
     visited = record_moves(arm, monkeypatch)
     arm.process_cup()
     assert visited == [
-        "approach_cup", "grip_cup", "lift_cup",
+        "approach_cup", "approach_grip", "grip_cup", "lift_cup",
         "hook_ready", "hook_engage", "hook_pull", "hook_clear",
-        "board_start", "board_end",
-        "pour_ready", "pour_tilt", "pour_ready",
-        "paper_bin", "home",
+        "pour_ready", "pour_positon", "pour_tilt", "pour_ready",
+        "paper_bin", "cup_drop", "come_back_home", "home",
     ]
-
-
-def test_process_cup_skips_board_when_disabled(make_arm, monkeypatch, cfg):
-    """12/4 회의: 판자를 끄면 걸쇠로 뚜껑을 연 뒤 바로 붓기로 간다 (config.yaml 기본값)"""
-    assert load_config()["board"]["enabled"] is False
-    cfg["board"]["enabled"] = False
-    arm = make_arm()
-    visited = record_moves(arm, monkeypatch)
-    arm.process_cup()
-    assert "board_start" not in visited and "board_end" not in visited
-    assert visited[visited.index("hook_clear") + 1] == "pour_ready"
 
 
 def test_arrives_at_taught_pose(make_arm):
@@ -151,10 +138,9 @@ def test_hook_moves_are_slow(make_arm, monkeypatch):
 
 
 def test_slow_option_never_speeds_up_hook():
-    cfg = {"speed": {"normal": 200, "slow": 80, "test": 60, "hook": 50, "board": 40}}
+    cfg = {"speed": {"normal": 200, "slow": 80, "test": 60, "hook": 50}}
     arm = CupArm(robot=None, config=cfg, slow=True)
     assert arm.speed_hook == 50                 # --slow 여도 hook 속도보다 빨라지지 않음
-    assert arm.speed_board == 40                # 판자 통과도 마찬가지
 
 
 def test_timeout_grows_with_distance(make_arm):

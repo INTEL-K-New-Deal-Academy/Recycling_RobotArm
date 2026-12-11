@@ -14,14 +14,16 @@ SO-ARM101(Feetech STS3215) 조립과 동작을 맡습니다.
 ## 동작 순서
 
 ```text
-home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아래를 잡음) → lift_cup
+home → 컵 잡기(open → approach_cup → approach_grip → grip_cup → hold, 컵 중간~아래를 잡음) → lift_cup
      → hook_ready → hook_engage → hook_pull → hook_clear
                                         (3D 프린트 걸쇠에 뚜껑 가장자리를 걸고, 내리며 기울여 연다)
      → CAM 1 보조 구역으로 뚜껑이 열렸는지 확인 (안 열렸으면 걸쇠 단계를 다시, 최대 3회, #134)
-     → pour_ready → pour_tilt → pour_ready (가상 거름망 통 위에서 한 번 쏟음 — 뚜껑·빨대·얼음·음료 함께)
-     → paper_bin, 그리퍼 열기               (가상 쓰레기통에 빈 컵)
+     → pour_ready → pour_positon → pour_tilt → pour_ready (가상 거름망 통 위에서 한 번 쏟음 — 뚜껑·빨대·얼음·음료 함께)
+     → paper_bin, 그리퍼 열기 → cup_drop → come_back_home (가상 쓰레기통에 빈 컵)
      → home
 ```
+
+> 위는 `run_cup.py` `STEP_POSES` 기본 순서이고, Pi 팔 시험 패널에서 쓰는 순서(`data/step_sequence.json`, 12/11 확인)와 같습니다. 팔 시험 패널에서 자세를 더하거나 빼면 그 파일에 저장된 순서가 쓰입니다.
 
 > 쓰레기통(거름망 통·쓰레기통)은 실물 없이 **가상 위치**입니다 (2026-12-01 결정, CLAUDE.md). 팔은 그 위치에 저장한 자세로 가서 놓거나 기울이는 동작만 합니다.
 
@@ -47,27 +49,15 @@ home → 컵 잡기(open → approach_cup → grip_cup → hold, 컵 중간~아�
 
 걸고 당기는 구간은 `speed.hook` 으로 느리게 움직입니다. 방법이 또 바뀌면 `cup_arm.py` 의 `remove_lid` 만 고칩니다.
 
-#### (12/4부터 안 씀) 판자 밑 통과
-
-> **12/4 회의로 뺐습니다.** `config.yaml` 의 `board.enabled: false` 라서 실행하지 않습니다 (#96·#97). 팔이 느려 빨대가 꺾인 채 지나가는 문제가 있었습니다. 코드와 아래 설명은 다시 쓸 때를 위해 남겨 둡니다.
-
-컵을 세운 채 판자 밑을 수평으로 지나가면, 판자 아래 모서리에 열린 뚜껑과 빨대가 걸려 아래로 떨어집니다.
-코드는 `cup_arm.py` 의 `pass_board` (경로 계산은 `board_pass.py`, #60) 입니다. `board_start`(판자 앞) → `board_end`(판자 지난 뒤) 두 자세를 **같은 컵 기울기로** 티칭하면, 그 사이를 IK 경유점(`board.step_mm` 간격)으로 나눠 `speed.board` 로 지나갑니다. 경로를 못 만들면 팔을 움직이기 전에 멈춥니다. 판자 높이·위치는 실측 후 정합니다 (#57).
-
-- **판자 높이 조건**: 판자 아래 모서리는 컵 림과 팔에서 가장 높은 곳(손목 카메라 마운트 포함)보다 높고, 열린 뚜껑이 걸리는 높이보다 낮아야 합니다. 틈이 몇 mm뿐이므로 판자는 슬롯 구멍 등으로 높이를 조절할 수 있게 만듭니다. (TODO: 실기 확인 필요)
-- **경로는 판자 기준으로 고정**: 판자는 움직이지 않으므로, 통과 경로는 티칭·IK로 정해 두고 매번 같은 길로 갑니다.
-- **직선으로 통과**: 시작·끝 자세만 티칭하면 관절별로 따로 움직여 중간에 높이가 출렁입니다. 판자 아래 구간은 IK(`soarm/kinematics.py`)로 짧은 간격의 경유점을 만들어, 높이와 손목 각도를 일정하게 유지한 채 느리게 지나갑니다.
-- **허용 오차 늘리기 (선택)**: 판자 모서리에 고무 날·솔을 붙이면, 꽉 잡힌 컵 림은 밀고 지나가고 헐거워진 뚜껑만 쓸려 떨어집니다. 뚜껑의 들린 쪽이 먼저 판자에 닿도록 진행 방향을 정합니다.
-- **암캠 활용 (필요할 때만)**: 실시간 조향에는 쓰지 않습니다. 통과 직전에 잡은 컵의 림 높이를 보고 그리퍼 안에서 컵이 미끄러진 만큼(Δz) 통과 높이를 옮기고, 통과 뒤 뚜껑·빨대가 남았는지 확인합니다.
-- **실험 기록**: 같은 경로를 10회 반복해 높이 편차와 분리 성공률을 `docs/experiments/` 에 남깁니다. 이 편차가 판자 높이 여유를 정하는 근거가 됩니다.
+> 12/1안의 고정 판자 밑 통과는 12/4 시험에서 뚜껑·빨대가 떨어지지 않아 뺐고(#96·#97), 12/11 코드·설정·자세도 지웠습니다 (#157). IK 변환 함수만 컵 위치 보정(#111)이 쓰므로 `board_pass.py` 에 남겨 두었습니다.
 
 ## 파일
 
 | 파일 | 내용 |
 |---|---|
 | `config.yaml` | 포트, 속도, 그리퍼 %, 기다리는 시간, 자세 이름 — **실측값은 모두 여기** |
-| `cup_arm.py` | 단계별 동작 함수 (`pick_cup`, `remove_lid`, `pass_board`, `pour`, `drop_cup`, `process_cup`, `safe_stop`) |
-| `board_pass.py` | 판자 밑 직선 통과 경유점 계산 (IK, 높이·기울기 유지). 12/4부터 안 씀 |
+| `cup_arm.py` | 단계별 동작 함수 (`pick_cup`, `remove_lid`, `pour`, `drop_cup`, `process_cup`, `safe_stop`) |
+| `board_pass.py` | 서보값 ↔ URDF 각도 변환과 손끝 위치·기울기 IK. 컵 위치 보정(#111)이 씀 (판자 경로 계산은 #157 에서 지움) |
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
 | `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게만 재고, 무거운 컵이면 `hook_ready` 도착 뒤 처진 관절만 맞춤 (12/9). 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
@@ -91,7 +81,7 @@ python check_arm.py --port $PORT          # 모터 6개 응답 확인 (팔이 �
 python teach.py --port $PORT              # config.yaml 의 자세를 차례로 저장
 python teach.py --port $PORT --list       # 저장 상태 보기
 python run_cup.py --port $PORT --slow                   # 처음엔 느리게
-python run_cup.py --port $PORT --step lid               # 한 단계만 (home, pick, lid, board, pour, drop)
+python run_cup.py --port $PORT --step lid               # 한 단계만 (home, pick, lid, pour, drop)
 python run_cup.py --port $PORT --step pick,lid --slow   # 여러 단계를 이어서 (컵을 쥔 채 뚜껑 열기 시험)
 python run_cup.py --port $PORT --count 10               # 10회 연속 (성공률 기록용)
 sudo systemctl start arm-ui               # 끝나면 팔 시험 패널을 다시 켠다 (팀 패널은 부팅 때 켜지 않음, #127)
@@ -126,7 +116,7 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **세트 자세 관절각 고치기** (#130): 고른 세트의 자세마다 관절 각도를 직접 고쳐 새 이름(또는 덮어쓰기, 이전 파일은 `.bak-edit-…`)으로 저장합니다. 지금 동작에 쓰려면 저장한 세트를 「불러오기」 합니다. 「새시도4_2단계_후크_개선_」 세트는 덮어쓰지 않습니다.
 - **컵 무게 보정** (#131): `lift_cup` 에 도착하면 처짐·부하로 무게 w 를 재고, 배운 보정각 Δθ(w) 를 `lift_cup`·`hook_ready` 에만 더합니다 (`hook_engage` 부터는 티칭값 그대로). **12/9 부터는 비율 보정을 끄고(`weight_comp.poses: []`) 무거운 컵(무게 지수 `hold_min_w` 이상)만 `hook_ready` 에 도착한 뒤 처진 관절을 더 보내 티칭한 자리에 맞춥니다** (`weight_comp.hold_*`). 비율 보정은 컵을 위보다 몸 쪽으로 더 옮겨 보정각이 클수록 실패했습니다. 처음엔 학습값이 0 이라 보정도 0 — 빈 컵을 든 채 「빈 컵 영점」 → 무거운 컵에 시험 보정각(+2° 등)으로 실행 → 뚜껑이 열리면 「성공」으로 배웁니다. 학습값은 `data/hook_rls.json` (Git 에 안 올림), 끄려면 `config.yaml` `weight_comp.enabled: false`.
-- **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다. 판자 통과는 `config.yaml` `board.enabled` 가 true 일 때만 보입니다.
+- **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다.
 - **결과 기록**: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl` 에 쌓습니다.
 - 그 밖에 그리퍼 버튼, 컨베이어 벨트 버튼, 비전 자동 실행이 있습니다 (#100).
 - **두 팔 캘리브레이션** (#112): 두 팔을 같은 자세로 맞춰 「기준 자세 기록」 → 「저장」하면, 따라하기가 기준 자세에서 리드암과 **같은 각도**로 움직입니다 (`data/leader_calibration.json`). 반대로 도는 관절은 「방향 반대」. 시작할 때 두 팔이 30° 넘게 다르면 시작하지 않습니다. 「로봇팔 가동범위도 새로 저장」을 켜면 베이스~손목 굽힘의 `calibration.json` min/max 를 다시 잽니다 (이전 값은 `.bak-…`, 저장된 자세가 달라지니 다시 티칭).

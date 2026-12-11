@@ -41,10 +41,6 @@
   #torqueAll { padding:9px 16px; font-size:15px; font-weight:700; background:var(--pri); color:#fff; }
   #torqueAll.on { background:var(--bad); }
   .ghost { padding:9px 14px; background:#eceef1; font-size:14px; }
-  .simbar { background:#f6f7f9; border-radius:12px; padding:8px 10px; }
-  #simNext { padding:9px 18px; font-size:15px; font-weight:700; background:var(--ok); color:#fff; }
-  #simState { min-width:120px; text-align:center; font-weight:700; font-variant-numeric:tabular-nums; }
-  .simbar button:disabled { opacity:.4; cursor:not-allowed; }
   .joints { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; }
   .joint { border:1px solid var(--line); border-radius:12px; padding:12px; }
   .joint.offline { opacity:.45; }
@@ -103,13 +99,6 @@
       <span class="seg" id="speeds"></span>
       <button class="ghost" onclick="api('stop',{})">멈춤</button>
     </div>
-    <div class="bar simbar">
-      <b>전체 흐름 시뮬레이션</b>
-      <button id="simPrev" class="ghost" onclick="simStep(-1)">◀ 이전</button>
-      <span id="simState">-</span>
-      <button id="simNext" onclick="simStep(1)">다음 ▶</button>
-      <button class="ghost" id="simReset" onclick="api('sim',{action:'reset'})">처음으로</button>
-    </div>
     <div class="hint" id="armHint"></div>
     <div class="joints" id="joints"></div>
   </div>
@@ -152,13 +141,6 @@ function toggleAll() {
   const anyOn = last.arm.joints.some(j => j.torque_enabled);
   if (anyOn && !confirm('토크를 끄면 팔이 처집니다. 손으로 받쳤나요?')) return;
   api('torque', {on: !anyOn});
-}
-function simStep(dir) {
-  if (last.sim.step === 0 && dir > 0) {
-    const name = Object.entries(last.jog.speeds).find(([, v]) => v === speed)?.[0] || speed;
-    if (!confirm(`지금 자세에서 1단계 자세로 바로 움직입니다 (속도: ${name}).\n작업 영역에 손·물건이 없나요?`)) return;
-  }
-  api('sim', {action:'step', dir, speed});
 }
 function toggleOne(id) {
   const j = last.arm.joints.find(x => x.id === id);
@@ -224,12 +206,6 @@ function render(d) {
   const anyOn = js.some(j => j.torque_enabled);
   $('torqueAll').textContent = anyOn ? '토크 끄기' : '토크 켜기';
   $('torqueAll').className = anyOn ? 'on' : '';
-  const sim = d.sim || {};
-  $('simState').textContent = sim.step ? `${sim.step} / ${sim.total}${sim.name && sim.name !== String(sim.step) ? ' · ' + sim.name : ''}${sim.running ? ' (이동 중)' : ''}`
-                                       : `시작 전 (${sim.total}단계)`;
-  $('simPrev').disabled = sim.running || sim.step <= 1;
-  $('simNext').disabled = sim.running || sim.step >= sim.total;
-  $('simReset').disabled = sim.running || sim.step === 0;
   const lost = !d.arm.connected || online === 0;
   const hint = lost
     ? '팔과 연결이 끊겼습니다. USB·모터 전원을 확인하세요. 3초마다 자동으로 다시 연결합니다. '
@@ -244,7 +220,7 @@ function render(d) {
     const dot = c.querySelector('.dot');
     dot.textContent = !j.online ? '응답 없음' : j.torque_enabled ? '토크 켜짐' : '토크 꺼짐';
     dot.className = 'dot' + (j.torque_enabled ? ' on' : '');
-    c.querySelectorAll('.btns button').forEach(x => x.disabled = !j.torque_enabled || sim.running);
+    c.querySelectorAll('.btns button').forEach(x => x.disabled = !j.torque_enabled);
     c.querySelector('.meta').textContent = j.online ? `${f(j.voltage)}V · ${j.temperature ?? '-'}°C · 부하 ${j.load ?? '-'}` : '';
   }
 

@@ -79,7 +79,7 @@ if snap["is_cup"] and snap["seq"] != last_seq:
 - [`config.yaml`](config.yaml): 카메라 인덱스(`cam1=2`, `arm_cam=3`), 해상도·FPS, 뱅크 경로 등 실측 설정 모음
 
 ### 보조·실험 모듈 (단독 테스트 및 확장용)
-- [`adaptive_hook.py`](adaptive_hook.py): 무게 변화 대응 걸쇠 보정(`WeightCompRLS`) + 실패 시 시행착오 자가학습 + DTRA 단조 3차 B-스플라인(`--no-board` 거름망 모드, `--loop` 통합 루프 포함, `arm/` 무수정). 단, 무게 보정 부분(`AdaptiveHookConfig`·`WeightCompRLS`·`measure_cup_weight`·`compute_joint_lift_deltas`)은 Pi 팔 경로의 `arm/weight_comp.py`가 실제로 씁니다 (#131).
+- [`adaptive_hook.py`](adaptive_hook.py): 무게 변화 대응 걸쇠 보정(`WeightCompRLS`) + 실패 시 시행착오 자가학습 + DTRA 단조 3차 B-스플라인(걸쇠 → 거름망 쏟기 흐름, `--loop` 통합 루프 포함, `arm/` 무수정. 판자 모드는 #157에서 뺐고 `--no-board`·`--with-board`는 호환용으로 무시). 단, 무게 보정 부분(`AdaptiveHookConfig`·`WeightCompRLS`·`measure_cup_weight`·`compute_joint_lift_deltas`)은 Pi 팔 경로의 `arm/weight_comp.py`가 실제로 씁니다 (#131).
 - [`dtra_skills.py`](dtra_skills.py) / [`so101_kinematics_np.py`](so101_kinematics_np.py): 순수 NumPy 단조 3차 스플라인(`MonotoneJointSpline`) 및 SO-101 기구학(FK/Jacobian)
 - [`enroll_cups.py`](enroll_cups.py) / [`cup_detector.py`](cup_detector.py) / [`dtra_see.py`](dtra_see.py): 터미널 CLI 컵 등록, 그림자를 뺀 배경 차이 함수(`shadow_free_diff`, `cup_classifier.py`가 씀), `StableVoter`·좌표 변환 헬퍼
 - [`teach_dtra.py`](teach_dtra.py) / [`run_dtra_arm.py`](run_dtra_arm.py) / [`babble_learn.py`](babble_learn.py) / [`handeye_calib.py`](handeye_calib.py): DTRA 단독 팔 구동·바블링·핸드아이 보정 실험 스크립트
@@ -107,10 +107,10 @@ python -m vision.enroll_cups --fake                 # 카메라 없이 연습
 
 ```powershell
 # 1) 무게 대응 걸쇠 자가학습 + 거름망 모드 (arm/ 무수정)
-python -m vision.adaptive_hook --port fake --no-board                       # 가상 팔 시행착오 시연
+python -m vision.adaptive_hook --port fake                                  # 가상 팔 시행착오 시연
 python -m vision.adaptive_hook --port COM4 --slow --calibrate-empty         # 빈 컵 영점 1회
-python -m vision.adaptive_hook --port COM4 --slow --no-board --manual-check # 수동(y/n) 무게 학습
-python -m vision.adaptive_hook --port COM4 --slow --no-board --loop --arm-cam --pi-host <Pi IP>
+python -m vision.adaptive_hook --port COM4 --slow --manual-check            # 수동(y/n) 무게 학습
+python -m vision.adaptive_hook --port COM4 --slow --loop --arm-cam --pi-host <Pi IP>
 
 # 2) DTRA 스킬 등록·단독 구동 및 바블링 실험 (단독 실험용)
 python -m vision.teach_dtra --port fake

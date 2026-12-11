@@ -160,7 +160,7 @@ function toggleConn(){
   } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n팀 패널(8000)은 켜지 않습니다. 필요하면 손으로 켜 주세요.')) api('disconnect',{});
 }
 function drawJog(){$('jogsteps').innerHTML='<span class="pill">한 번에</span>'+S.jog_steps.map(v=>`<button class="${jog===v?'primary':''}" onclick="jog=${v};drawJog()">${v}°</button>`).join('')}
-const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',board:'판자 통과',pour:'붓기',drop:'버리기'};
+const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',pour:'붓기',drop:'버리기'};
 async function api(name,body={}){
   const r=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const d=await r.json(); $('msg').textContent=(d.ok?'':'⚠ ')+d.msg; $('msg').style.color=d.ok?'var(--green)':'var(--red)'; poll();

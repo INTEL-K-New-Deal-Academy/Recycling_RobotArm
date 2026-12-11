@@ -51,9 +51,8 @@ PI_ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00"   #
 PI_LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D044806-if00"  # 리드암 (2026-12-03 연결)
 WEB_PORT = 8001                     # 팀 패널(8000)과 겹치지 않게
 JOINT_KO = {1: "베이스", 2: "어깨", 3: "팔꿈치", 4: "손목 굽힘", 5: "손목 회전", 6: "그리퍼"}
-# 화면에서 고를 수 있는 단계. 판자 통과는 config.yaml board.enabled 가 true 일 때만 (12/4 회의로 일단 끔, #96)
-RUN_STEPS = [s for s in STEPS if s != "all"
-             and (s != "board" or load_config().get("board", {}).get("enabled", True))]
+# 화면에서 고를 수 있는 단계
+RUN_STEPS = [s for s in STEPS if s != "all"]
 TRIALS_FILE = DATA_DIR / "trials.jsonl"     # 시험 결과 한 줄에 하나
 FOLLOW_JOINTS = (1, 2, 3, 4, 5)     # 리드암을 따라 하는 관절 (그리퍼 제외)
 FOLLOW_HZ = 20                      # 따라하기 갱신 횟수 (초당)
@@ -667,7 +666,7 @@ def _cuparm_init_scaled(self, robot, config, *, slow=False):
     v = _pct_to_ticks(pct)
     if slow:
         v = min(v, int(config["speed"]["test"]))
-    for a in ("speed_normal", "speed_carry", "speed_hook", "speed_board"):
+    for a in ("speed_normal", "speed_carry", "speed_hook"):
         if hasattr(self, a):
             setattr(self, a, v)
 
@@ -814,15 +813,6 @@ def _go_with_pose_speed(self, key, speed=None):
 
 
 CupArm.go = _go_with_pose_speed
-
-_orig_straight = CupArm._straight_to
-
-
-def _straight_with_pose_speed(self, key, speed):
-    return _orig_straight(self, key, _ps_override(self, key, speed))
-
-
-CupArm._straight_to = _straight_with_pose_speed
 
 _orig_cmd3 = ArmUI.cmd
 

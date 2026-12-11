@@ -125,13 +125,13 @@ def test_speed_is_saved_and_reloaded(ui):
 def test_add_and_delete_pose(ui):
     ui.cmd("seq_add", {"name": "lift_high", "step": "pick", "after": "lift_cup"})
     ui.cmd("seq_add", {"name": "pre_grip", "step": "pick", "after": "approach_cup"})
-    assert A.STEP_POSES["pick"] == ["approach_cup", "pre_grip", "grip_cup", "lift_cup", "lift_high"]
+    assert A.STEP_POSES["pick"] == ["approach_cup", "pre_grip", "approach_grip", "grip_cup", "lift_cup", "lift_high"]
     assert "lift_high" in ui.state()["poses"]      # 화면에 「지금 자세 저장」이 생긴다
     ui.cmd("seq_delete", {"keys": ["approach_cup"]})
     assert "approach_cup" not in A.STEP_POSES["pick"]
     assert json.loads(A.SEQ_FILE.read_text(encoding="utf-8"))["pick"][0] == "pre_grip"   # 재시작해도 남음
     ui.cmd("seq_reset", {})
-    assert A.STEP_POSES["pick"] == ["approach_cup", "grip_cup", "lift_cup"]
+    assert A.STEP_POSES["pick"] == ["approach_cup", "approach_grip", "grip_cup", "lift_cup"]
 
 
 @pytest.mark.parametrize("body, msg", [
@@ -161,11 +161,11 @@ def test_run_order_follows_list_and_keeps_gripper(ui, monkeypatch):
         A.STEPS[s](arm)
     c, h = arm.speed_carry, arm.speed_hook
     assert calls == [
-        ("grip", "open"), ("go", "approach_cup", None), ("go", "grip_cup", None), ("grip", "hold"),
-        ("go", "lift_cup", c), ("go", "lift_high", c),
+        ("grip", "open"), ("go", "approach_cup", None), ("go", "approach_grip", None), ("go", "grip_cup", None),
+        ("grip", "hold"), ("go", "lift_cup", c), ("go", "lift_high", c),
         ("go", "hook_ready", c), ("go", "hook_engage", h), ("go", "hook_pull", h), ("go", "hook_clear", h),
-        ("go", "pour_ready", c), ("go", "pour_tilt", c), ("go", "pour_ready", None),
-        ("go", "paper_bin", None), ("grip", "release"),
+        ("go", "pour_ready", c), ("go", "pour_positon", c), ("go", "pour_tilt", c), ("go", "pour_ready", None),
+        ("go", "paper_bin", None), ("grip", "release"), ("go", "cup_drop", None), ("go", "come_back_home", None),
     ]
 
 
@@ -173,7 +173,7 @@ def test_seq_add_first(ui):
     """「맨 앞에」로 단계의 첫 자세 앞에 넣는다 (#149)"""
     msg = ui.cmd("seq_add", {"name": "pre_approach", "step": "pick", "after": A.SEQ_FIRST})
     assert "맨 앞" in msg
-    assert A.STEP_POSES["pick"] == ["pre_approach", "approach_cup", "grip_cup", "lift_cup"]
+    assert A.STEP_POSES["pick"] == ["pre_approach", "approach_cup", "approach_grip", "grip_cup", "lift_cup"]
     ui.cmd("seq_add", {"name": "tail", "step": "pick", "after": ""})          # 빈 값은 예전처럼 맨 끝
     assert A.STEP_POSES["pick"][-1] == "tail"
 
@@ -191,7 +191,7 @@ def test_front_pose_keeps_lid_speed_and_pour_return(ui, monkeypatch):
     c, h = arm.speed_carry, arm.speed_hook
     assert calls == [
         ("to_hook", c), ("hook_ready", c), ("hook_engage", h), ("hook_pull", h), ("hook_clear", h),
-        ("to_pour", c), ("pour_ready", c), ("pour_tilt", c), ("pour_ready", None),
+        ("to_pour", c), ("pour_ready", c), ("pour_positon", c), ("pour_tilt", c), ("pour_ready", None),
     ]
 
 

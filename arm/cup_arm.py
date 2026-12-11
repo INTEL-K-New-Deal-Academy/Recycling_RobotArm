@@ -3,7 +3,7 @@
 동작 순서 (12/4 변경, #96·#98):
     대기 → 컵 중간 잡고 들기 → 3D 프린트 걸쇠에 뚜껑 가장자리 걸어 열기
     → 거름망 통 위에서 컵을 쏟아 뚜껑·빨대·얼음·음료를 함께 버리기 → 쓰레기통에 빈 컵 버리기 → 대기
-    (판자 밑 통과는 12/4 시험에서 뚜껑·빨대가 떨어지지 않아 쓰지 않는다 — config.yaml board.enabled: false)
+    (판자 밑 통과는 12/4 시험에서 뚜껑·빨대가 떨어지지 않아 빼고, 12/11 코드도 지웠다 — #96·#157)
 
 거름망 통·쓰레기통은 실물 없이 가상 위치다 (2026-12-01 결정). 그 자세로 가서 쏟거나 놓기만 한다.
 
@@ -26,9 +26,7 @@ from typing import Optional
 
 import yaml
 
-from board_pass import straight_waypoints
 from soarm import Robot, RobotError
-from soarm.robot import deg_to_pos, pos_to_deg
 from weight_comp import WeightComp
 
 log = logging.getLogger("arm")
@@ -53,10 +51,7 @@ class CupArm:
         self.speed_normal = sp["test"] if slow else sp["normal"]
         self.speed_carry = sp["test"] if slow else sp["slow"]
         self.speed_hook = min(sp["test"], sp["hook"]) if slow else sp["hook"]
-        self.speed_board = min(sp["test"], sp["board"]) if slow else sp["board"]
         self.timeout = float(config.get("pose_timeout_sec", 10.0))
-        # 판자 통과를 할지 (config.yaml board.enabled, 12/4 회의로 일단 끔). 없으면 예전처럼 한다
-        self.use_board = bool(config.get("board", {}).get("enabled", True))
         # 자세 사이 이동 (#120). config.yaml motion 이 없으면(예전 설정 파일) 아래 기본값
         motion = config.get("motion") or {}
         self.sync = bool(motion.get("sync_joints", True))       # 모든 관절이 같은 때 도착
@@ -200,6 +195,7 @@ class CupArm:
         """컵에 다가가 중간~아래를 잡고 들어 올린다 (위쪽은 고리가 들어갈 자리로 비워 둔다)"""
         self.grip("open")
         self.go("approach_cup")
+        self.go("approach_grip")
         self.go("grip_cup")
         self.grip("hold")
         self.go("lift_cup", speed=self.speed_carry)
@@ -216,38 +212,10 @@ class CupArm:
         self.go("hook_clear", speed=self.speed_hook)
         time.sleep(self.cfg["wait"]["lid_drop_sec"])
 
-    def pass_board(self) -> None:
-        """컵을 세운 채 고정 판자 밑을 직선으로 지나가, 판자에 열린 뚜껑·빨대가 걸려 (가상) 플라스틱함으로 떨어지게 한다 (#60).
-
-        뚜껑이 없던 컵도 항상 지나간다 (빨대만 꽂혀 있을 수 있음).
-        판자 아래 구간은 IK 경유점으로 높이·기울기를 일정하게 유지한 채 느리게 간다 (arm/README.md).
-        경로를 못 만들면 움직이기 전에 PathError — 메인 프로그램이 safe_stop 한다.
-        """
-        self.go("board_start", speed=self.speed_carry)
-        self._straight_to("board_end", speed=self.speed_board)
-        time.sleep(self.cfg["wait"]["board_drop_sec"])
-
-    def _straight_to(self, key: str, speed: int) -> None:
-        """지금 자세 → key 자세를 손끝 직선으로. 가상 팔에서 자세가 없으면 go() 처럼 건너뛴다"""
-        name = self.cfg["poses"][key]
-        saved = self.bot.poses()
-        if self.is_fake and name not in saved:
-            self.go(key, speed=speed)
-            return
-        if name not in saved:
-            raise RobotError(f"자세 '{name}' 이 없습니다. teach.py 로 먼저 저장하세요")
-        end = {sid: deg_to_pos(a) for sid, a in saved[name]["angles"].items()}
-        path = straight_waypoints(self.bot.positions(), end, step_m=self.cfg["board"]["step_mm"] / 1000)
-        log.info("판자 밑 직선 통과: 경유점 %d개 → %s", len(path), name)
-        for wp in path[:-1]:
-            self.bot.move_all({sid: pos_to_deg(p) for sid, p in wp.items()}, speed=speed)
-            self.bot.wait_until_settled(tolerance_deg=self.cfg["board"]["waypoint_tol_deg"],
-                                        timeout=self.timeout)
-        self.go(key, speed=speed)                 # 마지막은 티칭한 자세 그대로
-
     def pour(self) -> None:
         """(가상) 배수통 위에서 기울여 음료와 얼음을 한꺼번에 버린다"""
         self.go("pour_ready", speed=self.speed_carry)
+        self.go("pour_positon", speed=self.speed_carry)
         self.go("pour_tilt", speed=self.speed_carry)
         time.sleep(self.cfg["wait"]["pour_sec"])
         self.go("pour_ready")
@@ -256,15 +224,13 @@ class CupArm:
         """(가상) 종이류함 위치에서 빈 컵을 놓는다"""
         self.go("paper_bin")
         self.grip("release")
+        self.go("cup_drop")
+        self.go("come_back_home")
 
     def process_cup(self) -> None:
-        """컵 하나 전체 처리. 끝나면 대기 자세. board.enabled 가 false 면 판자 통과를 건너뛴다"""
+        """컵 하나 전체 처리. 끝나면 대기 자세"""
         self.pick_cup()
         self.remove_lid()
-        if self.use_board:
-            self.pass_board()
-        else:
-            log.info("판자 통과 건너뜀 (config.yaml board.enabled: false)")
         self.pour()
         self.drop_cup()
         self.home()

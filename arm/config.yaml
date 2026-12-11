@@ -11,16 +11,9 @@ speed:
   slow: 80            # 음료가 든 컵을 옮길 때. 출렁임·넘침 방지  # TODO: 실기 확인 필요
   test: 60            # 처음 시험하는 동작 (--slow 옵션)
   hook: 50            # 고리에 걸고 당기는 동작. 빠르면 뚜껑이 튀거나 음료가 출렁인다  # TODO: 실기 확인 필요
-  board: 50           # 판자 밑 직선 통과 (12/4부터 안 씀, board.enabled: false)
 
-# 판자 밑 직선 통과 (#60) — 12/4부터 안 씀. 다시 쓸 때를 위해 값과 코드는 남겨 둔다
-# board_start → board_end 를 IK 경유점으로 나눠 높이·기울기를 일정하게 유지한다
-board:
-  # 12/4 회의: 판자 통과는 일단 뺀다 — 시험에서 빨대가 꺾인 채 판자 밑을 지나가고 뚜껑·빨대가 떨어지지 않았다.
-  # false 면 뚜껑을 연 뒤 바로 붓기로 간다 (거름망 통 위에서 뚜껑·빨대·얼음·음료를 한 번에). true 로 바꾸면 다시 지나간다
-  enabled: false
-  step_mm: 10         # 경유점 간격. 작을수록 직선에 가깝지만 느려진다  # TODO: 실기 확인 필요
-  waypoint_tol_deg: 2.0  # 경유점마다 이 정도 안으로 들어오면 다음으로 (멈칫거림 줄이기)  # TODO: 실기 확인 필요
+# 판자 밑 통과(#60)는 12/4 시험에서 뚜껑·빨대가 떨어지지 않아 빼고, 12/11 코드·설정도 지웠다 (#157).
+# 뚜껑을 연 뒤 바로 거름망 통 위에서 쏟는다
 
 # 자세 사이 이동 (#120)
 motion:
@@ -85,14 +78,15 @@ gripper:
 wait:
   grip_settle_sec: 0.3  # 그리퍼를 열고 닫은 뒤 잠깐 기다림
   lid_drop_sec: 0.5   # 걸쇠에서 뚜껑을 벗긴 뒤 컵이 흔들림을 멈출 때까지  # TODO: 실기 확인 필요
-  board_drop_sec: 0.5 # 판자에 걸린 뚜껑·빨대가 다 떨어질 때까지 (12/4부터 안 씀)
   pour_sec: 3.0      # 기울인 채로 뚜껑·빨대·얼음·음료가 다 빠질 때까지  # TODO: 실기 확인 필요
 
-# 동작 순서에 쓰는 자세 이름. 각 자세는 teach.py 로 실제 팔을 손으로 옮겨 저장한다 (data/poses.json)
+# 동작 순서에 쓰는 자세 이름. 각 자세는 팔 시험 패널(또는 teach.py)에서 실제 팔을 옮겨 저장한다 (data/poses.json)
 # 걸쇠·거름망 통·쓰레기통 위치가 실험으로 바뀌면 자세만 다시 저장하면 된다
+# 단계별 순서의 기본값은 run_cup.py STEP_POSES. Pi 팔 시험 패널은 화면에서 바꾼 순서(data/step_sequence.json)를 쓴다
 poses:
   home: home                    # 대기 자세. Ctrl+C 로 멈출 때도 여기로 돌아간 뒤 토크를 끈다
   approach_cup: approach_cup    # 벨트 위 컵 옆, 그리퍼를 연 채 다가가기 직전
+  approach_grip: approach_grip  # 컵을 감싸기 바로 앞. 팔 시험 패널에서 추가 (#112), 팔캠 컵 위치 보정을 여기서 본다 (#111)
   grip_cup: grip_cup            # 그리퍼가 컵 중간~아래를 감싸는 위치 (위쪽은 고리 자리로 비워 둠)
   lift_cup: lift_cup            # 컵을 벨트에서 들어 올린 위치. 팔캠으로 잡기 성공 여부를 본다
   # 뚜껑 제거: 고정된 3D 프린트 고리에 뚜껑 가장자리(스커트)를 걸고, 컵을 내리며 기울여 벗긴다
@@ -100,11 +94,9 @@ poses:
   hook_engage: hook_engage      # 컵을 살짝 내려 스커트 아래 가장자리가 고리 끝에 얹힌 위치
   hook_pull: hook_pull          # 더 내리면서 고리 반대쪽으로 기울인 위치. 뚜껑이 한쪽부터 벗겨짐
   hook_clear: hook_clear        # 고리에서 떨어진 위치. 뚜껑·빨대는 거름망 통 위에서 음료와 함께 쏟는다
-  # 판자 밑 통과 (#60) — 12/4부터 안 씀 (board.enabled: false). 다시 쓰면 두 자세는 컵 기울기를 같게 티칭한다
-  board_start: board_start      # 판자 앞. 컵을 세운 채 컵 림이 판자 아래 모서리보다 조금 낮은 높이
-  board_end: board_end          # 판자를 완전히 지난 위치. board_start 와 같은 높이
-  check_lid: check_lid          # (제안) hook_clear 뒤 팔캠으로 뚜껑이 열렸는지 보는 자세. 안 열렸으면 걸쇠를 다시 (최대 3회)
-  board_bypass: board_bypass    # (제안, 판자 쓸 때만) 뚜껑 제거 재시도 때 판자를 피해 걸쇠 쪽으로 돌아가는 경유 자세
   pour_ready: pour_ready        # 가상 거름망 통 바로 위, 컵은 아직 서 있음
+  pour_positon: pour_positon    # pour_ready 와 pour_tilt 사이 경유 자세. 팔 시험 패널에서 추가 (#112). 이름 철자는 Pi 저장값 그대로
   pour_tilt: pour_tilt          # 거름망 통 위에서 컵을 뒤집은 자세. 한 번만 쏟는다
   paper_bin: paper_bin          # 가상 쓰레기통 위치 (실물 없음, 2026-12-01 결정). 여기서 그리퍼를 열어 빈 컵을 놓는다
+  cup_drop: cup_drop            # paper_bin 에서 컵을 놓은 뒤 지나가는 자세. 팔 시험 패널에서 추가 (#112)
+  come_back_home: come_back_home  # 대기 자세로 돌아가기 전 경유 자세. 팔 시험 패널에서 추가 (#112)

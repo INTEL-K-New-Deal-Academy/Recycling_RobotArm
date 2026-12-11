@@ -53,12 +53,6 @@ HOME_SPEED = 60
 STATUS_EVERY_SEC = 1.0           # 모터·Pi 상태를 다시 읽는 간격
 LOW_MOTOR_V = 11.0               # 모터 전압이 이보다 낮으면 경고. 2026-11-30 실측 12.2~12.3V (12V 모터, 벨트 꺼짐)
 LOW_PI_5V = 4.85                 # Pi 5V 입력이 이보다 낮으면 경고 (Pi 5 권장 5.1V)
-# 전체 흐름 시뮬레이션: sim_sequence.json 의 자세를 이전/다음 버튼으로 한 단계씩 간다
-SIM_FILE = HERE / "sim_sequence.json"
-SIM_KEYS = {"base": 1, "shoulder": 2, "elbow": 3, "wrist_flex": 4, "wrist_roll": 5, "gripper": 6}
-SIM_TOLERANCE_DEG = 2.0          # 목표와 이만큼 가까우면 도착으로 본다
-SIM_STALL_SEC = 0.6              # 이만큼 안 움직이면 도착으로 본다 (컵을 쥔 그리퍼처럼 목표까지 못 가는 경우)
-SIM_EXTRA_TIMEOUT = 4.0          # 단계 제한 시간 = 가장 많이 도는 관절 각도 / 속도 + 이 값
 
 
 # ── 벨트 ────────────────────────────────────────────────────────────────
@@ -157,14 +151,6 @@ class Panel:
         self.log: deque = deque(maxlen=200)
         self._stop = threading.Event()
         self._dead_polls = 0
-        try:
-            total = len(load_sim_steps())
-        except Exception as e:  # noqa: BLE001 — 파일이 잘못돼도 패널은 켠다 (누를 때 다시 읽고 에러를 보여 줌)
-            total = 0
-            print(f"{SIM_FILE.name} 읽기 실패: {e}", flush=True)
-        # step: 마지막으로 보낸 단계 (0 = 아직 시작 안 함)
-        self.sim = {"running": False, "step": 0, "total": total, "name": ""}
-        self._sim_cancel = threading.Event()
         self.connect_arm()
 
     def note(self, msg: str) -> None:
@@ -237,7 +223,6 @@ class Panel:
             "stats": self.stats, "stats_since": self.stats_since,
             "limits": {"motor_v": LOW_MOTOR_V, "pi_5v": LOW_PI_5V},
             "jog": {"steps": JOG_STEPS_DEG, "speeds": JOG_SPEEDS},
-            "sim": self.sim,
             "log": list(self.log)[-40:],
             "now": time.time(),
         }
@@ -254,15 +239,7 @@ class Panel:
         elif name == "reconnect":
             self.connect_arm()
             return "팔 다시 연결" if self.bot else f"팔 연결 실패: {self.arm_error}"
-        elif name == "sim":
-            action = body.get("action", "step")
-            msg = (self.start_sim(body) if action == "step" else self.reset_sim() if action == "reset"
-                   else self.cancel_sim())
         else:
-            if name in ("stop", "torque"):
-                self.cancel_sim()           # 멈춤·토크 버튼은 시뮬레이션보다 먼저
-            elif self.sim["running"]:
-                raise RuntimeError("시뮬레이션 중입니다. 먼저 멈춰 주세요")
             msg = self._arm_cmd(name, body)
         self.note(msg)
         return msg
@@ -300,103 +277,8 @@ class Panel:
                 return f"{JOINT_NAMES[joint - 1]} {deg:+g}° (속도 {speed})"
         raise ValueError(f"모르는 명령: {name}")
 
-    # 전체 흐름 시뮬레이션
-    def start_sim(self, body: dict) -> str:
-        """한 단계씩: dir=+1 다음 자세, dir=-1 이전 자세. 누를 때마다 sim_sequence.json 을 다시 읽는다"""
-        if self.sim["running"]:
-            raise RuntimeError("아직 이동 중입니다")
-        if self.bot is None:
-            raise RuntimeError("팔이 연결되지 않았습니다")
-        speed = int(body.get("speed") or JOG_SPEEDS["느리게"])
-        if speed not in JOG_SPEEDS.values():
-            raise ValueError(f"속도는 {list(JOG_SPEEDS.values())} 중 하나")
-        direction = -1 if int(body.get("dir", 1)) < 0 else 1
-        steps = load_sim_steps()
-        i = self.sim["step"] + direction
-        if not 1 <= i <= len(steps):
-            raise ValueError("첫 단계입니다" if direction < 0 else "마지막 단계입니다")
-        with self.arm_lock:
-            if not self.bot.is_locked():
-                raise RuntimeError("토크가 꺼진 관절이 있습니다. 먼저 토크를 켜 주세요")
-        self._sim_cancel.clear()
-        st = steps[i - 1]
-        self.sim = {"running": True, "step": i, "total": len(steps), "name": st["name"]}
-        self._sim_thread = threading.Thread(target=self._sim_run, args=(st, direction, speed), daemon=True)
-        self._sim_thread.start()
-        return f"{'다음' if direction > 0 else '이전'} 자세로: {i}/{len(steps)} {st['name']} (속도 {speed})"
-
-    def reset_sim(self) -> str:
-        self.cancel_sim()
-        self.sim = {"running": False, "step": 0, "total": self.sim["total"], "name": ""}
-        return "시뮬레이션 처음으로 (팔은 그대로, 다음을 누르면 1단계로 갑니다)"
-
-    def cancel_sim(self) -> str:
-        if not self.sim["running"]:
-            return "이동 중이 아닙니다"
-        self._sim_cancel.set()
-        self._sim_thread.join(timeout=3)
-        return "시뮬레이션 이동 중지"
-
-    def _sim_run(self, st: dict, direction: int, speed: int) -> None:
-        deg_per_sec = speed * 360 / 4096
-        try:
-            self.note(f"시뮬레이션 {self.sim['step']}/{self.sim['total']}: {st['name']}")
-            # 앞으로 갈 때는 팔 관절 먼저, 도착한 뒤 그리퍼 (자리에 간 다음 집거나 놓도록).
-            # 뒤로 갈 때는 거꾸로 되감도록 그리퍼 먼저, 그다음 팔 관절
-            arm_part = {sid: a for sid, a in st["angles"].items() if sid != 6}
-            parts = [arm_part, {6: st["angles"][6]}]
-            for part in parts if direction > 0 else reversed(parts):
-                if not self._sim_move(part, speed, deg_per_sec):
-                    return
-        except Exception as e:  # noqa: BLE001 — 실패 이유를 로그에 남기고 그 자리에서 멈춘다
-            self.note(f"시뮬레이션 실패: {e}")
-            try:
-                with self.arm_lock:
-                    if self.bot is not None:
-                        self.bot.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        finally:
-            if self._sim_cancel.is_set():
-                self.note("시뮬레이션 중지됨")
-            self.sim = {**self.sim, "running": False}
-
-    def _sim_move(self, target: dict[int, float], speed: int, deg_per_sec: float) -> bool:
-        """target 각도로 보내고 도착(또는 멈춤)까지 기다린다. 중지되면 False"""
-        with self.arm_lock:
-            if self._sim_cancel.is_set():
-                return False
-            now = self.bot.angles()
-            target = {sid: a for sid, a in target.items()
-                      if now.get(sid) is None or abs(now[sid] - a) > SIM_TOLERANCE_DEG / 2}
-            if not target:
-                return True
-            self.bot.move_all(target, speed)
-        biggest = max(abs((now.get(s) or 0) - a) for s, a in target.items())
-        deadline = time.time() + biggest / deg_per_sec + SIM_EXTRA_TIMEOUT
-        prev, still_since = None, None
-        while time.time() < deadline:
-            if self._sim_cancel.wait(0.1):
-                return False
-            with self.arm_lock:
-                now = self.bot.angles()
-            if all(now.get(s) is not None and abs(now[s] - a) <= SIM_TOLERANCE_DEG for s, a in target.items()):
-                return True
-            if prev is not None and all(now.get(s) is not None and prev.get(s) is not None
-                                        and abs(now[s] - prev[s]) <= 0.3 for s in target):
-                still_since = still_since or time.time()
-                if time.time() - still_since >= SIM_STALL_SEC:
-                    return True
-            else:
-                still_since = None
-            prev = now
-        self.note("시뮬레이션: 제한 시간 안에 도착하지 못해 다음 단계로 넘어갑니다")
-        return True
-
     # 끝내기: 벨트 끄기 → home → 토크 끄기
     def shutdown(self) -> None:
-        if self.sim["running"]:
-            self.cancel_sim()
         self._stop.set()
         try:
             self.belt.close()
@@ -423,21 +305,6 @@ class Panel:
                 self.note("끝내기: 토크 끔")
             finally:
                 bot.close()
-
-
-def load_sim_steps() -> list[dict]:
-    """sim_sequence.json → [{"name", "angles": {관절 ID: 각도}}]. 누를 때마다 다시 읽어 파일만 고쳐도 반영된다"""
-    data = json.loads(SIM_FILE.read_text(encoding="utf-8"))
-    steps = []
-    for i, st in enumerate(data["steps"], 1):
-        missing = [k for k in SIM_KEYS if k not in st]
-        if missing:
-            raise ValueError(f"{SIM_FILE.name} {i}번째 단계에 {missing} 값이 없습니다")
-        steps.append({"name": st.get("name") or str(i),
-                      "angles": {sid: float(st[k]) for k, sid in SIM_KEYS.items()}})
-    if not steps:
-        raise ValueError(f"{SIM_FILE.name} 에 단계가 없습니다")
-    return steps
 
 
 # ── 웹 ──────────────────────────────────────────────────────────────────

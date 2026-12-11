@@ -6,14 +6,14 @@
   1. `lift_cup` 도달 직후 어깨(2)·팔꿈치(3)·손목피치(4)의 **서보 처짐(`목표각 - 실제각`)**과
      **모터 부하(`Present_Load`, 레지스터 60)**를 다중 샘플 평균으로 읽어 **무게 지수 `w`**를 측정한다.
   2. 온라인 최소자승법(`WeightCompRLS`, `robot_state/memory/hook_rls.json`)으로 무게 `w`에 필요한
-     걸쇠·판자 높이 보상각 `Δθ(w) = θ0 + k·w` (안전 상한 `±6°`)를 미리 계산해 적용한다.
+     걸쇠 높이 보상각 `Δθ(w) = θ0 + k·w` (안전 상한 `±6°`)를 미리 계산해 적용한다.
      (`+Δθ` = SO-101 기구학 기준 컵 수평을 유지하며 `+Z` 수직 상승)
-  3. `remove_lid → pass_board` 직후 `check_lid` 자세에서 **암캠(`:8766` `GET /cup`의 `has_lid`)**
+  3. 걸쇠로 뚜껑을 연 직후(`hook_clear`) **암캠(`:8766` `GET /cup`의 `has_lid`)**
      또는 `--manual-check`로 뚜껑 제거 성공 여부를 판정한다:
-       - 성공(`has_lid == False`): 이번 `(w, Δθ)`를 RLS 메모리에 강화 저장 → 바로 `pour → drop → home`.
-       - 실패(`has_lid == True`): `board_bypass`로 판자를 피해 복귀 후 탐색 스케줄(`+2°, -2°, +4°`)로
+       - 성공(`has_lid == False`): 이번 `(w, Δθ)`를 RLS 메모리에 강화 저장 → 바로 거름망 통에 `pour → drop → home`.
+       - 실패(`has_lid == True`): 탐색 스케줄(`+2°, -2°, +4°`)로 보정각을 바꿔
          최대 3회 시행착오 재시도 → 성공한 `(w, Δθ)`를 RLS에 즉시 학습해 다음부터 첫 시도 성공!
-  ※ 2·3번의 판자(`pass_board`·`board_bypass`) 흐름은 12/4에 판자를 쓰지 않기로 하면서(#96·#98) 시연에서 쓰지 않는다.
+  ※ 고정 판자 통과 흐름은 12/4에 판자를 쓰지 않기로 하면서(#96·#98) 코드에서도 뺐다 (#157).
      지금 Pi 팔 경로에서는 무게 보정 부분(`AdaptiveHookConfig`, `WeightCompRLS`, `measure_cup_weight`,
      `compute_joint_lift_deltas`)만 `arm/weight_comp.py`가 가져다 쓴다 (#131). 나머지는 노트북 단독 실험용이다.
 
@@ -50,7 +50,7 @@ DEFAULT_HOOK_RLS_PATH = Path("robot_state/memory/hook_rls.json")
 DEFAULT_WEIGHT_LOG_PATH = Path("robot_state/logs/weight_monitor.jsonl")
 ARM_STATUS_PATH = Path("robot_state/arm_status.json")
 LIFT_JOINTS: Tuple[int, ...] = (2, 3, 4)  # 어깨(2), 팔꿈치(3), 손목피치(4) — 중력 처짐 주요 관절
-HOOK_COMP_POSES: Tuple[str, ...] = ("hook_engage", "hook_pull", "board_start", "board_end")
+HOOK_COMP_POSES: Tuple[str, ...] = ("hook_engage", "hook_pull")
 _POSE_LOG_RE = re.compile(r"자세\s*이동\s*:\s*([A-Za-z0-9_.-]+)")
 
 
@@ -108,10 +108,8 @@ class AdaptiveHookConfig:
     empty_load_baseline: float = 0.0
     # Pi 원격 빈 컵 `lift_cup` 기준 각도 (`--pi-calibrate-empty`로 저장, poses.json 동기화 없이 상대 처짐 측정)
     empty_ref_angles_deg: Dict[int, float] = field(default_factory=dict)
-    # `check_lid` 도착 후 암캠 StableVoter(n=3) 신선 프레임 확정 대기 (초)
+    # 걸쇠 동작이 끝난 뒤 암캠 StableVoter(n=3) 신선 프레임 확정 대기 (초)
     lid_check_wait_sec: float = 0.65
-    # True(거름망 모드, 12/4 회의 #96/#98 기본값): 판자 통과를 생략하고 걸쇠 해제 후 바로 거름망 쏟기로 이동
-    skip_board: bool = True
 
 
 class WeightCompRLS:
@@ -372,41 +370,6 @@ def _go_pose_with_lift_offset(
     arm.bot.wait_until_settled(timeout=arm.timeout)
 
 
-def _straight_to_with_lift_offset(
-    arm,
-    pose_key: str,
-    lift_delta_deg: float,
-    speed: int,
-    cfg: AdaptiveHookConfig,
-) -> None:
-    """`board_end` 직선 통과 시에도 `board_start`와 동일한 `lift_delta_deg`를 적용해 수평 경로를 유지한다."""
-    if abs(lift_delta_deg) < 1e-3:
-        arm._straight_to(pose_key, speed=speed)
-        return
-    angles = _pose_arm_angles_with_offset(arm, pose_key, lift_delta_deg, cfg)
-    if angles is None or not callable(getattr(arm.bot, "positions", None)):
-        arm._straight_to(pose_key, speed=speed)
-        return
-    try:
-        ensure_arm_on_path()
-        from board_pass import straight_waypoints  # noqa: E402
-        from soarm.robot import deg_to_pos, pos_to_deg  # noqa: E402
-
-        end = {sid: deg_to_pos(a) for sid, a in angles.items()}
-        step_m = float(arm.cfg.get("board", {}).get("step_mm", 15.0)) / 1000.0
-        tol_deg = float(arm.cfg.get("board", {}).get("waypoint_tol_deg", 3.0))
-        path = straight_waypoints(arm.bot.positions(), end, step_m=step_m)
-        log.info("보정 판자 밑 직선 통과: 경유점 %d개 → %s (lift_delta=%+.2f°)", len(path), pose_key, lift_delta_deg)
-        for wp in path[:-1]:
-            cmd = {sid: pos_to_deg(p) for sid, p in wp.items() if sid in ARM_JOINTS}
-            arm.bot.move_all(cmd, speed=speed)
-            arm.bot.wait_until_settled(tolerance_deg=tol_deg, timeout=arm.timeout)
-        _go_pose_with_lift_offset(arm, pose_key, lift_delta_deg, speed, cfg)
-    except Exception as e:  # noqa: BLE001
-        log.warning("보정 직선 경로 생성 실패(%s) — 기본 _straight_to 사용", e)
-        arm._straight_to(pose_key, speed=speed)
-
-
 @dataclass
 class HookTrialResult:
     """뚜껑 제거 1에피소드(최대 1 + max_retries회 시도) 결과 요약."""
@@ -441,7 +404,6 @@ class AdaptiveHookController:
             self.cfg = replace(cfg) if cfg is not None else AdaptiveHookConfig()
             self.rls = WeightCompRLS(self.cfg)
         self.rls_path = rls_path
-        self._behind_board: bool = False
 
     def calibrate_empty_cup(self, save_rls: bool = True) -> WeightReading:
         """빈 컵을 `lift_cup`에 든 상태에서 실기 영점(`empty_sag_baseline_deg`, `empty_load_baseline`)을 저장한다."""
@@ -524,26 +486,8 @@ class AdaptiveHookController:
         self.arm.bot.wait_until_settled(timeout=self.arm.timeout)
         return True
 
-    def _safe_bypass_board(self) -> None:
-        """판자 뒤(`board_end`/`check_lid`)에서 복귀 시 반드시 `board_bypass`를 경유한다 (충돌 방지)."""
-        if not self._behind_board:
-            return
-        is_real = bool(getattr(self.arm.bot, "real", False))
-        has_key = "board_bypass" in self.arm.cfg.get("poses", {})
-        if not has_key:
-            if is_real:
-                raise RuntimeError("판자 충돌 방지: 'board_bypass' 자세가 config에 없어 복귀할 수 없습니다.")
-            return
-        try:
-            self.arm.go("board_bypass", speed=self.arm.speed_carry)
-            self._behind_board = False
-        except Exception as e:
-            if is_real:
-                raise RuntimeError(f"판자 충돌 방지: 'board_bypass' 이동 실패({e}) — 직선 복귀를 차단합니다.") from e
-            self._behind_board = False
-
-    def _run_hook_and_board(self, lift_delta_deg: float) -> None:
-        """빠른 접근(`hook_ready`) 후 DTRA B-스플라인 고리 따기 → 수평 보정 직선 판자 통과를 수행한다."""
+    def _run_hook(self, lift_delta_deg: float) -> None:
+        """빠른 접근(`hook_ready`) 후 DTRA B-스플라인으로 걸쇠 뚜껑 열기(`hook_engage → hook_pull → hook_clear`)를 수행한다."""
         _write_arm_status(True, "adaptive_hook")
         # 접근 구간(lift_cup → hook_ready)은 carry 속도로 빠르게 이동해 전체 사이클 시간을 단축
         self.arm.go("hook_ready", speed=self.arm.speed_carry)
@@ -561,24 +505,13 @@ class AdaptiveHookController:
             self.arm.go("hook_clear", speed=self.arm.speed_hook)
         time.sleep(self.arm.cfg["wait"]["lid_drop_sec"])
 
-        if not self.cfg.skip_board:
-            _go_pose_with_lift_offset(self.arm, "board_start", lift_delta_deg, self.arm.speed_carry, self.cfg)
-            _straight_to_with_lift_offset(self.arm, "board_end", lift_delta_deg, self.arm.speed_board, self.cfg)
-            self._behind_board = True
-            time.sleep(self.arm.cfg["wait"]["board_drop_sec"])
-
     def _check_lid_removed(
         self,
         lid_checker: Callable[[int, float], bool],
         attempt_idx: int,
         applied_delta_deg: float,
     ) -> bool:
-        """`check_lid` 자세 정지 후 신선한 암캠/수동 확인으로 뚜껑 제거 여부를 판정한다."""
-        if "check_lid" in self.arm.cfg.get("poses", {}):
-            try:
-                self.arm.go("check_lid", speed=self.arm.speed_carry)
-            except Exception:  # noqa: BLE001 — check_lid 미티칭 시 board_end에서 그대로 확인
-                pass
+        """걸쇠 동작이 끝난 자세 그대로 신선한 암캠/수동 확인으로 뚜껑 제거 여부를 판정한다."""
         _write_arm_status(False, "check_lid")
         if self.cfg.lid_check_wait_sec > 0 and getattr(self.arm.bot, "real", False):
             time.sleep(self.cfg.lid_check_wait_sec)
@@ -591,7 +524,7 @@ class AdaptiveHookController:
         *,
         save_rls: bool = True,
     ) -> HookTrialResult:
-        """무게 보정으로 뚜껑 제거를 시도하고, 실패 시 `board_bypass` 우회 후 시행착오 탐색으로 학습한다."""
+        """무게 보정으로 뚜껑 제거를 시도하고, 실패 시 보정각을 바꿔 시행착오 탐색으로 학습한다."""
         w = weight_reading.weight_index
         init_pred = self.rls.predict(w)
         lim = float(self.cfg.max_corr_deg)
@@ -605,11 +538,8 @@ class AdaptiveHookController:
 
         tried: List[float] = []
         for idx, delta in enumerate(candidates):
-            if idx > 0:
-                _write_arm_status(True, "board_bypass")
-                self._safe_bypass_board()
             tried.append(delta)
-            self._run_hook_and_board(delta)
+            self._run_hook(delta)
             if self._check_lid_removed(lid_checker, idx, delta):
                 if weight_reading.sensor_ok:
                     learned_after = self.rls.update(w, delta)
@@ -654,7 +584,6 @@ class AdaptiveHookController:
         weight_override: Optional[WeightReading] = None,
     ) -> Optional[HookTrialResult]:
         """잡기 → 무게 측정 → (뚜껑 있으면 적응형 제거 + 자가학습) → 붓기 → 버리기 → 대기 전체 실행."""
-        self._behind_board = False
         _write_arm_status(True, "pick_cup")
         self.arm.pick_cup()
         wr = weight_override if weight_override is not None else measure_cup_weight(self.arm, self.cfg)
@@ -672,22 +601,16 @@ class AdaptiveHookController:
                 trial = self.adaptive_remove_lid(wr, lid_checker)
                 if not trial.succeeded:
                     log.error(
-                        "최대 재시도(%d회) 후에도 뚜껑이 남음 — board_bypass 경유 후 안전 대기 복귀",
+                        "최대 재시도(%d회) 후에도 뚜껑이 남음 — 안전 대기 복귀",
                         trial.attempts,
                     )
-                    self._safe_bypass_board()
                     self.arm.home()
                     return trial
-            else:
-                if not self.cfg.skip_board:
-                    self.arm.pass_board()
-                    self._behind_board = True
 
             _write_arm_status(True, "pour_drop")
             if not self._run_bspline_path(("pour_ready", "pour_tilt"), speed=self.arm.speed_carry):
                 self.arm.pour()
                 self.arm.drop_cup()
-                self._behind_board = False
                 self.arm.home()
                 return trial
             time.sleep(self.arm.cfg["wait"]["pour_sec"])
@@ -695,7 +618,6 @@ class AdaptiveHookController:
                 self.arm.go("pour_ready")
                 self.arm.go("paper_bin")
             self.arm.grip("release")
-            self._behind_board = False
             self.arm.home()
             return trial
         finally:
@@ -1256,8 +1178,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--slow", action="store_true", help="처음 실기 시험 시 느린 안전 속도(--slow)")
     ap.add_argument("--manual-check", action="store_true", help="암캠 대신 터미널 y/n으로 뚜껑 성공 여부 확인")
     ap.add_argument("--arm-cam", action="store_true", help="암캠(:8766 GET /cup)으로 뚜껑 제거 자동 판정")
-    ap.add_argument("--no-board", action="store_true", help="(기본값, 호환용) 거름망 모드: 판자 통과 생략")
-    ap.add_argument("--with-board", action="store_true", help="구형 고정 판자 통과(board_start→board_end) 모드 사용")
+    # 판자 모드는 없어졌다 (#157). 예전 명령줄이 깨지지 않게 두 옵션은 받기만 하고 무시한다.
+    ap.add_argument("--no-board", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--with-board", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--loop", action="store_true", help="cam1(:8765) 감시 + (선택 Pi 벨트) 연속 통합 루프 실행")
     ap.add_argument("--pi-host", default="", help="Pi 호스트 IP (기본: interfaces.pi_http.PI_HOST / --loop 시 비우면 벨트 시뮬)")
     ap.add_argument("--pi-port", type=int, default=8000, help="Pi 팀 패널 포트 (기본 8000)")
@@ -1290,7 +1213,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rls_path.unlink()
         print("RLS 무게 보정 기억 초기화(스냅백) 완료.")
 
-    cfg = AdaptiveHookConfig(skip_board=(not bool(args.with_board)))
+    if args.with_board:
+        log.warning("--with-board: 고정 판자 통과 모드는 없어져서 무시합니다 (#157). 거름망 모드로 실행합니다.")
+    cfg = AdaptiveHookConfig()
 
     # ── Pi :8001 원격 무게 모니터링 / 영점 보정 (시리얼 포트 무점유, 콘솔·arm_ui와 동시 실행 안전) ──
     if args.pi_monitor or args.pi_calibrate_empty:
