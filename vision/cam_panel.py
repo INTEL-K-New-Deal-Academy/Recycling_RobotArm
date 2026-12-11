@@ -36,6 +36,7 @@ import numpy as np
 STATUS = Path("robot_state/arm_status.json")
 CUP_BANK = Path("robot_state/memory/cup_bank.npz")
 CHECK_LID_BANK = Path("robot_state/memory/check_lid_bank.npz")
+ARM_CHECK_LID_BANK = Path("robot_state/memory/arm_check_lid_bank.npz")
 RECORD_DIR = Path("raw_data/recordings")
 RECORD_FPS = 15.0
 MOVING_SEC = 1.5          # 상태 파일이 이 시간 안에 바뀌었으면 "움직이는 중"
@@ -255,7 +256,8 @@ class Panel:
         self._lid_last_status: str = "UNKNOWN"
         self._prev_lid_small: Optional[np.ndarray] = None
         self._lid_motion_thresh: float = CHECK_LID_MOTION_THRESH
-        self.lid_bank = Path(lid_bank) if lid_bank is not None else CHECK_LID_BANK
+        default_lid_bank = ARM_CHECK_LID_BANK if self.role == "arm_cam" else CHECK_LID_BANK
+        self.lid_bank = Path(lid_bank) if lid_bank is not None else default_lid_bank
         self.lid_head = None
         self.check_lid: dict = _unknown_check_lid(has_roi=False, roi=None, seq=0, using_dedicated_bank=False)
         self._lid_ts: float = time.time()
@@ -295,8 +297,7 @@ class Panel:
         if not fake:
             from vision.roi import load_roi
             self.roi = load_roi(cam_index)
-            if self.role != "arm_cam":
-                self.lid_roi = load_roi(cam_index, zone="check_lid")
+            self.lid_roi = load_roi(cam_index, zone="check_lid")
         from vision.cup_classifier import CupClassifierConfig, Stage0CupClassifier
         clf = Stage0CupClassifier(
             cfg=CupClassifierConfig(
@@ -311,33 +312,33 @@ class Panel:
                 self.bank_error = str(e)
                 self.recog = {"state": "구형 기억 파일 — 아래 버튼으로 새로 학습하세요", "hint": self.bank_error}
         self.clf = clf
-        if self.role != "arm_cam":
-            from vision.check_lid_head import CheckLidHead
+        from vision.check_lid_head import CheckLidHead
 
-            # ONNX Stage-0 세션이 있으면 보조 뚜껑 구역도 공유해 추론을 ~4배 가속 (Pi 5 대응)
-            lid_stage0_fn = (
-                (lambda rgb128, _c=clf: _c._run_stage0_pair(rgb128, None)[0])
-                if clf.ort_session is not None
-                else None
-            )
-            lid_head = CheckLidHead(stage0=clf.np_stage0, stage0_fn=lid_stage0_fn)
-            if (not fake) and self.lid_bank.exists():
+        # ONNX Stage-0 세션이 있으면 보조 뚜껑 구역도 공유해 추론을 ~4배 가속 (Pi 5 대응)
+        # CAM 1과 arm_cam 모두 독립적인 보조 뚜껑 확인 뱅크(check_lid_bank / arm_check_lid_bank)를 지원한다.
+        lid_stage0_fn = (
+            (lambda rgb128, _c=clf: _c._run_stage0_pair(rgb128, None)[0])
+            if clf.ort_session is not None
+            else None
+        )
+        lid_head = CheckLidHead(stage0=clf.np_stage0, stage0_fn=lid_stage0_fn)
+        if (not fake) and self.lid_bank.exists():
+            loaded_lid = False
+            try:
+                loaded_lid = bool(lid_head.load(self.lid_bank))
+            except (OSError, ValueError, KeyError):
                 loaded_lid = False
-                try:
-                    loaded_lid = bool(lid_head.load(self.lid_bank))
-                except (OSError, ValueError, KeyError):
-                    loaded_lid = False
-                if not loaded_lid:
-                    self.lid_roi_note = (
-                        "구형 뚜껑 학습 파일 — 최신 버전(v4)으로 [빈 구역 / 닫힘 / 해제됨]을 다시 학습해 주세요"
-                    )
-            self.lid_head = lid_head
-            self.check_lid = _unknown_check_lid(
-                has_roi=self.lid_roi is not None,
-                roi=self.lid_roi,
-                seq=0,
-                using_dedicated_bank=bool(lid_head.is_ready),
-            )
+            if not loaded_lid:
+                self.lid_roi_note = (
+                    "구형 뚜껑 학습 파일 — 최신 버전(v5)으로 [빈 구역 / 닫힘 / 해제됨]을 다시 학습해 주세요"
+                )
+        self.lid_head = lid_head
+        self.check_lid = _unknown_check_lid(
+            has_roi=self.lid_roi is not None,
+            roi=self.lid_roi,
+            seq=0,
+            using_dedicated_bank=bool(lid_head.is_ready),
+        )
 
     def _invalidate_cup_locked(self, clear_active: bool = False) -> None:
         self.voter.reset()
@@ -490,7 +491,7 @@ class Panel:
             from vision.roi import crop
             with self._state_lock:
                 cur_roi = self.roi
-                cur_lid_roi = self.lid_roi if self.role != "arm_cam" else None
+                cur_lid_roi = self.lid_roi
                 cur_bg_free = self.bg_free
                 cur_want_bg = False if cur_bg_free else self.want_bg
                 cur_bg_gen = self.bg_gen
@@ -607,13 +608,27 @@ class Panel:
                     dets = []
                     with self._state_lock:
                         self.recog = {"state": "판별 오류", "hint": str(e)}
-            # CAM 1 보조 ROI(`check_lid`): 지정된 경우에만 10Hz 독립 추론 + 움직임 게이트 (미지정 시 0ms)
+            # 보조 ROI(`check_lid`, CAM 1 및 arm_cam 공통): 지정된 경우에만 10Hz 독립 추론 + 움직임 게이트 (미지정 시 0ms)
             if lid_rgb is not None and (time.time() - last_lid_rec > 0.1):
                 last_lid_rec = time.time()
-                try:
-                    lid_res = self._process_check_lid_frame(lid_rgb, roi=cur_lid_roi)
-                except Exception:  # noqa: BLE001 — 보조 구역 오류가 주 벨트 루프를 멈추지 않음
+                if self.pause_on_arm_move and arm["moving"]:
                     lid_res = None
+                    with self._lid_lock:
+                        head_m = self.lid_head
+                        ded_m = bool(head_m is not None and head_m.is_ready)
+                        tr_m = bool(head_m is not None and head_m.is_trained)
+                        cv_m = head_m.cv_acc if head_m is not None else None
+                    self._mark_check_lid_moving(
+                        roi=cur_lid_roi,
+                        using_dedicated_bank=ded_m,
+                        trained_head=tr_m,
+                        cv_acc=cv_m,
+                    )
+                else:
+                    try:
+                        lid_res = self._process_check_lid_frame(lid_rgb, roi=cur_lid_roi)
+                    except Exception:  # noqa: BLE001 — 보조 구역 오류가 주 벨트 루프를 멈추지 않음
+                        lid_res = None
             if self._want_draw(raw_bgr is not None):
                 self._draw(
                     bgr,
@@ -893,6 +908,7 @@ class Panel:
         """보조 `check_lid` 구역에 팔 움직임이 감지되면 투표를 비우고 MOVING(미확정)으로 표시한다."""
         with self._state_lock:
             self.lid_voter.reset()
+            self._prev_lid_small = None
             self.check_lid = {
                 "has_roi": roi is not None,
                 "roi": list(roi) if roi is not None else None,
@@ -1004,10 +1020,10 @@ class Panel:
             self._lid_ts = time.time()
 
     def check_lid_state(self) -> dict:
-        """GET /check-lid — CAM 1 보조 뚜껑 확인 구역 판별 결과 (`GET /cup` 12키 무변경)."""
+        """GET /check-lid — 보조 뚜껑 확인 구역 판별 결과 (CAM 1 및 arm_cam 공통, `GET /cup` 12키 무변경)."""
         now = time.time()
         with self._state_lock:
-            cur_roi = self.lid_roi if self.role != "arm_cam" else None
+            cur_roi = self.lid_roi
             c = dict(self.check_lid)
             ts = self._lid_ts
             seq = self._lid_seq
@@ -1032,9 +1048,7 @@ class Panel:
         return c
 
     def set_check_lid_roi(self, roi) -> dict:
-        """CAM 1 보조 뚜껑 확인 구역(`check_lid` ROI 2)을 저장하거나 해제한다 (`POST /check-lid-roi`)."""
-        if self.role == "arm_cam":
-            raise ValueError("암캠(arm_cam)은 컵 존재 유무 전용이며 보조 뚜껑 확인 구역은 CAM 1에서만 사용합니다.")
+        """보조 뚜껑 확인 구역(`check_lid` ROI 2)을 저장하거나 해제한다 (`POST /check-lid-roi`, CAM 1 및 arm_cam 공통)."""
         from vision.roi import normalize, save_roi
 
         saved = normalize(roi) if self.fake else save_roi(self.cam_index, roi, zone="check_lid")
@@ -1087,11 +1101,11 @@ class Panel:
 
         target_zone = str(zone or "main").strip().lower()
         if target_zone == "check_lid":
-            if self.role == "arm_cam" or self.lid_head is None:
-                raise ValueError("보조 뚜껑 확인 구역은 CAM 1에서만 지원합니다.")
+            if self.lid_head is None:
+                raise ValueError("보조 뚜껑 확인 모델이 초기화되지 않았습니다.")
             with self._state_lock:
                 if self.lid_roi is None:
-                    raise ValueError("먼저 '뚜껑 확인 구역 지정'으로 오른쪽 작업 구역을 지정해 주세요.")
+                    raise ValueError("먼저 '뚜껑 확인 구역 지정'으로 뚜껑 확인 구역을 지정해 주세요.")
                 frames = list(self._recent_lid_rgb)[-CHECK_LID_BURST_FRAMES:]
             if not frames:
                 raise ValueError("보조 구역 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 눌러주세요.")
@@ -1350,7 +1364,7 @@ class Panel:
                 except Exception:  # noqa: BLE001
                     pass
             new_roi = load_roi(idx)
-            new_lid_roi = load_roi(idx, zone="check_lid") if self.role != "arm_cam" else None
+            new_lid_roi = load_roi(idx, zone="check_lid")
             with self._state_lock:
                 self.cam_index = idx
                 self.cam_error = ""
@@ -1370,7 +1384,7 @@ class Panel:
             recog = dict(self.recog)
             roi = self.roi
             roi_note = self.roi_note
-            lid_roi = self.lid_roi if self.role != "arm_cam" else None
+            lid_roi = self.lid_roi
             lid_roi_note = self.lid_roi_note
             cam_index = self.cam_index
             cam_error = self.cam_error
@@ -1781,7 +1795,7 @@ document.getElementById('btnNoLid').style.display=isArm?'none':'';
 document.getElementById('btnCupOnly').style.display=isArm?'':'none';
 document.getElementById('btnCupOnly').textContent='+ 컵 있음 (파지 O)';
 document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';}
-document.getElementById('lidCard').style.display=isArm?'none':'';
+document.getElementById('lidCard').style.display='';
 document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · ROI':'')+(s.lid_roi?' · LID ROI':'');
 if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;

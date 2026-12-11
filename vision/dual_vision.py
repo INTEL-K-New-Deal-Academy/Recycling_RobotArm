@@ -175,8 +175,9 @@ def evaluate_lid_removed_snapshot(arm_snap: Mapping[str, Any]) -> Dict[str, Any]
 def evaluate_cam1_check_lid(
     check_lid: Mapping[str, Any],
     max_age_sec: float = 0.6,
+    source: str = "cam1_check_lid",
 ) -> Dict[str, Any]:
-    """CAM 1 보조 `check_lid` ROI(`GET /check-lid`) 응답으로 뚜껑 해제 여부를 판정한다."""
+    """보조 `check_lid` ROI(`GET /check-lid`, CAM 1 또는 암캠 공통) 응답으로 뚜껑 해제 여부를 판정한다."""
     has_roi = bool(check_lid.get("has_roi", False))
     status = str(check_lid.get("status", "UNKNOWN"))
     conf = float(check_lid.get("confidence", 0.0) or 0.0)
@@ -195,7 +196,7 @@ def evaluate_cam1_check_lid(
             "action": "NO_CHECK_LID_ROI",
             "status": status,
             "confidence": conf,
-            "source": "cam1_check_lid",
+            "source": source,
         }
     if not (fresh and stable):
         return {
@@ -206,7 +207,7 @@ def evaluate_cam1_check_lid(
             "action": "WAIT_CHECK_LID",
             "status": status,
             "confidence": conf,
-            "source": "cam1_check_lid",
+            "source": source,
         }
     if not is_cup:
         return {
@@ -217,7 +218,7 @@ def evaluate_cam1_check_lid(
             "action": "NO_CUP_IN_LID_ROI",
             "status": status,
             "confidence": conf,
-            "source": "cam1_check_lid",
+            "source": source,
         }
     if bool(check_lid.get("lid_removed", False)) or has_lid is False:
         return {
@@ -228,7 +229,7 @@ def evaluate_cam1_check_lid(
             "action": "PROCEED_POUR",
             "status": status,
             "confidence": conf,
-            "source": "cam1_check_lid",
+            "source": source,
         }
     if has_lid is True:
         return {
@@ -239,7 +240,7 @@ def evaluate_cam1_check_lid(
             "action": "RETRY_LID",
             "status": status,
             "confidence": conf,
-            "source": "cam1_check_lid",
+            "source": source,
         }
     return {
         "ready": True,
@@ -249,7 +250,182 @@ def evaluate_cam1_check_lid(
         "action": "LID_UNKNOWN",
         "status": status,
         "confidence": conf,
-        "source": "cam1_check_lid",
+        "source": source,
+    }
+
+
+def fuse_dual_check_lid(
+    cam1_eval: Optional[Mapping[str, Any]],
+    arm_eval: Optional[Mapping[str, Any]],
+    mode: str = "arm_primary",
+) -> Dict[str, Any]:
+    """암캠(`arm_cam`) + CAM 1 뚜껑 해제 판정을 결합한다.
+
+    지원 모드:
+      - `mode="arm_primary"` (기본값 — **암캠 우선 채택 + CAM 1 자동 백업**):
+        1) 암캠 보조 `check_lid` ROI가 활성화돼 있고 판별 가능하면 **100% 암캠 판정**을 채택한다
+           (근접 매크로 시야로 틈새 분별력이 높고, 그리퍼와 함께 이동해 자세 편차에 강함).
+        2) 암캠이 오프라인 / ROI 미지정 / 미학습(`LID_UNKNOWN`)일 때만 **CAM 1으로 자동 백업**한다.
+      - `mode="fail_safe"` (선택 — **보수적 닫힘 거부권 · AND 열림 합의**):
+        1) 어느 한쪽이라도 확정 `RETRY_LID(닫힘)`이면 즉시 `RETRY_LID` (`veto_by`).
+        2) 양쪽 모두 활성일 때 **둘 다 `PROCEED_POUR`**일 때만 `PROCEED_POUR`.
+        3) 양쪽 모두 `NO_CUP_IN_LID_ROI`일 때만 `dropped=True` 정지.
+    """
+    m = str(mode or "arm_primary").strip().lower()
+    if m not in ("arm_primary", "fail_safe"):
+        raise ValueError(f"지원하지 않는 듀얼 뚜껑 판정 모드: {mode!r} ('arm_primary' 또는 'fail_safe')")
+
+    c1_active = isinstance(cam1_eval, Mapping) and str(cam1_eval.get("action", "")) != "NO_CHECK_LID_ROI"
+    ac_active = isinstance(arm_eval, Mapping) and str(arm_eval.get("action", "")) != "NO_CHECK_LID_ROI"
+
+    if not c1_active and not ac_active:
+        return {
+            "ready": False,
+            "removed": False,
+            "dropped": False,
+            "has_lid": None,
+            "action": "NO_CHECK_LID_ROI",
+            "status": "UNKNOWN",
+            "confidence": 0.0,
+            "source": "dual_check_lid",
+            "mode": m,
+            "selected": None,
+            "dual_active": False,
+            "veto_by": None,
+            "cam1": dict(cam1_eval) if isinstance(cam1_eval, Mapping) else None,
+            "arm_cam": dict(arm_eval) if isinstance(arm_eval, Mapping) else None,
+        }
+
+    if m == "arm_primary":
+        ac_usable = ac_active and not (
+            isinstance(arm_eval, Mapping) and str(arm_eval.get("action", "")) == "LID_UNKNOWN" and c1_active
+        )
+        if ac_usable:
+            assert arm_eval is not None
+            out = dict(arm_eval)
+            out["source"] = str(out.get("source") or "arm_check_lid")
+            out["mode"] = "arm_primary"
+            out["selected"] = "arm_cam"
+            out["dual_active"] = bool(c1_active and ac_active)
+            out["veto_by"] = None
+            out["cam1"] = dict(cam1_eval) if isinstance(cam1_eval, Mapping) else None
+            out["arm_cam"] = dict(arm_eval)
+            return out
+        assert cam1_eval is not None
+        out = dict(cam1_eval)
+        out["source"] = str(out.get("source") or "cam1_check_lid")
+        out["mode"] = "arm_primary"
+        out["selected"] = "cam1"
+        out["dual_active"] = False
+        out["veto_by"] = None
+        out["cam1"] = dict(cam1_eval)
+        out["arm_cam"] = dict(arm_eval) if isinstance(arm_eval, Mapping) else None
+        return out
+
+    if c1_active and not ac_active:
+        out = dict(cam1_eval)  # type: ignore[arg-type]
+        out["mode"] = "fail_safe"
+        out["selected"] = "cam1"
+        out["dual_active"] = False
+        out.setdefault("veto_by", None)
+        return out
+    if ac_active and not c1_active:
+        out = dict(arm_eval)  # type: ignore[arg-type]
+        out["mode"] = "fail_safe"
+        out["selected"] = "arm_cam"
+        out["dual_active"] = False
+        out.setdefault("veto_by", None)
+        return out
+
+    assert cam1_eval is not None and arm_eval is not None
+    c1_act = str(cam1_eval.get("action", "WAIT_CHECK_LID"))
+    ac_act = str(arm_eval.get("action", "WAIT_CHECK_LID"))
+    c1_conf = float(cam1_eval.get("confidence", 0.0) or 0.0)
+    ac_conf = float(arm_eval.get("confidence", 0.0) or 0.0)
+    c1_ready = bool(cam1_eval.get("ready", False))
+    ac_ready = bool(arm_eval.get("ready", False))
+
+    base = {
+        "source": "dual_check_lid",
+        "mode": "fail_safe",
+        "selected": "dual",
+        "dual_active": True,
+        "cam1": dict(cam1_eval),
+        "arm_cam": dict(arm_eval),
+    }
+
+    # 1) 최우선 닫힘 거부권 (Closed Veto): 한쪽이라도 확정 닫힘이면 반대쪽 대기/열림과 무관하게 즉시 재시도
+    c1_closed = c1_ready and c1_act == "RETRY_LID"
+    ac_closed = ac_ready and ac_act == "RETRY_LID"
+    if c1_closed or ac_closed:
+        veto_by = "both" if (c1_closed and ac_closed) else ("cam1" if c1_closed else "arm_cam")
+        conf = max(c1_conf if c1_closed else 0.0, ac_conf if ac_closed else 0.0)
+        return {
+            **base,
+            "ready": True,
+            "removed": False,
+            "dropped": False,
+            "has_lid": True,
+            "action": "RETRY_LID",
+            "status": "paper_cup_with_lid",
+            "confidence": round(conf, 4),
+            "veto_by": veto_by,
+        }
+
+    # 2) 아직 한쪽이 안정 판정 대기 중이면 둘 다 준비될 때까지 대기
+    if not (c1_ready and ac_ready):
+        return {
+            **base,
+            "ready": False,
+            "removed": False,
+            "dropped": False,
+            "has_lid": None,
+            "action": "WAIT_CHECK_LID",
+            "status": "UNKNOWN",
+            "confidence": 0.0,
+            "veto_by": None,
+        }
+
+    # 3) 두 카메라 모두 열림(PROCEED_POUR) 합의 -> 최종 열림 확정
+    if c1_act == "PROCEED_POUR" and ac_act == "PROCEED_POUR":
+        return {
+            **base,
+            "ready": True,
+            "removed": True,
+            "dropped": False,
+            "has_lid": False,
+            "action": "PROCEED_POUR",
+            "status": "paper_cup_no_lid",
+            "confidence": round(min(c1_conf, ac_conf), 4),
+            "veto_by": None,
+        }
+
+    # 4) 두 카메라 모두 컵 없음(NO_CUP_IN_LID_ROI) -> 진짜 컵 탈락 정지
+    if c1_act == "NO_CUP_IN_LID_ROI" and ac_act == "NO_CUP_IN_LID_ROI":
+        return {
+            **base,
+            "ready": True,
+            "removed": False,
+            "dropped": True,
+            "has_lid": None,
+            "action": "NO_CUP_IN_LID_ROI",
+            "status": "OTHER_TRASH",
+            "confidence": round(min(c1_conf, ac_conf), 4),
+            "veto_by": None,
+        }
+
+    # 5) 불일치(예: 한쪽 open + 한쪽 no_cup/unknown) -> 거짓 쏟기도, 거짓 탈락 정지도 막고 안전 재시도
+    veto_by = "cam1" if c1_act != "PROCEED_POUR" else "arm_cam"
+    return {
+        **base,
+        "ready": True,
+        "removed": False,
+        "dropped": False,
+        "has_lid": True,
+        "action": "RETRY_LID",
+        "status": "paper_cup_with_lid",
+        "confidence": round(max(c1_conf, ac_conf), 4),
+        "veto_by": veto_by,
     }
 
 
@@ -355,34 +531,61 @@ class DualVisionClient:
         timeout_sec: float = 1.5,
         poll_sec: float = 0.08,
         source: str = "cam1_check_lid",
+        mode: str = "arm_primary",
     ) -> Dict[str, Any]:
         """걸쇠 해제 직후 뚜껑 제거/해제 여부를 확정 판정한다.
 
         - `source="cam1_check_lid"` (기본값): CAM 1 보조 뚜껑 확인 구역(`GET /check-lid`)으로 판정.
-          초근접 손목 암캠의 FoV 한계를 피하고 고정 광각 구도에서 뚜껑 닫힘/해제를 안정적으로 구분한다.
+        - `source="dual_check_lid"`: `fuse_dual_check_lid(..., mode=mode)`로 판정.
+          - `mode="arm_primary"` (기본): 암캠 보조 ROI가 활성이면 100% 암캠 판정 채택, 미준비 시 CAM 1 자동 백업.
+          - `mode="fail_safe"`: 양쪽 동등 닫힘 거부권(Closed Veto) + AND 열림 합의.
+        - `source="arm_check_lid"`: 암캠 보조 뚜껑 확인 구역(`GET /check-lid`) 단독 판정.
         - `source="arm_cam"`: 레거시 호환용으로 암캠 `GET /cup`에서 판정.
         """
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
-        use_cam1 = str(source or "cam1_check_lid").strip().lower() != "arm_cam"
+        src = str(source or "cam1_check_lid").strip().lower()
         last_res: Dict[str, Any] = {
             "ready": False,
             "removed": False,
             "dropped": False,
             "has_lid": None,
-            "action": "WAIT_CHECK_LID" if use_cam1 else "WAIT_ARM_CAM",
+            "action": "WAIT_ARM_CAM" if src == "arm_cam" else "WAIT_CHECK_LID",
             "status": "UNKNOWN",
             "confidence": 0.0,
-            "source": "cam1_check_lid" if use_cam1 else "arm_cam",
+            "source": src,
         }
         while True:
             try:
-                if use_cam1:
-                    raw = self.cam1.get_check_lid()
-                    last_res = evaluate_cam1_check_lid(raw, max_age_sec=self.max_arm_age_sec)
-                else:
+                if src == "dual_check_lid":
+                    c1_eval: Optional[Dict[str, Any]] = None
+                    ac_eval: Optional[Dict[str, Any]] = None
+                    try:
+                        c1_eval = evaluate_cam1_check_lid(
+                            self.cam1.get_check_lid(),
+                            max_age_sec=self.max_arm_age_sec,
+                            source="cam1_check_lid",
+                        )
+                    except VisionError:
+                        c1_eval = None
+                    try:
+                        ac_eval = evaluate_cam1_check_lid(
+                            self.arm_cam.get_check_lid(),
+                            max_age_sec=self.max_arm_age_sec,
+                            source="arm_check_lid",
+                        )
+                    except VisionError:
+                        ac_eval = None
+                    last_res = fuse_dual_check_lid(c1_eval, ac_eval, mode=mode)
+                elif src == "arm_check_lid":
+                    raw = self.arm_cam.get_check_lid()
+                    last_res = evaluate_cam1_check_lid(raw, max_age_sec=self.max_arm_age_sec, source="arm_check_lid")
+                elif src == "arm_cam":
                     snap = self._poll_fresh_arm()
                     last_res = evaluate_lid_removed_snapshot(snap)
                     last_res["source"] = "arm_cam"
+                else:
+                    raw = self.cam1.get_check_lid()
+                    last_res = evaluate_cam1_check_lid(raw, max_age_sec=self.max_arm_age_sec, source="cam1_check_lid")
                 if last_res["ready"]:
                     return last_res
             except VisionError:
@@ -391,12 +594,22 @@ class DualVisionClient:
                 return last_res
             time.sleep(max(0.01, float(poll_sec)))
 
+    def verify_lid_removed_dual(
+        self,
+        timeout_sec: float = 1.5,
+        poll_sec: float = 0.08,
+        mode: str = "arm_primary",
+    ) -> Dict[str, Any]:
+        """암캠 우선(미준비 시 CAM 1 백업, 또는 `mode='fail_safe'`)으로 뚜껑 해제 여부를 판정하는 편의 메서드."""
+        return self.verify_lid_removed(timeout_sec=timeout_sec, poll_sec=poll_sec, source="dual_check_lid", mode=mode)
+
     def summary(self) -> Dict[str, Any]:
-        """두 카메라(`cam1` 주/보조 ROI, `arm_cam` 파지 확인) 실시간 상태 및 융합 판단 요약을 반환한다."""
+        """두 카메라(`cam1` 주/보조 ROI, `arm_cam` 파지 및 보조 뚜껑 확인) 실시간 상태 및 융합 판단 요약을 반환한다."""
         c1_ok, ac_ok = False, False
         c1_snap: Dict[str, Any] = {}
         c1_lid_raw: Optional[Dict[str, Any]] = None
         ac_snap: Dict[str, Any] = {}
+        ac_lid_raw: Optional[Dict[str, Any]] = None
         c1_err, ac_err = "", ""
         try:
             c1_snap = self.cam1.poll_cup()
@@ -412,17 +625,29 @@ class DualVisionClient:
         try:
             ac_snap = self._poll_fresh_arm()
             ac_ok = True
+            get_acl = getattr(self.arm_cam, "get_check_lid", None)
+            if callable(get_acl):
+                try:
+                    ac_lid_raw = get_acl()
+                except VisionError:
+                    ac_lid_raw = None
         except VisionError as e:
             ac_err = str(e)
 
         belt_action = decide_belt_action(c1_snap) if c1_ok else "CAM1_OFFLINE"
         cam1_lid_eval = (
-            evaluate_cam1_check_lid(c1_lid_raw, max_age_sec=self.max_arm_age_sec)
+            evaluate_cam1_check_lid(c1_lid_raw, max_age_sec=self.max_arm_age_sec, source="cam1_check_lid")
             if isinstance(c1_lid_raw, Mapping)
             else None
         )
+        arm_lid_eval = (
+            evaluate_cam1_check_lid(ac_lid_raw, max_age_sec=self.max_arm_age_sec, source="arm_check_lid")
+            if isinstance(ac_lid_raw, Mapping)
+            else None
+        )
+        dual_lid_eval = fuse_dual_check_lid(cam1_lid_eval, arm_lid_eval)
         grasp_eval = evaluate_grasp_snapshot(ac_snap, cam1_has_lid=c1_snap.get("has_lid")) if ac_ok else None
-        lid_eval = cam1_lid_eval if (cam1_lid_eval is not None and c1_lid_raw and c1_lid_raw.get("has_roi")) else (
+        lid_eval = dual_lid_eval if dual_lid_eval.get("action") != "NO_CHECK_LID_ROI" else (
             evaluate_lid_removed_snapshot(ac_snap) if ac_ok else None
         )
         return {
@@ -433,7 +658,15 @@ class DualVisionClient:
                 "belt_action": belt_action,
                 "check_lid": cam1_lid_eval,
             },
-            "arm_cam": {"online": ac_ok, "error": ac_err, "snap": ac_snap, "grasp": grasp_eval, "lid_check": lid_eval},
+            "arm_cam": {
+                "online": ac_ok,
+                "error": ac_err,
+                "snap": ac_snap,
+                "grasp": grasp_eval,
+                "check_lid": arm_lid_eval,
+                "lid_check": lid_eval,
+            },
+            "dual_lid_check": dual_lid_eval,
         }
 
 
@@ -445,14 +678,16 @@ def _fmt_dual_line(s: Dict[str, Any]) -> str:
         if not c1["online"]
         else f"{_raw_field(c1['snap'], 'status')} lid={c1['snap'].get('has_lid')} seq={c1['snap'].get('seq')} -> {c1['belt_action']}"
     )
-    cl = c1.get("check_lid")
-    cl_s = "-" if not cl else f"{cl.get('action')} (lid={cl.get('has_lid')})"
+    dl = s.get("dual_lid_check") or c1.get("check_lid")
+    sel = f" by={dl['selected']}" if (isinstance(dl, Mapping) and dl.get("selected")) else ""
+    veto = f" veto={dl['veto_by']}" if (isinstance(dl, Mapping) and dl.get("veto_by")) else ""
+    dl_s = "-" if not dl else f"{dl.get('action')} (lid={dl.get('has_lid')}{sel}{veto})"
     ac_s = (
         "OFFLINE"
         if not ac["online"]
         else f"{_raw_field(ac['snap'], 'status')} -> grasp={ac['grasp']['action']}"
     )
-    return f"[CAM1] {c1_s:44s} | [CAM1_LID] {cl_s:26s} | [ARM_CAM] {ac_s}"
+    return f"[CAM1] {c1_s:44s} | [DUAL_LID] {dl_s:32s} | [ARM_CAM] {ac_s}"
 
 
 def main(argv: Optional[list[str]] = None) -> int:

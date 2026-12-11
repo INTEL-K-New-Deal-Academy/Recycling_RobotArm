@@ -42,38 +42,58 @@ class OpenCVCameraSource(CameraSource):
     ) -> None:
         fourcc_mjpg = cv2.VideoWriter_fourcc(*"MJPG")
         self.cap = None
-        for attempt in range(3):
-            if isinstance(index, int) and os.name == "nt":
-                # 단일 USB 허브 대역폭 절약: open() 시점에 MJPG + 15fps 를 먼저 협상한다 (YUY2 30fps 점유 방지)
-                params = [
-                    cv2.CAP_PROP_FOURCC,
-                    fourcc_mjpg,
-                    cv2.CAP_PROP_FRAME_WIDTH,
-                    int(width),
-                    cv2.CAP_PROP_FRAME_HEIGHT,
-                    int(height),
-                    cv2.CAP_PROP_FPS,
-                    int(fps),
-                ]
+        self.backend = "default"
+        if isinstance(index, int) and os.name == "nt":
+            # 단일 USB 허브 대역폭 절약: open() 시점에 MJPG + 15fps 를 먼저 협상한다 (YUY2 30fps 점유 방지)
+            params = [
+                cv2.CAP_PROP_FOURCC,
+                fourcc_mjpg,
+                cv2.CAP_PROP_FRAME_WIDTH,
+                int(width),
+                cv2.CAP_PROP_FRAME_HEIGHT,
+                int(height),
+                cv2.CAP_PROP_FPS,
+                int(fps),
+            ]
+            for attempt in range(2):
                 try:
                     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW, params)
                 except TypeError:
                     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-            else:
+                if cap.isOpened():
+                    self.cap = cap
+                    self.backend = "dshow"
+                    break
+                cap.release()
+                if attempt == 0:
+                    time.sleep(0.35)
+            # 일부 USB UVC 카메라(예: icspring 암캠)가 Windows DirectShow 에서 열리지 않을 때
+            # Media Foundation(CAP_MSMF) 으로 자동 폴백한다.
+            if self.cap is None:
+                cap = cv2.VideoCapture(index, cv2.CAP_MSMF)
+                if cap.isOpened():
+                    self.cap = cap
+                    self.backend = "msmf"
+                else:
+                    cap.release()
+        else:
+            for attempt in range(3):
                 cap = cv2.VideoCapture(index)
-            if cap.isOpened():
-                self.cap = cap
-                break
-            cap.release()
-            if attempt < 2:
-                time.sleep(0.5)
+                if cap.isOpened():
+                    self.cap = cap
+                    break
+                cap.release()
+                if attempt < 2:
+                    time.sleep(0.5)
         if self.cap is None or not self.cap.isOpened():
             raise RuntimeError(f"카메라를 열 수 없습니다: index={index}")
-        # MJPG + 저대역 FPS 재적용 (미지원 장치는 드라이버가 자동 폴백)
-        self.cap.set(cv2.CAP_PROP_FOURCC, fourcc_mjpg)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        self.cap.set(cv2.CAP_PROP_FPS, int(fps))
+        # MSMF 폴백은 open 직후 FOURCC/해상도 재협상 시 10초 이상 지연될 수 있어 네이티브 스트림 유지
+        if self.backend != "msmf":
+            # MJPG + 저대역 FPS 재적용 (미지원 장치는 드라이버가 자동 폴백)
+            self.cap.set(cv2.CAP_PROP_FOURCC, fourcc_mjpg)
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+            self.cap.set(cv2.CAP_PROP_FPS, int(fps))
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._set_exposure(exposure)
 
