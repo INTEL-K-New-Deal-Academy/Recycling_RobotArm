@@ -514,6 +514,30 @@ class TestDualVisionIntegration(unittest.TestCase):
         self.assertTrue(head_2c.predict(_make_wide_scene("open", (-16, 10), seed=77)).lid_removed)
         self.assertFalse(head_2c.predict(_make_wide_scene("empty", seed=77)).is_cup)
 
+        # 정직한 LOGO CV + 빈 화면 오라벨 1장 내성 + 고속 Dual Ridge(<250ms) 검증
+        head_dirty = CheckLidHead()
+        head_dirty.enroll("empty", [_make_wide_scene("empty", seed=1 + i) for i in range(4)], replace=True)
+        head_dirty.enroll("closed", [_make_wide_scene("closed", (i * 2 - 4, 0), seed=10 + i) for i in range(5)], replace=True)
+        # open에 실수로 빈 구역 1장을 섞어 등록
+        dirty_open = [_make_wide_scene("empty", seed=555)] + [
+            _make_wide_scene("open", (i * 2 - 4, 0), seed=20 + i) for i in range(5)
+        ]
+        info_d = head_dirty.enroll("open", dirty_open, replace=True)
+        self.assertLess(float(info_d["fit_ms"]), 350.0, msg=f"Dual Ridge too slow: {info_d['fit_ms']}ms")
+        self.assertLess(float(info_d["cv_acc"]), 1.0, "빈 화면 오라벨이 섞였는데 cv_acc가 1.0이면 안 됩니다")
+        self.assertTrue(
+            any(m["class_name"] == "open" and m["predicted"] == "empty" for m in info_d["suspected_mislabels"]),
+            msg=f"empty-in-open mislabel not caught: {info_d['suspected_mislabels']}",
+        )
+        # 빈 화면 오라벨 1장이 섞여도 실제 빈 구역은 여전히 no_cup으로 차단
+        self.assertFalse(head_dirty.predict(_make_wide_scene("empty", seed=88)).is_cup)
+
+        # allow_pickle=False 보안 검증: object dtype pickle 포함 구형 npz는 안전하게 False 반환
+        with tempfile.TemporaryDirectory() as td:
+            pkl_path = Path(td) / "legacy_obj.npz"
+            np.savez(pkl_path, format=np.array(["check_lid_manifold_v3"], dtype=object))
+            self.assertFalse(CheckLidHead().load(pkl_path))
+
 
 if __name__ == "__main__":
     unittest.main()

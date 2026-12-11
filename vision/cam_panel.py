@@ -197,6 +197,7 @@ class Panel:
         self._state_lock = threading.Lock()
         self._cam_lock = threading.Lock()
         self._clf_lock = threading.Lock()
+        self._lid_lock = threading.Lock()
         self._rec_lock = threading.Lock()
         self._recent_rgb: deque[np.ndarray] = deque(maxlen=6)
         self._recent_lid_rgb: deque[np.ndarray] = deque(maxlen=6)
@@ -310,12 +311,23 @@ class Panel:
         if self.role != "arm_cam":
             from vision.check_lid_head import CheckLidHead
 
-            lid_head = CheckLidHead(stage0=clf.np_stage0)
+            # ONNX Stage-0 세션이 있으면 보조 뚜껑 구역도 공유해 추론을 ~4배 가속 (Pi 5 대응)
+            lid_stage0_fn = (
+                (lambda rgb128, _c=clf: _c._run_stage0_pair(rgb128, None)[0])
+                if clf.ort_session is not None
+                else None
+            )
+            lid_head = CheckLidHead(stage0=clf.np_stage0, stage0_fn=lid_stage0_fn)
             if (not fake) and self.lid_bank.exists():
+                loaded_lid = False
                 try:
-                    lid_head.load(self.lid_bank)
+                    loaded_lid = bool(lid_head.load(self.lid_bank))
                 except (OSError, ValueError, KeyError):
-                    pass
+                    loaded_lid = False
+                if not loaded_lid:
+                    self.lid_roi_note = (
+                        "구형 뚜껑 학습 파일 — 새 버전(v3)으로 [빈 구역 / 닫힘 / 해제됨]을 다시 학습해 주세요"
+                    )
             self.lid_head = lid_head
             self.check_lid = _unknown_check_lid(
                 has_roi=self.lid_roi is not None,
@@ -897,9 +909,9 @@ class Panel:
             self._lid_ts = time.time()
 
     def _process_check_lid_frame(self, lid_rgb: np.ndarray, *, roi=None):
-        """보조 `check_lid` 구역 1틱 처리: 움직임 게이트 통과(정지 상태) 시 닫힌해 Ridge 헤드 추론·투표."""
+        """보조 `check_lid` 구역 1틱 처리: 움직임 게이트 통과(정지 상태) 시 Where+What 헤드 추론·투표."""
         moving, _ = self._detect_lid_motion(lid_rgb)
-        with self._clf_lock:
+        with self._lid_lock:
             head = self.lid_head
             dedicated = bool(head is not None and head.is_ready)
             trained = bool(head is not None and head.is_trained)
@@ -1080,7 +1092,7 @@ class Panel:
                 frames = list(self._recent_lid_rgb)[-CHECK_LID_BURST_FRAMES:]
             if not frames:
                 raise ValueError("보조 구역 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 눌러주세요.")
-            with self._clf_lock:
+            with self._lid_lock:
                 info = self.lid_head.enroll(key, frames, replace=bool(replace))
                 saved_path = self.lid_head.save(self.lid_bank)
             with self._state_lock:
@@ -1096,6 +1108,11 @@ class Panel:
                 "trained_head": bool(info["trained_head"]),
                 "cv_acc": info["cv_acc"],
                 "fit_ms": float(info["fit_ms"]),
+                "duplicate_warn": bool(info.get("duplicate_warn", False)),
+                "stale_cup_warn": bool(info.get("stale_cup_warn", False)),
+                "suspected_mislabels": list(info.get("suspected_mislabels", [])),
+                "win_wh": list(info.get("win_wh", [])),
+                "ood_resid_thresh": float(info.get("ood_resid_thresh", 0.0)),
                 "replace": bool(replace),
                 "saved": str(saved_path),
                 "skipped_encroaching": 0,
@@ -1735,7 +1752,7 @@ async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const 
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep,zone:zone||'main'})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';if(isLid){const cv=d.cv_acc!=null?`, 분리도 ${Math.round(d.cv_acc*100)}%`:'';const ft=d.trained_head?` · ${Number(d.fit_ms||0).toFixed(1)}ms 헤드 자동 보정${cv}`:' (다른 상태도 등록하면 자동 보정)';el.textContent=`✓ 저장됨 (누적 ${d.num_samples}장)${ft}`;}else{const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}}
+if(res.ok){el.className='oktxt';if(isLid){const cv=d.cv_acc!=null?`, 분리도 ${Math.round(d.cv_acc*100)}%`:'';const ft=d.trained_head?` · ${Number(d.fit_ms||0).toFixed(1)}ms 헤드 자동 보정${cv}`:' (다른 상태도 등록하면 자동 보정)';const warns=[];if(d.duplicate_warn)warns.push('동일 화면 중복');if(d.stale_cup_warn)warns.push('닫힘·해제됨도 덮어쓰기 권장');const mis=d.suspected_mislabels||[];if(mis.length)warns.push(`오라벨 의심 ${mis.length}장`);const wtxt=warns.length?` · ⚠ ${warns.join(' / ')}`:'';el.textContent=`✓ 저장됨 (누적 ${d.num_samples}장)${ft}${wtxt}`;}else{const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 function enrollLid(slot){return enrollLive(slot,'check_lid');}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';

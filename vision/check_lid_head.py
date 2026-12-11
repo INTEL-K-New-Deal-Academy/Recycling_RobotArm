@@ -1,33 +1,38 @@
 """CAM 1 보조 `check_lid` ROI 전용 Where+What 분리 판별기 (`vision/check_lid_head.py`).
 
 본질적 설계 철학 (Zero-Torch, 메인 `cup_manifold.py`와 완전 동일한 2단계 통합 원리):
-  기존 고정 박스 통째 분류 방식은 구역을 좁히면 `열림 == 빈 구역` 충돌이 나고, 넓히면 배경에 파묻히며,
-  무게 처짐으로 컵이 15~20px만 내려앉아도 판정이 무너지는 구조적 한계가 있었다.
-  이를 해결하기 위해 **위치 찾기(Where + OOD)**와 **뚜껑 판별(What)**을 완전히 분리한다:
-
   1. 1단계 — Where + OOD (단일 컵 매니폴드 O(1) 적분 이미지 스캔):
      - 구역이 넓어도, 컵이 무게 처짐·반동으로 상하좌우 ±20px 이상 흔들려도 O(1) 슬라이딩으로
        "그리퍼에 들린 컵"의 정확한 창 `(u0, v0, bw, bh)`를 먼저 찾는다.
      - 컵 매니폴드 직교 PCA 잔차가 자동 보정 임계값(`ood_resid_thresh`) 이상이면
        즉시 `빈 구역(no_cup)`으로 판정 → `열림`과 `빈 구역`의 라벨 충돌을 원천 소멸시킨다.
   2. 2단계 — What (정렬된 컵 창 기준 `닫힘 vs 열림` 2-클래스 닫힌해 Ridge):
-     - 1단계가 찾아낸 정렬 컵 창에서만 특징을 추출하므로 구역 크기·배경·컵 이동에 무관하다.
-     - 특징은 좌우 불변 `VB6 mean(120D) + VB6 max(120D) + Global(20D) = 260D`를 사용해
-       가로 평균 희석 없이 얇은 투명 뚜껑 테두리·빨대 반사광 신호를 100% 보존한다.
-     - LOGO 교차검증으로 오라벨 의심 샘플(`suspected_mislabels`)을 자동 탐지·가중치 감쇠한다.
+     - 1단계가 찾아낸 정렬 컵 창에서만 `VB6 mean(120D) + VB6 max(120D) + Global(20D) = 260D`를 추출해
+       가로 평균 희석 없이 얇은 투명 뚜껑 테두리·빨대 반사광을 보존한다.
+     - `vision.cup_manifold`의 공통 수학 연산(Dual/Woodbury 고속 Ridge, O(1) 적분 스캔)을 재사용하고,
+       Stage-1 + Stage-2 통합 out-of-fold LOGO 교차검증으로 누수 없는 `cv_acc`와 오라벨을 산출한다.
 """
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
 from vision.cup_classifier import PureNumpyStage0
-from vision.cup_manifold import estimate_auto_box64
+from vision.cup_manifold import (
+    estimate_auto_box64,
+    hflip_stage0,
+    l2_normalize,
+    pool_vbands,
+    pool_vbands_mean_max,
+    scan_vbands_integral,
+    shift_stage0,
+    solve_balanced_ridge,
+)
 
 HEAD_FORMAT = "check_lid_manifold_v3"
 CHECK_LID_N_BANDS = 6
@@ -84,63 +89,13 @@ class CheckLidPrediction:
     where_resid: float = 0.0
 
 
-def _l2(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
-    return (x / np.maximum(np.linalg.norm(x, axis=axis, keepdims=True), eps)).astype(np.float32)
-
-
-def _shift_map(feat: np.ndarray, dy: int, dx: int) -> np.ndarray:
-    """(20, H, W) 피처맵을 경계 복제(edge-pad)로 평행 이동한다."""
-    if dy == 0 and dx == 0:
-        return feat
-    _, h, w = feat.shape
-    py, px = abs(dy), abs(dx)
-    padded = np.pad(feat, ((0, 0), (py, py), (px, px)), mode="edge")
-    return padded[:, py - dy : py - dy + h, px - dx : px - dx + w]
-
-
-def _hflip_map(feat: np.ndarray) -> np.ndarray:
-    """(20, H, W) 피처맵을 좌우 반전하고 ±45° Gabor 채널(5↔7, 9↔11)을 대칭 교환한다."""
-    ef = feat[:, :, ::-1].copy()
-    ef[[5, 7, 9, 11]] = ef[[7, 5, 11, 9]]
-    return ef
-
-
-def _pool_where_map(e_crop: np.ndarray, n_bands: int = CHECK_LID_N_BANDS) -> np.ndarray:
-    """정규화된 (20, H, W) Stage-0 맵에서 140D `VB6 mean + Global` 특징을 추출한다 (Where+OOD용)."""
-    h = int(e_crop.shape[1])
-    ys = np.linspace(0, h, n_bands + 1, dtype=int)
-    parts = [e_crop[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :].mean(axis=(1, 2)) for r in range(n_bands)]
-    parts.append(e_crop.mean(axis=(1, 2)))
-    return _l2(np.concatenate(parts, axis=0).astype(np.float32))
-
-
-def _pool_head_map(e_crop: np.ndarray, n_bands: int = CHECK_LID_N_BANDS) -> np.ndarray:
-    """정렬된 (20, bh, bw) 컵 창에서 260D `VB6 mean + VB6 max + Global` 특징을 추출한다 (What용).
-
-    - `VB6 mean` (120D): 컵 몸통·뚜껑 전체 세로 구조 (좌우 이동 불변)
-    - `VB6 max`  (120D): 얇은 투명 뚜껑 테두리·빨대 에지를 가로 평균 희석 없이 100% 보존 (좌우 이동 불변)
-    - `Global`    (20D): 전체 채널 에너지 프로파일
-    """
-    h = int(e_crop.shape[1])
-    ys = np.linspace(0, h, n_bands + 1, dtype=int)
-    means = []
-    maxs = []
-    for r in range(n_bands):
-        band = e_crop[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :]
-        means.append(band.mean(axis=(1, 2)))
-        # 가로축 max를 취한 뒤 세로 평균: 얇은 빨대·투명 림 반사광이 배경에 희석되지 않으면서 단일 픽셀 노이즈 억제
-        maxs.append(band.max(axis=2).mean(axis=1))
-    glob = e_crop.mean(axis=(1, 2))
-    return _l2(np.concatenate(means + maxs + [glob], axis=0).astype(np.float32))
-
-
 def _estimate_cup_box_from_diff(
     e_cup: np.ndarray,
     e_empty_med: Optional[np.ndarray],
 ) -> Tuple[int, int, int, int]:
     """빈 구역 중앙값 대비 변화량(또는 경계 대비)으로 64x64 기준 타이트한 컵 박스 (u0, v0, w, h)를 찾는다."""
     if e_empty_med is not None:
-        diff = np.linalg.norm(e_cup - e_empty_med, axis=0).astype(np.float32)  # (64, 64)
+        diff = np.linalg.norm(e_cup - e_empty_med, axis=0).astype(np.float32)
         peak = float(diff.max())
         if peak > 1e-3:
             floor = max(0.30 * peak, float(np.percentile(diff, 55)))
@@ -169,53 +124,6 @@ def _softmax(logits: np.ndarray, temp: float = 0.22) -> np.ndarray:
     return (e / max(s, 1e-12)).astype(np.float32)
 
 
-def _solve_balanced_ridge(
-    X: np.ndarray,
-    y_idx: np.ndarray,
-    num_classes: int,
-    reg_lambda: float = 0.18,
-    sample_weights: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """클래스 균형 닫힌해 Ridge 회귀: W = (X^T S X + λI)^-1 (X^T S Y)."""
-    n, d = X.shape
-    sw = np.ones(n, dtype=np.float64) if sample_weights is None else np.asarray(sample_weights, dtype=np.float64)
-
-    weights = np.zeros(n, dtype=np.float64)
-    for c in range(num_classes):
-        mask = y_idx == c
-        if mask.any():
-            denom = float(sw[mask].sum())
-            if denom > 1e-12:
-                weights[mask] = sw[mask] / (float(num_classes) * denom)
-
-    w_sum = float(weights.sum())
-    if w_sum > 1e-12:
-        mean_vec = (weights @ X.astype(np.float64) / w_sum).astype(np.float32)
-    else:
-        mean_vec = X.mean(axis=0).astype(np.float32)
-    Xc = (X - mean_vec).astype(np.float64)
-
-    ones = np.ones((n, 1), dtype=np.float64)
-    Xa = np.concatenate([Xc, ones], axis=1)
-    Y = np.zeros((n, num_classes), dtype=np.float64)
-    Y[np.arange(n), y_idx] = 1.0
-
-    Xw = Xa * weights[:, None]
-    A = Xw.T @ Xa
-    tr_cov = float(np.trace(A[:d, :d]))
-    eff_lambda = max(1e-5, float(reg_lambda) * max(tr_cov, 1e-4) / float(max(1, num_classes)))
-    diag_idx = np.arange(d)
-    A[diag_idx, diag_idx] += eff_lambda
-    B = Xw.T @ Y
-    try:
-        theta = np.linalg.solve(A, B)
-    except np.linalg.LinAlgError:
-        theta = np.linalg.pinv(A) @ B
-    W = theta[:d, :].astype(np.float32)
-    b = theta[d, :].astype(np.float32)
-    return mean_vec, W, b
-
-
 class CheckLidHead:
     """보조 `check_lid` 구역 전용 Where+What 분리 Zero-Torch 판별기 (`check_lid_manifold_v3`)."""
 
@@ -228,6 +136,7 @@ class CheckLidHead:
         k_sub: int = 4,
         scan_stride: int = 2,
         stage0: Optional[PureNumpyStage0] = None,
+        stage0_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> None:
         self.reg_lambda = float(reg_lambda)
         self.temperature = float(temperature)
@@ -236,13 +145,15 @@ class CheckLidHead:
         self.k_sub = int(k_sub)
         self.scan_stride = int(scan_stride)
         self.stage0 = stage0 if stage0 is not None else PureNumpyStage0()
+        # 선택적 고속 Stage-0 콜백 (예: Stage0CupClassifier ONNX 세션 공유 -> Pi 5에서도 ~4x 고속)
+        self._stage0_fn = stage0_fn
 
         # 세션 내 원본 Stage-0 맵 캐시 (재정렬·재보정용)
         self.raw_maps: Dict[str, List[np.ndarray]] = {}
         # 저장/복원 및 증분 학습용 특징 캐시
         self.raw_man_samples: Dict[str, List[np.ndarray]] = {}   # closed/open -> [(8, 140), ...]
         self.raw_head_samples: Dict[str, List[np.ndarray]] = {}  # closed/open -> [(8, 260), ...]
-        self.full_bases: Dict[str, List[np.ndarray]] = {}        # empty/closed/open -> [(140,), ...] (중복 경고·카운트)
+        self.full_bases: Dict[str, List[np.ndarray]] = {}        # empty/closed/open -> [(140,), ...]
         self.empty_map_med: Optional[np.ndarray] = None          # (20, 64, 64) float32
         self.empty_min_resids: List[float] = []
 
@@ -250,7 +161,7 @@ class CheckLidHead:
         self.win_wh: Tuple[int, int] = (32, 36)
         self.mu_man: Optional[np.ndarray] = None
         self.Uk: Optional[np.ndarray] = None
-        self.ood_resid_thresh: float = 0.34
+        self.ood_resid_thresh: float = 0.30
         self.cup_resid_med: float = 0.05
 
         # 2단계: What (정렬된 컵 창 기준 closed vs open 2-클래스 닫힌해 Ridge)
@@ -300,78 +211,57 @@ class CheckLidHead:
                 out[key_map[cls]] = cnt
         return out
 
-    def _extract_stage0_norm(self, rgb: np.ndarray) -> np.ndarray:
+    def _extract_stage0(self, rgb: np.ndarray) -> np.ndarray:
+        """RGB 프레임에서 20ch 64x64 원시 Stage-0 망막 응답을 추출한다 (`cup_manifold.py`와 동일)."""
         if rgb.shape[0] != 128 or rgb.shape[1] != 128:
             rgb128 = cv2.resize(rgb, (128, 128), interpolation=cv2.INTER_AREA)
         else:
             rgb128 = rgb
-        # cup_manifold.py와 동일한 원시 Stage-0 응답 사용 (저분산 색채널 과증폭 잡음 방지)
+        if self._stage0_fn is not None:
+            return np.asarray(self._stage0_fn(rgb128), dtype=np.float32)
         return self.stage0.retina_response(rgb128).astype(np.float32, copy=False)
 
     def _crop_augmented_pair(
         self,
-        e_norm: np.ndarray,
+        e_map: np.ndarray,
         u0: int,
         v0: int,
         bw: int,
         bh: int,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """정렬된 (u0, v0, bw, bh) 컵 창에서 8개 증강 뷰의 (Where 140D, What 260D) 쌍을 추출한다."""
-        crop = e_norm[:, v0 : v0 + bh, u0 : u0 + bw]
-        c_flip = _hflip_map(crop)
+        crop = e_map[:, v0 : v0 + bh, u0 : u0 + bw]
+        c_flip = hflip_stage0(crop)
         man_vecs: List[np.ndarray] = []
         head_vecs: List[np.ndarray] = []
         for dy, dx in _ALIGN_SHIFTS:
-            sc = _shift_map(crop, dy, dx)
-            man_vecs.append(_pool_where_map(sc))
-            head_vecs.append(_pool_head_map(sc))
+            sc = shift_stage0(crop, dy, dx)
+            man_vecs.append(pool_vbands(sc, CHECK_LID_N_BANDS))
+            head_vecs.append(pool_vbands_mean_max(sc, CHECK_LID_N_BANDS))
         for dy, dx in _ALIGN_HFLIP_SHIFTS:
-            sc = _shift_map(c_flip, dy, dx)
-            man_vecs.append(_pool_where_map(sc))
-            head_vecs.append(_pool_head_map(sc))
+            sc = shift_stage0(c_flip, dy, dx)
+            man_vecs.append(pool_vbands(sc, CHECK_LID_N_BANDS))
+            head_vecs.append(pool_vbands_mean_max(sc, CHECK_LID_N_BANDS))
         return np.stack(man_vecs, axis=0).astype(np.float32), np.stack(head_vecs, axis=0).astype(np.float32)
 
     def _scan_where(
         self,
-        e_norm: np.ndarray,
+        e_map: np.ndarray,
         bw: int,
         bh: int,
         mu: np.ndarray,
         Uk: np.ndarray,
     ) -> Tuple[float, Tuple[int, int, int, int], np.ndarray]:
         """O(1) 2D 적분 이미지로 전 화면을 스캔해 컵 매니폴드 직교 잔차가 최소인 창을 찾는다."""
-        ii = np.zeros((20, 65, 65), dtype=np.float32)
-        ii[:, 1:, 1:] = np.cumsum(np.cumsum(e_norm, axis=1), axis=2)
-        ys = np.arange(0, 64 - bh + 1, self.scan_stride, dtype=np.int32)
-        xs = np.arange(0, 64 - bw + 1, self.scan_stride, dtype=np.int32)
-        if len(ys) == 0:
-            ys = np.array([0], dtype=np.int32)
-        if len(xs) == 0:
-            xs = np.array([0], dtype=np.int32)
-        ny, nx = len(ys), len(xs)
-        nb = CHECK_LID_N_BANDS
-        bands = np.empty((nb, 20, ny, nx), dtype=np.float32)
-        for r in range(nb):
-            dy0 = (r * bh) // nb
-            dy1 = max(dy0 + 1, ((r + 1) * bh) // nb)
-            y0, y1 = ys + dy0, ys + dy1
-            bands[r] = (
-                ii[:, y1[:, None], (xs + bw)[None, :]]
-                - ii[:, y0[:, None], (xs + bw)[None, :]]
-                - ii[:, y1[:, None], xs[None, :]]
-                + ii[:, y0[:, None], xs[None, :]]
-            ) / float((dy1 - dy0) * bw)
-        b_arr = bands.reshape(nb, 20, ny * nx).transpose(2, 0, 1)
-        feats = _l2(
-            np.concatenate([b_arr, b_arr.mean(axis=1, keepdims=True)], axis=1).reshape(ny * nx, -1),
-            axis=1,
+        feats, xs, ys = scan_vbands_integral(
+            e_map, bw, bh, n_bands=CHECK_LID_N_BANDS, scan_stride=self.scan_stride
         )
         d = feats - mu
         coeff = d @ Uk
         resid_sq = np.sum((d - coeff @ Uk.T) ** 2, axis=1)
         resids = np.sqrt(np.maximum(resid_sq, 0.0))
         bi = int(np.argmin(resids))
-        gy, gx = divmod(bi, nx)
+        gy, gx = divmod(bi, len(xs))
         u0, v0 = int(xs[gx]), int(ys[gy])
         return float(resids[bi]), (u0, v0, bw, bh), feats[bi]
 
@@ -395,8 +285,8 @@ class CheckLidHead:
         if not frames_rgb:
             raise ValueError("등록할 보조 구역 프레임이 비어 있습니다.")
 
-        new_maps = [self._extract_stage0_norm(f) for f in frames_rgb]
-        new_bases = [_pool_where_map(m) for m in new_maps]
+        new_maps = [self._extract_stage0(f) for f in frames_rgb]
+        new_bases = [pool_vbands(m, CHECK_LID_N_BANDS) for m in new_maps]
 
         # 동일 정지 화면 연타 경고(유사도 >= 0.996)
         dup_warn = False
@@ -412,6 +302,15 @@ class CheckLidHead:
             (not replace)
             and (cls not in self.raw_maps)
             and (len(self.full_bases.get(cls, [])) > 0 or len(self.raw_man_samples.get(cls, [])) > 0)
+        )
+        # 로드된 이전 세션 컵 특징이 남아 있는 상태에서 empty만 덮어쓰면 배경·창 불일치 가능 -> 경고 표시
+        stale_cup_warn = bool(
+            replace
+            and cls == "empty"
+            and any(
+                len(self.raw_man_samples.get(c, [])) > 0 and len(self.raw_maps.get(c, [])) == 0
+                for c in CUP_CLASSES
+            )
         )
 
         if replace:
@@ -460,11 +359,10 @@ class CheckLidHead:
 
         self._refit()
 
-        # 등록 클래스 자체 일관성(self_sim) 계산
         bases = self.full_bases.get(cls, [])
         if bases:
             bmat = np.stack(bases, axis=0)
-            cent = _l2(bmat.mean(axis=0))
+            cent = l2_normalize(bmat.mean(axis=0))
             self_sim = float((bmat @ cent).mean())
         else:
             self_sim = 1.0
@@ -481,6 +379,7 @@ class CheckLidHead:
             "fit_ms": round(self.fit_ms, 2),
             "skipped_encroaching": 0,
             "duplicate_warn": dup_warn,
+            "stale_cup_warn": stale_cup_warn,
             "suspected_mislabels": list(self.suspected_mislabels),
             "feature_dim": CHECK_LID_HEAD_DIM,
             "win_wh": list(self.win_wh),
@@ -496,7 +395,6 @@ class CheckLidHead:
         if not cup_map_classes:
             return
 
-        # 모든 등록 컵 프레임에서 개별 컵 박스 추정
         per_cls_boxes: Dict[str, List[Tuple[int, int, int, int]]] = {}
         all_ws: List[int] = []
         all_hs: List[int] = []
@@ -506,13 +404,10 @@ class CheckLidHead:
             all_ws.extend(b[2] for b in bxs)
             all_hs.extend(b[3] for b in bxs)
 
-        # 폭은 중앙값, 높이는 75백분위수(뚜껑+빨대 높이 포함)로 대표 창 결정
         bw = int(np.clip(round(float(np.median(all_ws))), 18, 56))
         bh = int(np.clip(round(float(np.percentile(all_hs, 75))), 20, 60))
         self.win_wh = (bw, bh)
 
-        # 하단(컵 몸통 끝 v1) 정렬: closed와 open의 컵 몸통을 정확히 같은 하단 띠에 고정하고,
-        # 상단 띠에는 closed(뚜껑+빨대) vs open(빈 공간)이 정확히 대조되도록 배치한다.
         for c in cup_map_classes:
             man_list: List[np.ndarray] = []
             head_list: List[np.ndarray] = []
@@ -537,13 +432,13 @@ class CheckLidHead:
 
     @staticmethod
     def _calibrate_ood_thresh(cup_resids: Sequence[float], emp_resids: Sequence[float]) -> float:
-        r_cup_hi = float(np.percentile(cup_resids, 95)) if cup_resids else 0.15
+        """오라벨 1장에 무너지지 않는 강건 분위수(p85 컵 / p15 빈 구역)로 OOD 임계값을 자동 보정한다."""
+        r_cup_hi = float(np.percentile(cup_resids, 85)) if cup_resids else 0.12
         if emp_resids:
-            r_emp_lo = float(np.percentile(emp_resids, 10))
+            r_emp_lo = float(np.percentile(emp_resids, 15))
             if r_emp_lo > r_cup_hi + 0.04:
-                # 컵 최대 잔차와 빈 구역 최소 잔차 사이 안전 마진 (컵 흔들림 여유 0.45 : 빈 구역 방어 0.55)
                 tau = 0.45 * r_cup_hi + 0.55 * r_emp_lo
-                return float(np.clip(tau, r_cup_hi + 0.06, 0.58))
+                return float(np.clip(tau, r_cup_hi + 0.06, 0.55))
         return float(np.clip(max(0.18, r_cup_hi + 0.12), 0.18, 0.45))
 
     def _refit(self) -> None:
@@ -557,9 +452,8 @@ class CheckLidHead:
         for c in self.active_classes:
             bases = self.full_bases.get(c, [])
             if bases:
-                self.class_centroids[c] = _l2(np.stack(bases, axis=0).mean(axis=0))
+                self.class_centroids[c] = l2_normalize(np.stack(bases, axis=0).mean(axis=0))
 
-        # 컵 클래스가 아직 없으면(empty만 등록) Where/What 미학습 상태로 종료
         if not self.cup_classes:
             self.mu_man = None
             self.Uk = None
@@ -574,7 +468,6 @@ class CheckLidHead:
         all_cup_man = [grp for c in self.cup_classes for grp in self.raw_man_samples[c]]
         self.mu_man, self.Uk = self._fit_where_subspace(all_cup_man)
 
-        # 등록된 컵 vs 빈 구역의 Where 잔차 분포로 OOD 임계값 자동 보정 (하드코딩 제거)
         bw, bh = self.win_wh
         cup_resids: List[float] = []
         for c in self.cup_classes:
@@ -585,8 +478,7 @@ class CheckLidHead:
             else:
                 for grp in self.raw_man_samples[c]:
                     d = grp[0] - self.mu_man
-                    r_v = float(np.linalg.norm(d - (d @ self.Uk) @ self.Uk.T))
-                    cup_resids.append(r_v)
+                    cup_resids.append(float(np.linalg.norm(d - (d @ self.Uk) @ self.Uk.T)))
         self.cup_resid_med = float(np.median(cup_resids)) if cup_resids else 0.05
 
         if len(self.raw_maps.get("empty", [])) > 0:
@@ -595,7 +487,6 @@ class CheckLidHead:
             ]
         self.ood_resid_thresh = self._calibrate_ood_thresh(cup_resids, self.empty_min_resids)
 
-        # 2단계: What — closed vs open 2-클래스 닫힌해 균형 Ridge
         if len(self.cup_classes) < 2:
             self.mean_vec = None
             self.W = None
@@ -606,53 +497,81 @@ class CheckLidHead:
 
         xs: List[np.ndarray] = []
         ys: List[np.ndarray] = []
-        cup_groups: List[Tuple[int, int, np.ndarray]] = []
+        cup_groups: List[Tuple[int, int, np.ndarray, np.ndarray, Optional[np.ndarray]]] = []
         for ci, c in enumerate(self.cup_classes):
-            for local_idx, grp in enumerate(self.raw_head_samples[c]):
-                xs.append(grp)
-                ys.append(np.full(grp.shape[0], ci, dtype=np.int32))
-                cup_groups.append((ci, local_idx, grp))
+            maps_c = self.raw_maps.get(c, [])
+            for local_idx, (mgrp, hgrp) in enumerate(zip(self.raw_man_samples[c], self.raw_head_samples[c])):
+                xs.append(hgrp)
+                ys.append(np.full(hgrp.shape[0], ci, dtype=np.int32))
+                raw_m = maps_c[local_idx] if local_idx < len(maps_c) else None
+                cup_groups.append((ci, local_idx, mgrp, hgrp, raw_m))
 
         X = np.concatenate(xs, axis=0)
         y = np.concatenate(ys, axis=0)
         self.cv_acc, outliers = self._compute_logo_cv(cup_groups)
         self.suspected_mislabels = outliers
 
-        # 1-step 강건 가중치 감쇠: 클래스당 4장 이상일 때 LOGO가 반대 클래스로 강하게(>=0.80) 확신하는
-        # 실수 오라벨 1장이 전체 Ridge 경계를 망가뜨리지 않도록 가중치를 0.20으로 낮춰 재적합한다.
+        # 1-step 강건 방어:
+        # (a) Stage-1 매니폴드 오염 차단: 클래스당 4장 이상일 때 빈 구역으로 판명된 오라벨(`predicted == "empty"`)은
+        #     Where 부분공간(Uk)과 OOD 임계값에서 제외해 빈 구역이 컵 매니폴드에 편입되지 않게 막는다.
         cls_counts = {ci: len(self.raw_head_samples[c]) for ci, c in enumerate(self.cup_classes)}
+        empty_bad_keys = {
+            (o["class_name"], int(o["sample_index"]))
+            for o in outliers
+            if o.get("predicted") == "empty" and float(o["pred_prob"]) >= 0.75
+        }
+        if empty_bad_keys:
+            clean_man = [
+                mgrp
+                for ci, local_idx, mgrp, _, _ in cup_groups
+                if not (cls_counts[ci] >= 4 and (self.cup_classes[ci], local_idx) in empty_bad_keys)
+            ]
+            if clean_man:
+                self.mu_man, self.Uk = self._fit_where_subspace(clean_man)
+                clean_cup_r = [
+                    float(np.linalg.norm((mgrp[0] - self.mu_man) - ((mgrp[0] - self.mu_man) @ self.Uk) @ self.Uk.T))
+                    for mgrp in clean_man
+                ]
+                if len(self.raw_maps.get("empty", [])) > 0:
+                    self.empty_min_resids = [
+                        self._scan_where(m, bw, bh, self.mu_man, self.Uk)[0] for m in self.raw_maps["empty"]
+                    ]
+                self.ood_resid_thresh = self._calibrate_ood_thresh(clean_cup_r, self.empty_min_resids)
+
+        # (b) Stage-2 Ridge 강건 가중치 감쇠: 오라벨 1장이 경계를 망가뜨리지 않도록 가중치를 0.20으로 낮춘다.
         bad_keys = {
             (o["class_name"], int(o["sample_index"]))
             for o in outliers
-            if float(o["pred_prob"]) >= 0.80
+            if float(o["pred_prob"]) >= 0.80 or o.get("predicted") == "empty"
         }
         if bad_keys:
             sw_parts = []
-            for ci, local_idx, grp in cup_groups:
+            for ci, local_idx, _, hgrp, _ in cup_groups:
                 c_name = self.cup_classes[ci]
                 w_val = 0.20 if (cls_counts[ci] >= 4 and (c_name, local_idx) in bad_keys) else 1.0
-                sw_parts.append(np.full(grp.shape[0], w_val, dtype=np.float64))
+                sw_parts.append(np.full(hgrp.shape[0], w_val, dtype=np.float64))
             sample_w = np.concatenate(sw_parts, axis=0)
         else:
             sample_w = None
 
-        self.mean_vec, self.W, self.b = _solve_balanced_ridge(
-            X, y, num_classes=len(self.cup_classes), reg_lambda=self.reg_lambda, sample_weights=sample_w
+        self.mean_vec, self.W, self.b = solve_balanced_ridge(
+            X, y, k=len(self.cup_classes), reg=self.reg_lambda, sample_weights=sample_w
         )
         self.fit_ms = (time.perf_counter() - t0) * 1000.0
 
     def _compute_logo_cv(
         self,
-        cup_groups: List[Tuple[int, int, np.ndarray]],
+        cup_groups: List[Tuple[int, int, np.ndarray, np.ndarray, Optional[np.ndarray]]],
     ) -> Tuple[Optional[float], List[dict]]:
-        """원본 프레임 단위 LOGO 교차검증 (Stage-1 empty OOD 분리 + Stage-2 closed/open 분류 통합 평가)."""
+        """누수 없는 End-to-End LOGO 교차검증 (Stage-1 Where+OOD와 Stage-2 What을 모두 fold 내부에서 적합)."""
         num_cup = len(self.cup_classes)
         counts = [0] * num_cup
-        for ci, _, _ in cup_groups:
+        for ci, _, _, _, _ in cup_groups:
             counts[ci] += 1
         if any(cnt < 2 for cnt in counts):
             return None, []
 
+        bw, bh = self.win_wh
         total = len(cup_groups)
         folds = [[i] for i in range(total)] if total <= 10 else [list(range(f, total, 5)) for f in range(5)]
 
@@ -661,25 +580,58 @@ class CheckLidHead:
         outliers: List[dict] = []
         for val_indices in folds:
             val_set = set(val_indices)
+            tr_man = []
             tr_x = []
             tr_y = []
             present = set()
-            for i, (ci, _, grp) in enumerate(cup_groups):
+            for i, (ci, _, mgrp, hgrp, _) in enumerate(cup_groups):
                 if i not in val_set:
-                    tr_x.append(grp)
-                    tr_y.append(np.full(grp.shape[0], ci, dtype=np.int32))
+                    tr_man.append(mgrp)
+                    tr_x.append(hgrp)
+                    tr_y.append(np.full(hgrp.shape[0], ci, dtype=np.int32))
                     present.add(ci)
             if len(present) < num_cup:
                 continue
-            mu, W, b = _solve_balanced_ridge(
+
+            # Fold 내부에서만 Stage-1 부분공간(Uk_f) + OOD 임계(ood_f) + Stage-2 Ridge(W_f) 적합
+            mu_m_f, Uk_f = self._fit_where_subspace(tr_man)
+            tr_cup_resids = [
+                float(np.linalg.norm((mgrp[0] - mu_m_f) - ((mgrp[0] - mu_m_f) @ Uk_f) @ Uk_f.T))
+                for mgrp in tr_man
+            ]
+            ood_f = self._calibrate_ood_thresh(tr_cup_resids, self.empty_min_resids)
+            mu_r, W_f, b_f = solve_balanced_ridge(
                 np.concatenate(tr_x, axis=0),
                 np.concatenate(tr_y, axis=0),
-                num_classes=num_cup,
-                reg_lambda=self.reg_lambda,
+                k=num_cup,
+                reg=self.reg_lambda,
             )
+
             for vi in val_indices:
-                ci, local_idx, grp = cup_groups[vi]
-                logits = (grp[0] - mu) @ W + b
+                ci, local_idx, mgrp, hgrp, raw_m = cup_groups[vi]
+                if raw_m is not None:
+                    r_val, _, _ = self._scan_where(raw_m, bw, bh, mu_m_f, Uk_f)
+                else:
+                    dv = mgrp[0] - mu_m_f
+                    r_val = float(np.linalg.norm(dv - (dv @ Uk_f) @ Uk_f.T))
+
+                # Stage-1 OOD 탈락(컵을 빈 구역으로 오인)도 정직하게 오분류 및 오라벨 의심으로 기록
+                if r_val >= ood_f:
+                    excess = (r_val - ood_f) / max(ood_f, 0.10)
+                    p_emp = float(np.clip(0.70 + 0.28 * np.tanh(1.5 * excess), 0.70, 0.98))
+                    if p_emp >= 0.75:
+                        outliers.append(
+                            {
+                                "class_name": self.cup_classes[ci],
+                                "sample_index": int(local_idx),
+                                "predicted": "empty",
+                                "pred_prob": round(p_emp, 3),
+                            }
+                        )
+                    evaluated += 1
+                    continue
+
+                logits = (hgrp[0] - mu_r) @ W_f + b_f
                 probs = _softmax(logits, temp=self.temperature)
                 pred_ci = int(np.argmax(probs))
                 if pred_ci == ci:
@@ -695,9 +647,21 @@ class CheckLidHead:
                     )
                 evaluated += 1
 
-        # 빈 구역(empty) 샘플도 Stage-1 OOD 임계값으로 함께 검증
-        for e_r in self.empty_min_resids:
-            if e_r >= self.ood_resid_thresh:
+        # 빈 구역(empty)도 자기 자신을 제외한 out-of-fold 임계값으로 정직하게 검증
+        n_emp = len(self.empty_min_resids)
+        if n_emp >= 2:
+            full_cup_r = [
+                float(np.linalg.norm((mgrp[0] - self.mu_man) - ((mgrp[0] - self.mu_man) @ self.Uk) @ self.Uk.T))
+                for _, _, mgrp, _, _ in cup_groups
+            ]
+            for ej, e_r in enumerate(self.empty_min_resids):
+                other_emp = [r for k, r in enumerate(self.empty_min_resids) if k != ej]
+                ood_emp_f = self._calibrate_ood_thresh(full_cup_r, other_emp)
+                if e_r >= ood_emp_f:
+                    correct += 1
+                evaluated += 1
+        elif n_emp == 1:
+            if self.empty_min_resids[0] >= self.ood_resid_thresh:
                 correct += 1
             evaluated += 1
 
@@ -722,11 +686,10 @@ class CheckLidHead:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        e_norm = self._extract_stage0_norm(rgb)
+        e_map = self._extract_stage0(rgb)
 
-        # 컵 클래스 없이 empty만 등록된 초기 상태
         if self.mu_man is None or self.Uk is None or not self.cup_classes:
-            q_full = _pool_where_map(e_norm)
+            q_full = pool_vbands(e_map, CHECK_LID_N_BANDS)
             only_cls = self.active_classes[0]
             sim = float(np.clip(q_full @ self.class_centroids[only_cls], 0.0, 1.0))
             st_name, is_cup, has_lid = CLASS_TO_STATUS[only_cls] if sim >= 0.85 else ("OTHER_TRASH", False, None)
@@ -745,10 +708,9 @@ class CheckLidHead:
 
         # 1단계: Where + OOD — O(1) 슬라이딩으로 구역 내 어디에 있든 컵 위치를 먼저 찾는다
         bw, bh = self.win_wh
-        best_resid, (u0, v0, _, _), _ = self._scan_where(e_norm, bw, bh, self.mu_man, self.Uk)
+        best_resid, (u0, v0, _, _), _ = self._scan_where(e_map, bw, bh, self.mu_man, self.Uk)
 
         if best_resid >= self.ood_resid_thresh:
-            # 구역 내에 등록된 컵이 없음 -> 빈 구역(no_cup)으로 깔끔히 판정 (열림과 충돌 0)
             excess = (best_resid - self.ood_resid_thresh) / max(self.ood_resid_thresh, 0.10)
             p_empty = float(np.clip(0.70 + 0.28 * np.tanh(1.5 * excess), 0.70, 0.98))
             rem = max(0.0, 1.0 - p_empty)
@@ -770,7 +732,6 @@ class CheckLidHead:
                 where_resid=round(best_resid, 4),
             )
 
-        # 컵 클래스 1개만 등록된 상태 (예: closed만, 또는 empty + closed)
         if len(self.cup_classes) == 1 or self.W is None or self.mean_vec is None or self.b is None:
             only_cup = self.cup_classes[0]
             conf_c = float(np.clip(1.0 - best_resid, 0.55, 0.99))
@@ -792,12 +753,11 @@ class CheckLidHead:
             )
 
         # 2단계: What — 찾아낸 정렬 컵 창 (u0, v0, bw, bh) 위에서 `closed vs open` 2-클래스 닫힌해 Ridge
-        cup_crop = e_norm[:, v0 : v0 + bh, u0 : u0 + bw]
-        q_head = _pool_head_map(cup_crop)
+        cup_crop = e_map[:, v0 : v0 + bh, u0 : u0 + bw]
+        q_head = pool_vbands_mean_max(cup_crop, CHECK_LID_N_BANDS)
         logits = (q_head - self.mean_vec) @ self.W + self.b
         p_cup_arr = _softmax(logits, temp=self.temperature)
 
-        # Stage-1 통과 확신도를 반영해 아주 작은 residual empty 확률 부여 (probs 합 = 1.0)
         p_emp_small = float(np.clip(0.02 + 0.08 * (best_resid / max(self.ood_resid_thresh, 0.10)), 0.01, 0.12))
         scale = 1.0 - p_emp_small
         probs: Dict[str, float] = {"empty": round(p_emp_small, 4)}
@@ -839,7 +799,7 @@ class CheckLidHead:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload: Dict[str, np.ndarray] = {
-            "format": np.array([HEAD_FORMAT]),
+            "format": np.array([HEAD_FORMAT], dtype=str),
             "reg_lambda": np.array([self.reg_lambda], dtype=np.float32),
             "temperature": np.array([self.temperature], dtype=np.float32),
             "open_safety_margin": np.array([self.open_safety_margin], dtype=np.float32),
@@ -873,59 +833,60 @@ class CheckLidHead:
         p = Path(path)
         if not p.exists():
             return False
-        data = np.load(p, allow_pickle=True)
-        fmt = str(data["format"][0]) if "format" in data.files else ""
-        if fmt != HEAD_FORMAT:
+        try:
+            with np.load(p, allow_pickle=False) as data:
+                fmt = str(data["format"][0]) if "format" in data.files else ""
+                if fmt != HEAD_FORMAT:
+                    return False
+                if "reg_lambda" in data.files:
+                    self.reg_lambda = float(data["reg_lambda"][0])
+                if "temperature" in data.files:
+                    self.temperature = float(data["temperature"][0])
+                if "open_safety_margin" in data.files:
+                    self.open_safety_margin = float(data["open_safety_margin"][0])
+                if "k_sub" in data.files:
+                    self.k_sub = int(data["k_sub"][0])
+                if "scan_stride" in data.files:
+                    self.scan_stride = int(data["scan_stride"][0])
+                if "win_wh" in data.files:
+                    wh = data["win_wh"]
+                    self.win_wh = (int(wh[0]), int(wh[1]))
+                saved_ood = float(data["ood_resid_thresh"][0]) if "ood_resid_thresh" in data.files else None
+
+                self.raw_maps = {}
+                self.raw_man_samples = {}
+                self.raw_head_samples = {}
+                self.full_bases = {}
+                self.empty_map_med = data["empty_map_med"].astype(np.float32) if "empty_map_med" in data.files else None
+                self.empty_min_resids = (
+                    [float(x) for x in data["empty_min_resids"]] if "empty_min_resids" in data.files else []
+                )
+
+                for c in CANONICAL_CLASSES:
+                    bk = f"bases_{c}"
+                    if bk in data.files:
+                        arr = np.asarray(data[bk], dtype=np.float32)
+                        if arr.ndim == 2 and arr.shape[0] > 0:
+                            self.full_bases[c] = [arr[i] for i in range(arr.shape[0])]
+                for c in CUP_CLASSES:
+                    mk = f"samples_man_{c}"
+                    hk = f"samples_head_{c}"
+                    if mk in data.files and hk in data.files:
+                        ma = np.asarray(data[mk], dtype=np.float32)
+                        ha = np.asarray(data[hk], dtype=np.float32)
+                        if (
+                            ma.ndim == 3
+                            and ha.ndim == 3
+                            and ma.shape[0] == ha.shape[0]
+                            and ma.shape[0] > 0
+                            and ma.shape[2] == CHECK_LID_MAN_DIM
+                            and ha.shape[2] == CHECK_LID_HEAD_DIM
+                        ):
+                            self.raw_man_samples[c] = [ma[i] for i in range(ma.shape[0])]
+                            self.raw_head_samples[c] = [ha[i] for i in range(ha.shape[0])]
+        except (ValueError, OSError, KeyError):
+            # 구버전(object dtype pickle 포함) 또는 손상 파일은 안전하게 거부하고 재학습 유도
             return False
-        if "reg_lambda" in data.files:
-            self.reg_lambda = float(data["reg_lambda"][0])
-        if "temperature" in data.files:
-            self.temperature = float(data["temperature"][0])
-        if "open_safety_margin" in data.files:
-            self.open_safety_margin = float(data["open_safety_margin"][0])
-        if "k_sub" in data.files:
-            self.k_sub = int(data["k_sub"][0])
-        if "scan_stride" in data.files:
-            self.scan_stride = int(data["scan_stride"][0])
-        if "win_wh" in data.files:
-            wh = data["win_wh"]
-            self.win_wh = (int(wh[0]), int(wh[1]))
-        if "ood_resid_thresh" in data.files:
-            saved_ood = float(data["ood_resid_thresh"][0])
-        else:
-            saved_ood = None
-
-        self.raw_maps = {}
-        self.raw_man_samples = {}
-        self.raw_head_samples = {}
-        self.full_bases = {}
-        self.empty_map_med = data["empty_map_med"].astype(np.float32) if "empty_map_med" in data.files else None
-        self.empty_min_resids = (
-            [float(x) for x in data["empty_min_resids"]] if "empty_min_resids" in data.files else []
-        )
-
-        for c in CANONICAL_CLASSES:
-            bk = f"bases_{c}"
-            if bk in data.files:
-                arr = np.asarray(data[bk], dtype=np.float32)
-                if arr.ndim == 2 and arr.shape[0] > 0:
-                    self.full_bases[c] = [arr[i] for i in range(arr.shape[0])]
-        for c in CUP_CLASSES:
-            mk = f"samples_man_{c}"
-            hk = f"samples_head_{c}"
-            if mk in data.files and hk in data.files:
-                ma = np.asarray(data[mk], dtype=np.float32)
-                ha = np.asarray(data[hk], dtype=np.float32)
-                if (
-                    ma.ndim == 3
-                    and ha.ndim == 3
-                    and ma.shape[0] == ha.shape[0]
-                    and ma.shape[0] > 0
-                    and ma.shape[2] == CHECK_LID_MAN_DIM
-                    and ha.shape[2] == CHECK_LID_HEAD_DIM
-                ):
-                    self.raw_man_samples[c] = [ma[i] for i in range(ma.shape[0])]
-                    self.raw_head_samples[c] = [ha[i] for i in range(ha.shape[0])]
 
         self._refit()
         if saved_ood is not None:
