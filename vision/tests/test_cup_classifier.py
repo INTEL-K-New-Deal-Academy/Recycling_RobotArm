@@ -920,6 +920,46 @@ class TestStage0CupClassifier(unittest.TestCase):
         self.assertEqual(p_mv.status, "paper_cup_with_lid", msg=f"multi-position enroll failed: {p_mv}, dbg={clf_mv.last_debug}")
         self.assertFalse(clf_mv.predict_bg_free(bg)[0].is_cup)
 
+        # Dual vs Primal Balanced Ridge 수학적 완전 동치 검증 (N < D)
+        from vision.cup_manifold import solve_balanced_ridge
+
+        rng = np.random.default_rng(7)
+        X_small = rng.standard_normal((24, 140)).astype(np.float32)
+        y_small = np.array([0] * 10 + [1] * 14, dtype=np.int32)
+        mu_d, W_d, b_d = solve_balanced_ridge(X_small, y_small, k=2, reg=0.20)
+        # 직접 Primal 정규방정식과 비교
+        w = np.where(y_small == 0, 0.5 / 10.0, 0.5 / 14.0)
+        Xc = (X_small - mu_d).astype(np.float64)
+        Y = np.eye(2)[y_small]
+        Yc = Y - (w @ Y)[None, :]
+        A = Xc.T @ (Xc * w[:, None])
+        lam = max(1e-5, 0.20 * max(float(np.trace(A)), 1e-4) / 2.0)
+        W_p = np.linalg.solve(A + lam * np.eye(140), Xc.T @ (Yc * w[:, None])).astype(np.float32)
+        np.testing.assert_allclose(W_d, W_p, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(b_d, np.array([0.5, 0.5], dtype=np.float32), atol=1e-5)
+
+        # 다중 슬롯(짧은 no_lid 먼저 + 긴 with_lid 나중) 등록 시 win_wh 통일 및 이질 배경(Cross-BG) 리콜 유지
+        bg_alt = np.full((128, 128, 3), (232, 234, 236), dtype=np.uint8)
+        bg_alt[96:128, :] = (36, 68, 56)
+
+        def _cup_on(canvas: np.ndarray, has_lid: bool, dx: int = 0) -> np.ndarray:
+            im = canvas.copy()
+            u0, u1 = 42 + dx, 84 + dx
+            im[46:114, u0:u1] = (205, 28, 32)
+            if has_lid:
+                im[32:46, u0 - 2 : u1 + 2] = (240, 242, 244)
+                mid = (u0 + u1) // 2
+                im[10:32, mid - 2 : mid + 2] = (20, 20, 24)
+            return im
+
+        clf_x = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf_x.enroll_class("paper_cup_no_lid", [_cup_on(bg, False, d) for d in (-4, 0, 4)], cup_type="paper_cup", is_cup=True, has_lid=False)
+        clf_x.enroll_class("paper_cup_with_lid", [_cup_on(bg, True, d) for d in (-4, 0, 4)], cup_type="paper_cup", is_cup=True, has_lid=True)
+        p_x_nl = clf_x.predict_bg_free(_cup_on(bg_alt, False, dx=4))[0]
+        p_x_wl = clf_x.predict_bg_free(_cup_on(bg_alt, True, dx=-4))[0]
+        self.assertEqual(p_x_nl.status, "paper_cup_no_lid", msg=f"cross-bg no_lid failed: {p_x_nl}, dbg={clf_x.last_debug}")
+        self.assertEqual(p_x_wl.status, "paper_cup_with_lid", msg=f"cross-bg with_lid failed: {p_x_wl}, dbg={clf_x.last_debug}")
+
 
 if __name__ == "__main__":
     unittest.main()

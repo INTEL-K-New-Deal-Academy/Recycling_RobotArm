@@ -7,8 +7,7 @@ Zero-Torch 순수 NumPy 구현 (수동 휴리스틱 게이트 0개, 역전파 0�
        `resid = ||(z - mu) - ((z - mu) @ Uk) @ Uk.T||`가 가장 작은 컵 위치를 찾는다.
   2. 닫힌해 클래스 균형 Ridge 회귀 (Fine-Grained 상태 분류):
      - 매니폴드를 통과한 컵 후보에 대해 상단 정렬 `VB6+Global` 특징으로 뚜껑 O/X 등 세부 상태를
-       닫힌해 선형 헤드로 판별한다. 같은 `cup_type`의 뚜껑 O/X 쌍이 경쟁할 때는 상단 3단(뚜껑·림·빨대)
-       전용 닫힌해 Ridge 헤드로 몸통 로고 회전 영향을 배제한다.
+       닫힌해 선형 헤드로 판별한다 (`N < D`일 때 Dual/Woodbury 해법으로 고속·동치 풀이).
   3. 선택적 비컵(오답) 1클릭 차단:
      - 사용자가 `[✕ 컵 아님]`을 등록하면 같은 140D 공간에 오답 예시를 저장해 1-NN 경쟁으로 즉시 차단한다.
 """
@@ -33,17 +32,25 @@ _ENROLL_SHIFTS: Tuple[Tuple[int, int], ...] = (
 )
 
 
-def _l2(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
+def l2_normalize(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
     return (x / np.maximum(np.linalg.norm(x, axis=axis, keepdims=True), eps)).astype(np.float32)
 
 
-def _hflip_stage0(e: np.ndarray) -> np.ndarray:
+_l2 = l2_normalize
+
+
+def hflip_stage0(e: np.ndarray) -> np.ndarray:
+    """(20, H, W) Stage-0 맵을 좌우 반전하고 ±45° Gabor 채널(5↔7, 9↔11)을 대칭 교환한다."""
     ef = e[:, :, ::-1].copy()
-    ef[[5, 7, 9, 11]] = ef[[7, 5, 11, 9]]  # ±45° Gabor 채널 대칭 교환
+    ef[[5, 7, 9, 11]] = ef[[7, 5, 11, 9]]
     return ef
 
 
-def _shift_stage0(e: np.ndarray, dy: int, dx: int) -> np.ndarray:
+_hflip_stage0 = hflip_stage0
+
+
+def shift_stage0(e: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """(20, H, W) Stage-0 맵을 경계 복제(edge-pad)로 평행 이동한다."""
     if dy == 0 and dx == 0:
         return e
     _, h, w = e.shape
@@ -52,13 +59,35 @@ def _shift_stage0(e: np.ndarray, dy: int, dx: int) -> np.ndarray:
     return pad[:, py - dy : py - dy + h, px - dx : px - dx + w]
 
 
+_shift_stage0 = shift_stage0
+
+
 def pool_vbands(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS) -> np.ndarray:
     """(20, H, W) Stage-0 맵에서 좌우 불변 세로 N단 + 전역 = 20*(N+1) 차원 L2 정규화 벡터를 추출한다."""
     h = int(e.shape[1])
     ys = np.linspace(0, h, n_bands + 1, dtype=int)
     parts = [e[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :].mean(axis=(1, 2)) for r in range(n_bands)]
     parts.append(e.mean(axis=(1, 2)))
-    return _l2(np.concatenate(parts, axis=0).astype(np.float32))
+    return l2_normalize(np.concatenate(parts, axis=0).astype(np.float32))
+
+
+def pool_vbands_mean_max(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS) -> np.ndarray:
+    """정렬된 (20, H, W) 컵 창에서 `VB6 mean + VB6 max + Global` = 20*(2*N+1) 차원 벡터를 추출한다.
+
+    - `VB6 mean`: 전체 세로 구조 (좌우 이동 불변)
+    - `VB6 max`: 가로축 최대 응답 후 세로 평균 — 얇은 투명 뚜껑 테두리·빨대 에지 희석 방지 (좌우 이동 불변)
+    - `Global`: 전체 20채널 에너지 프로파일
+    """
+    h = int(e.shape[1])
+    ys = np.linspace(0, h, n_bands + 1, dtype=int)
+    means = []
+    maxs = []
+    for r in range(n_bands):
+        band = e[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :]
+        means.append(band.mean(axis=(1, 2)))
+        maxs.append(band.max(axis=2).mean(axis=1))
+    glob = e.mean(axis=(1, 2))
+    return l2_normalize(np.concatenate(means + maxs + [glob], axis=0).astype(np.float32))
 
 
 def pool_top_bands(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS, top_k: int = 3) -> np.ndarray:
@@ -67,7 +96,44 @@ def pool_top_bands(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS, top_k: int = 
     ys = np.linspace(0, h, n_bands + 1, dtype=int)
     k = min(top_k, n_bands)
     parts = [e[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :].mean(axis=(1, 2)) for r in range(k)]
-    return _l2(np.concatenate(parts, axis=0).astype(np.float32))
+    return l2_normalize(np.concatenate(parts, axis=0).astype(np.float32))
+
+
+def scan_vbands_integral(
+    e_side: np.ndarray,
+    w: int,
+    h: int,
+    *,
+    n_bands: int = MANIFOLD_N_BANDS,
+    scan_stride: int = 2,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """O(1) 2D 적분 이미지로 모든 (u0, v0) 창의 `VB6+Global` (140D) 특징을 한 번에 계산한다."""
+    ii = np.zeros((20, 65, 65), dtype=np.float32)
+    ii[:, 1:, 1:] = np.cumsum(np.cumsum(e_side.astype(np.float32, copy=False), axis=1), axis=2)
+    ys = np.arange(0, 64 - h + 1, scan_stride, dtype=np.int32)
+    xs = np.arange(0, 64 - w + 1, scan_stride, dtype=np.int32)
+    if len(ys) == 0:
+        ys = np.array([0], dtype=np.int32)
+    if len(xs) == 0:
+        xs = np.array([0], dtype=np.int32)
+    ny, nx = len(ys), len(xs)
+    bands = np.empty((n_bands, 20, ny, nx), dtype=np.float32)
+    for r in range(n_bands):
+        dy0 = (r * h) // n_bands
+        dy1 = max(dy0 + 1, ((r + 1) * h) // n_bands)
+        y0, y1 = ys + dy0, ys + dy1
+        bands[r] = (
+            ii[:, y1[:, None], (xs + w)[None, :]]
+            - ii[:, y0[:, None], (xs + w)[None, :]]
+            - ii[:, y1[:, None], xs[None, :]]
+            + ii[:, y0[:, None], xs[None, :]]
+        ) / float((dy1 - dy0) * w)
+    b_arr = bands.reshape(n_bands, 20, ny * nx).transpose(2, 0, 1)
+    feats = l2_normalize(
+        np.concatenate([b_arr, b_arr.mean(axis=1, keepdims=True)], axis=1).reshape(ny * nx, -1),
+        axis=1,
+    )
+    return feats, xs, ys
 
 
 def solve_balanced_ridge(
@@ -75,29 +141,61 @@ def solve_balanced_ridge(
     y: np.ndarray,
     k: int,
     reg: float = 0.20,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """클래스 균형 닫힌해 Ridge 회귀: W = (X^T S X + λI)^-1 (X^T S Y)."""
+    """클래스 균형 닫힌해 Ridge 회귀 (가중 평균 중심화로 절편 분리 + N<D 시 Dual/Woodbury 고속 동치 풀이).
+
+    반환: (mean_vec[D], W[D, K], b[K])
+    """
     n, d = X.shape
-    mu = X.mean(axis=0).astype(np.float32)
-    Xc = (X - mu).astype(np.float64)
+    sw = np.ones(n, dtype=np.float64) if sample_weights is None else np.asarray(sample_weights, dtype=np.float64)
     w = np.zeros(n, dtype=np.float64)
     for c in range(k):
         m = y == c
         if m.any():
-            w[m] = 1.0 / (float(k) * float(int(m.sum())))
-    Xa = np.concatenate([Xc, np.ones((n, 1), dtype=np.float64)], axis=1)
+            denom = float(sw[m].sum())
+            if denom > 1e-12:
+                w[m] = sw[m] / (float(k) * denom)
+
+    w_sum = float(w.sum())
+    if w_sum > 1e-12:
+        w = w / w_sum
+        mu = (w @ X.astype(np.float64)).astype(np.float32)
+    else:
+        w = np.full(n, 1.0 / max(1, n), dtype=np.float64)
+        mu = X.mean(axis=0).astype(np.float32)
+
+    Xc = (X - mu).astype(np.float64)
     Y = np.zeros((n, k), dtype=np.float64)
     Y[np.arange(n), y] = 1.0
-    Xw = Xa * w[:, None]
-    A = Xw.T @ Xa
-    eff_lam = max(1e-5, float(reg) * max(float(np.trace(A[:d, :d])), 1e-4) / float(max(1, k)))
-    A[np.arange(d), np.arange(d)] += eff_lam
-    B = Xw.T @ Y
-    try:
-        theta = np.linalg.solve(A, B)
-    except np.linalg.LinAlgError:
-        theta = np.linalg.pinv(A) @ B
-    return mu, theta[:d].astype(np.float32), theta[d].astype(np.float32)
+    # 가중 중심화(w @ Xc == 0)이므로 절편 b는 정확히 가중 클래스 평균 w @ Y로 분리된다.
+    b = (w @ Y).astype(np.float64)
+    Yc = Y - b[None, :]
+
+    sw_sqrt = np.sqrt(np.maximum(w, 0.0))[:, None]
+    A_mat = Xc * sw_sqrt   # (N, D)
+    B_mat = Yc * sw_sqrt   # (N, K)
+    tr_cov = float(np.sum(A_mat * A_mat))
+    eff_lam = max(1e-5, float(reg) * max(tr_cov, 1e-4) / float(max(1, k)))
+
+    if n < d:
+        # Dual / Woodbury 항등식: (A^T A + λI)^-1 A^T B == A^T (A A^T + λI)^-1 B (N×N 소형 행렬 고속 풀이)
+        G = A_mat @ A_mat.T
+        G[np.arange(n), np.arange(n)] += eff_lam
+        try:
+            alpha = np.linalg.solve(G, B_mat)
+        except np.linalg.LinAlgError:
+            alpha = np.linalg.pinv(G) @ B_mat
+        W = (A_mat.T @ alpha).astype(np.float32)
+    else:
+        M = A_mat.T @ A_mat
+        M[np.arange(d), np.arange(d)] += eff_lam
+        rhs = A_mat.T @ B_mat
+        try:
+            W = np.linalg.solve(M, rhs).astype(np.float32)
+        except np.linalg.LinAlgError:
+            W = (np.linalg.pinv(M) @ rhs).astype(np.float32)
+    return mu, W, b.astype(np.float32)
 
 
 def estimate_auto_box64(e_maps: Sequence[np.ndarray]) -> Tuple[int, int, int, int]:
@@ -167,13 +265,17 @@ class ManifoldRidgeEngine:
         self.scan_stride = int(scan_stride)
         self.max_neg_feats = int(max_neg_feats)
 
+        # 세션 내 원본 Stage-0 맵 캐시 (다중 슬롯 등록 시 모든 슬롯을 동일 win_wh로 재정렬하기 위함, 미저장)
+        self._session_raw_maps: Dict[str, List[np.ndarray]] = {}
+        self._session_raw_boxes: Dict[str, List[Tuple[int, int, int, int]]] = {}
+
         # 슬롯별 원시 Stage-0 특징 누적 저장소 (재등록/교체·부분공간 재계산용)
         self.pos_man: Dict[str, np.ndarray] = {}      # label -> (N_aug, 140)
         self.pos_head: Dict[str, np.ndarray] = {}     # label -> (N_aug, 140)
         self.pos_top: Dict[str, np.ndarray] = {}      # label -> (N_aug, 60)
         self.pos_meta: Dict[str, dict] = {}           # label -> {"cup_type", "has_lid", ...}
         self.pos_boxes: Dict[str, List[Tuple[int, int]]] = {}  # label -> [(w, h), ...]
-        self.pos_raw_counts: Dict[str, int] = {}      # label -> 원본 등록 프레임 수 (1-shot 소표본 자유도 보정용)
+        self.pos_raw_counts: Dict[str, int] = {}      # label -> 원본 등록 프레임 수 (소표본 자유도 보정용)
         self.neg_slots: Dict[str, np.ndarray] = {}    # neg_label -> (M, 140)
 
         # 적합된 매니폴드·헤드 파라미터
@@ -194,38 +296,8 @@ class ManifoldRidgeEngine:
     def is_ready(self) -> bool:
         return self.mu_man is not None and self.Uk is not None and len(self.cup_labels) > 0
 
-    def _compute_integral(self, e_side: np.ndarray) -> np.ndarray:
-        ii = np.zeros((20, 65, 65), dtype=np.float32)
-        ii[:, 1:, 1:] = np.cumsum(np.cumsum(e_side.astype(np.float32, copy=False), axis=1), axis=2)
-        return ii
-
     def _scan_windows(self, e_side: np.ndarray, w: int, h: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """O(1) 2D 적분 이미지로 모든 (u0, v0) 창의 140D `VB6+Global` 특징을 한 번에 계산한다."""
-        ii = self._compute_integral(e_side)
-        ys = np.arange(0, 64 - h + 1, self.scan_stride, dtype=np.int32)
-        xs = np.arange(0, 64 - w + 1, self.scan_stride, dtype=np.int32)
-        if len(ys) == 0:
-            ys = np.array([0], dtype=np.int32)
-        if len(xs) == 0:
-            xs = np.array([0], dtype=np.int32)
-        ny, nx = len(ys), len(xs)
-        bands = np.empty((self.n_bands, 20, ny, nx), dtype=np.float32)
-        for r in range(self.n_bands):
-            dy0 = (r * h) // self.n_bands
-            dy1 = max(dy0 + 1, ((r + 1) * h) // self.n_bands)
-            y0, y1 = ys + dy0, ys + dy1
-            bands[r] = (
-                ii[:, y1[:, None], (xs + w)[None, :]]
-                - ii[:, y0[:, None], (xs + w)[None, :]]
-                - ii[:, y1[:, None], xs[None, :]]
-                + ii[:, y0[:, None], xs[None, :]]
-            ) / float((dy1 - dy0) * w)
-        b_arr = bands.reshape(self.n_bands, 20, ny * nx).transpose(2, 0, 1)
-        feats = _l2(
-            np.concatenate([b_arr, b_arr.mean(axis=1, keepdims=True)], axis=1).reshape(ny * nx, -1),
-            axis=1,
-        )
-        return feats, xs, ys
+        return scan_vbands_integral(e_side, w, h, n_bands=self.n_bands, scan_stride=self.scan_stride)
 
     def _pca_residuals(self, Z: np.ndarray) -> np.ndarray:
         assert self.mu_man is not None and self.Uk is not None
@@ -233,6 +305,36 @@ class ManifoldRidgeEngine:
         coeff = d @ self.Uk
         resid_sq = np.sum((d - coeff @ self.Uk.T) ** 2, axis=1)
         return np.sqrt(np.maximum(resid_sq, 0.0)).astype(np.float32)
+
+    def _extract_slot_arrays(
+        self,
+        e_maps: Sequence[np.ndarray],
+        per_boxes: Sequence[Tuple[int, int, int, int]],
+        bw: int,
+        bh: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """지정된 통일 창 크기 (bw, bh)로 모든 프레임을 각자 컵 중심 기준으로 크롭해 증강 특징을 생성한다."""
+        man_list: List[np.ndarray] = []
+        head_list: List[np.ndarray] = []
+        top_list: List[np.ndarray] = []
+        for e, (bu0, bv0, bw_i, bh_i) in zip(e_maps, per_boxes):
+            cx_i = bu0 + 0.5 * bw_i
+            cy_i = bv0 + 0.5 * bh_i
+            u0 = max(0, min(64 - bw, int(round(cx_i - 0.5 * bw))))
+            v0 = max(0, min(64 - bh, int(round(cy_i - 0.5 * bh))))
+            crop = e[:, v0 : v0 + bh, u0 : u0 + bw]
+            crop_fh = e[:, 0:64, u0 : u0 + bw]
+            for cf, cfh in ((crop, crop_fh), (hflip_stage0(crop), hflip_stage0(crop_fh))):
+                for dy, dx in _ENROLL_SHIFTS:
+                    man_list.append(pool_vbands(shift_stage0(cf, dy, dx), self.n_bands))
+                    sfh = shift_stage0(cfh, dy, dx)
+                    head_list.append(pool_vbands(sfh, self.n_bands))
+                    top_list.append(pool_top_bands(sfh, self.n_bands, top_k=3))
+        return (
+            np.stack(man_list, axis=0).astype(np.float32),
+            np.stack(head_list, axis=0).astype(np.float32),
+            np.stack(top_list, axis=0).astype(np.float32),
+        )
 
     def enroll_slot(
         self,
@@ -261,7 +363,7 @@ class ManifoldRidgeEngine:
                     gy, gx = divmod(bi, len(xs))
                     u0, v0 = int(xs[gx]), int(ys[gy])
                     crop_hn = e[:, v0 : v0 + h_c, u0 : u0 + w_c]
-                    neg_vecs.append(pool_vbands(_hflip_stage0(crop_hn), self.n_bands))
+                    neg_vecs.append(pool_vbands(hflip_stage0(crop_hn), self.n_bands))
                 # 2) 검출된 물체 박스 자체의 140D 특징도 함께 저장
                 bx = None if (boxes64 is None or idx >= len(boxes64)) else boxes64[idx]
                 if bx is not None:
@@ -271,13 +373,12 @@ class ManifoldRidgeEngine:
                     crop_b = e[:, v0 : min(64, v0 + h_b), u0 : min(64, u0 + w_b)]
                     if crop_b.shape[1] >= 4 and crop_b.shape[2] >= 4:
                         neg_vecs.append(pool_vbands(crop_b, self.n_bands))
-                        neg_vecs.append(pool_vbands(_hflip_stage0(crop_b), self.n_bands))
+                        neg_vecs.append(pool_vbands(hflip_stage0(crop_b), self.n_bands))
             if not neg_vecs:
                 return
             arr = np.stack(neg_vecs, axis=0).astype(np.float32)
             if (not replace) and (label in self.neg_slots):
                 arr = np.concatenate([self.neg_slots[label], arr], axis=0)
-            # 코사인 중복 억제 + 상한 유지 (최신 1클릭 우선 보존)
             kept: List[np.ndarray] = []
             for v in reversed(arr):
                 if not kept or float(max(float(np.dot(v, k)) for k in kept)) < 0.992:
@@ -289,34 +390,24 @@ class ManifoldRidgeEngine:
             self._refit()
             return
 
-        # Positive cup slot — 각 프레임별로 배경 경계 대비 2차 모멘트(estimate_auto_box64)를 구해
-        # 컵을 좌우/상하로 옮겨 찍어도 매 프레임이 자기 컵 중심으로 정확히 정렬되도록 크롭한다.
+        # Positive cup slot: 프레임별 중심·크기 추정 후 세션 캐시에 보관해
+        # 다중 슬롯(예: no_lid + with_lid) 등록 시에도 모든 슬롯이 동일한 대표 창(win_wh)으로 정렬되게 한다.
         per_boxes = [estimate_auto_box64([e]) for e in e_maps]
+        if replace or label not in self._session_raw_maps:
+            self._session_raw_maps[label] = [e.astype(np.float32, copy=True) for e in e_maps]
+            self._session_raw_boxes[label] = list(per_boxes)
+        else:
+            self._session_raw_maps[label].extend(e.astype(np.float32, copy=True) for e in e_maps)
+            self._session_raw_boxes[label].extend(per_boxes)
+        if len(self._session_raw_maps[label]) > 40:
+            self._session_raw_maps[label] = self._session_raw_maps[label][-40:]
+            self._session_raw_boxes[label] = self._session_raw_boxes[label][-40:]
+
+        # 기존 로드된 뱅크에 증분 추가된 경우를 위한 폴백 특징도 계산
         bw = int(np.clip(round(float(np.median([b[2] for b in per_boxes]))), 20, 52))
         bh = int(np.clip(round(float(np.median([b[3] for b in per_boxes]))), 24, 62))
-        man_list: List[np.ndarray] = []
-        head_list: List[np.ndarray] = []
-        top_list: List[np.ndarray] = []
-        wh_list: List[Tuple[int, int]] = []
-
-        for e, (bu0, bv0, bw_i, bh_i) in zip(e_maps, per_boxes):
-            cx_i = bu0 + 0.5 * bw_i
-            cy_i = bv0 + 0.5 * bh_i
-            u0 = max(0, min(64 - bw, int(round(cx_i - 0.5 * bw))))
-            v0 = max(0, min(64 - bh, int(round(cy_i - 0.5 * bh))))
-            wh_list.append((bw, bh))
-            crop = e[:, v0 : v0 + bh, u0 : u0 + bw]
-            crop_fh = e[:, 0:64, u0 : u0 + bw]
-            for cf, cfh in ((crop, crop_fh), (_hflip_stage0(crop), _hflip_stage0(crop_fh))):
-                for dy, dx in _ENROLL_SHIFTS:
-                    man_list.append(pool_vbands(_shift_stage0(cf, dy, dx), self.n_bands))
-                    sfh = _shift_stage0(cfh, dy, dx)
-                    head_list.append(pool_vbands(sfh, self.n_bands))
-                    top_list.append(pool_top_bands(sfh, self.n_bands, top_k=3))
-
-        m_arr = np.stack(man_list, axis=0).astype(np.float32)
-        h_arr = np.stack(head_list, axis=0).astype(np.float32)
-        t_arr = np.stack(top_list, axis=0).astype(np.float32)
+        m_arr, h_arr, t_arr = self._extract_slot_arrays(e_maps, per_boxes, bw, bh)
+        wh_list = [(b[2], b[3]) for b in per_boxes]
 
         raw_cnt = len(e_maps)
         if (not replace) and (label in self.pos_man):
@@ -326,7 +417,6 @@ class ManifoldRidgeEngine:
             wh_list = list(self.pos_boxes.get(label, [])) + wh_list
             raw_cnt = int(self.pos_raw_counts.get(label, 0)) + raw_cnt
 
-        # 클래스당 최대 40프레임(=560 증강 뷰) 상한 유지
         max_views = 40 * 14
         if len(m_arr) > max_views:
             m_arr = m_arr[-max_views:]
@@ -368,6 +458,21 @@ class ManifoldRidgeEngine:
             med_h = int(np.clip(round(float(np.median([x[1] for x in all_wh]))), 20, 62))
             self.win_wh = (med_w, med_h)
 
+        # 세션 내 모든 긍정 슬롯의 원시 맵이 있으면, 학습 창과 추론 스캔 창(win_wh)을 100% 일치시켜 재크롭!
+        # (no_lid와 with_lid가 서로 다른 높이로 크롭되어 생기는 Cross-BG 리콜 손실 방지)
+        if all(lbl in self._session_raw_maps and len(self._session_raw_maps[lbl]) > 0 for lbl in self.cup_labels):
+            bw_u, bh_u = self.win_wh
+            for lbl in self.cup_labels:
+                m_u, h_u, t_u = self._extract_slot_arrays(
+                    self._session_raw_maps[lbl],
+                    self._session_raw_boxes[lbl],
+                    bw_u,
+                    bh_u,
+                )
+                self.pos_man[lbl] = m_u
+                self.pos_head[lbl] = h_u
+                self.pos_top[lbl] = t_u
+
         # Principle 1: 단일 컵 매니폴드 SVD 부분공간 적합
         xm_list = [self.pos_man[lbl] for lbl in self.cup_labels]
         xh_list = [self.pos_head[lbl] for lbl in self.cup_labels]
@@ -379,9 +484,8 @@ class ManifoldRidgeEngine:
 
         self.pos_all_mat = Xm
         self.mu_man = Xm.mean(axis=0).astype(np.float32)
-        self.class_centroids = np.stack([_l2(self.pos_man[lbl].mean(axis=0)) for lbl in self.cup_labels], axis=0)
+        self.class_centroids = np.stack([l2_normalize(self.pos_man[lbl].mean(axis=0)) for lbl in self.cup_labels], axis=0)
         _, s, vt = np.linalg.svd(Xm - self.mu_man, full_matrices=False)
-        # 1-shot(단일 프레임 증강)은 유효 랭크가 낮으므로 에너지 92% 또는 k_sub 중 작은 차원 선택
         k = min(self.k_sub, len(s))
         self.Uk = vt[:k].T.astype(np.float32)
 
@@ -395,7 +499,7 @@ class ManifoldRidgeEngine:
             self.W_ridge = None
             self.b_ridge = None
 
-        # 동일 cup_type 내 뚜껑 O/X 쌍 전용 상단 3단(60D) 닫힌해 Ridge 헤드 (몸통 로고 회전 불변)
+        # 동일 cup_type 내 뚜껑 O/X 쌍 전용 상단 3단(60D) 닫힌해 Ridge 헤드 (1~2장 로고 교차 보강용)
         self.lid_pair_heads = {}
         by_type: Dict[str, List[str]] = {}
         for lbl in self.cup_labels:
@@ -429,8 +533,9 @@ class ManifoldRidgeEngine:
         order = np.argsort(resids)
         best_resid = float(resids[order[0]])
         total_raw = sum(int(self.pos_raw_counts.get(l, 1)) for l in self.cup_labels)
-        # 소표본(1~2장 단일 배경 등록)은 PCA 부분공간이 조명·배경 분산을 아직 학습하지 못하므로 자유도 여유를 반영한다.
-        eff_thresh = self.ood_resid_thresh + (0.12 if total_raw <= 2 else 0.0)
+        # 부드러운 소표본 자유도 보정 (1장:+0.12, 2장:+0.08, 3장:+0.04, 4장+:+0.00 — 계단 절벽 제거)
+        dof_margin = 0.12 * max(0.0, float(4 - total_raw) / 3.0)
+        eff_thresh = self.ood_resid_thresh + dof_margin
         dbg: Dict[str, Any] = {
             "mode": "manifold_vb6_ridge",
             "win_wh": [w, h],
@@ -476,8 +581,6 @@ class ManifoldRidgeEngine:
                 lbl = self.cup_labels[cls_idx]
                 margin = float(max(0.0, float(logits[l_ord[0]] - logits[l_ord[1]])))
 
-                # 1~2장 초소표본에서 몸통 로고와 뚜껑이 우연히 100% 얽힌 경우에만 상단 3단(60D) 전용 헤드로 보강한다.
-                # 3장 이상 실기 등록에서는 전체 VB6+Global(140D) 닫힌해 Ridge가 뚜껑·높이 비율까지 함께 써서 더 정확하다.
                 ctype = str(self.pos_meta.get(lbl, {}).get("cup_type", ""))
                 if ctype in self.lid_pair_heads and total_raw <= 2:
                     p_lbls, mu_t, W_t, b_t = self.lid_pair_heads[ctype]
@@ -553,6 +656,8 @@ class ManifoldRidgeEngine:
         self.pos_boxes = {k: [(int(a), int(b)) for a, b in v] for k, v in meta.get("pos_boxes", {}).items()}
         self.pos_raw_counts = {k: int(v) for k, v in meta.get("pos_raw_counts", {}).items()}
 
+        self._session_raw_maps = {}
+        self._session_raw_boxes = {}
         self.pos_man = {}
         self.pos_head = {}
         self.pos_top = {}
