@@ -103,7 +103,7 @@ h1,h2,h3,p{margin:0}
 .recog .conf{margin-left:auto;text-align:right;font-size:12px;color:var(--ink2)}
 .recog .conf strong{display:block;font-size:18px;color:var(--ink)}
 .roi{position:absolute;border:2px dashed rgba(255,255,255,.85);border-radius:6px;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,.28)}
-.roi span{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;color:#fff;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px}
+.roi span{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;color:#fff;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px;max-width:calc(100% - 8px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
 .roi.lid{border-color:#ff9f1c;box-shadow:none;border-width:2.5px}
 .roi.lid span{background:#ff9f1c;color:#2b1700;left:4px;right:auto}
 .roi.lid.checking{animation:lidPulse 1s ease-in-out infinite}
@@ -116,7 +116,7 @@ h1,h2,h3,p{margin:0}
 .cam.drawing::after{content:"판별 구역으로 쓸 부분을 드래그하세요";position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(22,24,29,.85);color:#fff;font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:99px;pointer-events:none}
 .drag{position:absolute;border:2px solid var(--yellow);background:rgba(245,183,0,.15);border-radius:6px;pointer-events:none}
 .bbox{position:absolute;border:2.5px solid var(--green);border-radius:8px;transition:all .15s;pointer-events:none}
-.bbox span{position:absolute;left:4px;top:4px;white-space:nowrap;background:var(--green);color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:7px}
+.bbox span{position:absolute;left:4px;top:4px;white-space:nowrap;background:var(--green);color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:7px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
 .bbox.other{border-color:var(--yellow)} .bbox.other span{background:var(--yellow);color:#3a2a00}
 .bbox.wait{border-style:dashed}
 .cam-badge{position:absolute;top:12px;left:12px;display:flex;gap:6px}
@@ -264,7 +264,20 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
 @keyframes up{from{opacity:0;transform:translateY(8px)}}
 
 @media (max-width:1080px){.grid{grid-template-columns:1fr}.steps{grid-template-columns:repeat(2,1fr)}.appbar .conn{display:none}}
-@media (max-width:640px){.appbar .lbl{display:none}.appbar .right .btn{width:36px;padding:0}.wrap{padding:14px}.steps{grid-template-columns:1fr 1fr;gap:8px}.step{padding:10px}.appbar{padding:0 12px}.wiz-grid{grid-template-columns:1fr}.phases{grid-template-columns:repeat(3,1fr)}}
+@media (max-width:640px){.appbar .lbl{display:none}.appbar .right .btn{width:36px;padding:0}.wrap{padding:14px}.steps{grid-template-columns:1fr 1fr;gap:8px}.step{padding:10px}.appbar{padding:0 12px}.wiz-grid{grid-template-columns:1fr}.phases{grid-template-columns:repeat(3,1fr)}
+  /* 좁은 화면 카메라 (#143): 이름표·결과 카드를 작게 해 영상 밖으로 밀려나지 않게 */
+  .roi span,.bbox span{font-size:10px;padding:2px 5px;top:3px;border-radius:5px}
+  .roi span{right:3px} .roi.lid span,.bbox span{left:3px}
+  #roiBox span{display:none}  /* 흰 점선은 아래 설명에 있으니 좁은 화면에선 이름표를 빼 컵 이름표와 겹치지 않게 */
+  .roi,.roi.lid,.bbox{border-width:2px}
+  .cam-badge{top:8px;left:8px}
+  .recog{left:8px;right:8px;bottom:8px;gap:8px;padding:6px 10px;border-radius:10px}
+  .recog .ico{width:26px;height:26px;border-radius:8px}
+  .recog .ico .icon{width:15px;height:15px}
+  .recog b{font-size:13px} .recog .sub{font-size:11px}
+  .recog .conf{font-size:10.5px} .recog .conf strong{font-size:15px}
+  .cam.drawing::after{font-size:11px;top:8px;white-space:nowrap}
+}
 </style>
 </head>
 <body>
@@ -684,8 +697,9 @@ function drawBox(v) {
     rb.classList.remove("hidden");
   } else rb.classList.add("hidden");
   if (!c || !c.bbox || !(v.kind === "target" || v.kind === "other") || !img.naturalWidth) { box.classList.add("hidden"); return; }
-  const [x0, y0, x1, y1] = c.bbox;
-  Object.assign(box.style, {left: ox + x0 * s + "px", top: oy + y0 * s + "px", width: (x1 - x0) * s + "px", height: (y1 - y0) * s + "px"});
+  // 박스가 영상 밖으로 나가지 않게 화면 안으로 자름 (#143)
+  const x0 = Math.max(0, c.bbox[0]), y0 = Math.max(0, c.bbox[1]), x1 = Math.min(fw, c.bbox[2]), y1 = Math.min(fh, c.bbox[3]);
+  Object.assign(box.style, {left: ox + x0 * s + "px", top: oy + y0 * s + "px", width: Math.max(0, x1 - x0) * s + "px", height: Math.max(0, y1 - y0) * s + "px"});
   box.className = "bbox" + (v.kind === "other" ? " other" : "") + (c.stable ? "" : " wait");
   $("#bboxTxt").textContent = v.label + (c.confidence ? ` ${Math.round(c.confidence * 100)}%` : "");
 }
@@ -700,13 +714,16 @@ function drawLid(v, run) {
     const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2, [r0, r1, r2, r3] = v.lid_roi;
     Object.assign(box.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
   }
-  let cls = "", txt = "뚜껑 확인 구역";
-  if (L && L.phase === "checking") { cls = "checking"; txt = "뚜껑 판정 중… (hook_clear)"; }
-  else if (L && L.phase === "retry") { cls = "checking"; txt = `뚜껑 다시 열기 ${L.attempt}/${L.max}`; }
-  else if (L && L.phase === "done") { cls = L.result === "unknown" ? "" : L.result; txt = `hook_clear 판정: ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; }
-  else if (v.lid_live && v.lid_live.result !== "unknown") txt = `뚜껑 확인 구역 · 실시간 참고: ${LID_KO[v.lid_live.result]}`;
+  // 구역이 좁아 이름표가 다 안 들어가면(휴대폰) 짧게 쓴다 (#143). 긴 글은 title 로 보여 줌
+  let cls = "", txt = "뚜껑 확인 구역", short = "뚜껑 확인";
+  if (L && L.phase === "checking") { cls = "checking"; txt = "뚜껑 판정 중… (hook_clear)"; short = "판정 중…"; }
+  else if (L && L.phase === "retry") { cls = "checking"; txt = `뚜껑 다시 열기 ${L.attempt}/${L.max}`; short = `다시 열기 ${L.attempt}/${L.max}`; }
+  else if (L && L.phase === "done") { cls = L.result === "unknown" ? "" : L.result; txt = `hook_clear 판정: ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; short = `${LID_KO[L.result] || L.result}${pct(L.confidence)}`; }
+  else if (v.lid_live && v.lid_live.result !== "unknown") { txt = `뚜껑 확인 구역 · 실시간 참고: ${LID_KO[v.lid_live.result]}`; short = `참고: ${LID_KO[v.lid_live.result]}`; }
   box.className = "roi lid" + (cls ? " " + cls : "") + (show ? "" : " hidden");
-  $("#lidTxt").textContent = txt;
+  const lt = $("#lidTxt");
+  lt.textContent = txt; lt.title = txt;
+  if (show && lt.scrollWidth > lt.clientWidth + 1) lt.textContent = short;   // 다 안 들어가면 짧은 글
 
   let msg, d = "";
   if (!v.ok || !v.lid_ready) { msg = `<b>뚜껑 확인 꺼짐</b> · ${esc((v && v.lid_why) || "비전이 꺼져 있습니다")} — 확인 없이 진행합니다`; d = "warn"; }
@@ -988,7 +1005,11 @@ function endTour(mark) {
   $("#tour").classList.remove("on"); $("#spot").classList.add("hidden"); $("#bubble").classList.add("hidden");
   if (mark) api("/api/onboarded", {done: true}, {quiet: true}).catch(() => {});
 }
-addEventListener("resize", () => { if (tourI >= 0) showTour(); });
+addEventListener("resize", () => {
+  if (tourI >= 0) showTour();
+  // 화면 크기가 바뀌면(휴대폰 돌리기 등) 다음 갱신을 기다리지 않고 박스를 다시 놓는다 (#143)
+  if (S && S.vision) { drawBox(S.vision); drawLid(S.vision, S.run || {}); $$("[data-roi-for]").forEach(el => placeRoi(document.getElementById(el.dataset.roiFor), el, S.vision)); }
+});
 $("#wcGo").onclick = startTour;
 $("#wcSkip").onclick = () => { closeModal("#welcome"); api("/api/onboarded", {done: true}, {quiet: true}).catch(() => {}); toast("오른쪽 위 '사용 안내'에서 언제든 다시 볼 수 있습니다"); };
 $("#helpBtn").onclick = () => openModal("#welcome");
