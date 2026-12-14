@@ -1418,6 +1418,11 @@ def _step_pick(self) -> None:
     look = self.pick_off.look_pose
     if self.pick_off.enabled and look not in seq:
         raise RobotError(f"컵 위치 보정(#111)을 켰는데 pick 순서에 '{look}' 가 없습니다 — 팔캠으로 볼 자리가 없어 멈춥니다")
+    if self.offset.enabled:                     # IK 방식 (#167)
+        if self.pick_off.enabled:
+            raise RobotError("컵 위치 보정이 두 방식(티칭 보간·IK) 모두 켜져 있어 멈춥니다. 하나만 켜세요")
+        if self.offset.look_pose not in seq:
+            raise RobotError(f"컵 위치 보정(IK)을 켰는데 pick 순서에 '{self.offset.look_pose}' 가 없습니다 — 팔캠으로 볼 자리가 없어 멈춥니다")
     try:
         self.grip("open")
         holding = False
@@ -1857,6 +1862,96 @@ def _state_with_watch(self):
 
 ArmUI.state = _state_with_watch
 # ===== 벨트 연결 감시 끝 =====
+
+
+# ===== 컵 위치 보정 IK 방식 (추가, #167, 12/11 C 결정) =====
+# approach_grip 에 도착하면 팔캠(GET /offset)이 컵을 기준 사진과 같은 자리에 보도록 손끝을 IK 로 옮기고,
+# grip_cup·lift_cup 도 그만큼 옮긴다 (pick_offset_ik.py). 이 화면에서: 켜고 끄기·팔캠 주소, 기준 사진, 축 맞추기, 보정 시험.
+# 세 동작 모두 pick 순서대로 look_pose 까지 가서(컵에 부딪히지 않게) 그 자리에서 멈춘다.
+from pick_offset_ik import PickOffsetIK  # noqa: E402
+
+PICK_OFFSET_IK_CMDS = ("pick_offset_set", "pick_offset_ref", "pick_offset_calib", "pick_offset_test")
+
+
+def _po_go_look(arm, po: PickOffsetIK) -> tuple[str, dict]:
+    """그리퍼를 열고 pick 순서대로 look_pose 까지 간다. (자세 이름, 티칭 각도)"""
+    seq = STEP_POSES["pick"]
+    if po.look_pose not in seq:
+        raise RobotError(f"pick 순서에 '{po.look_pose}' 가 없습니다 (config.yaml pick_offset_ik.look_pose)")
+    arm.grip("open")
+    for k in seq[:seq.index(po.look_pose) + 1]:
+        arm.go(k)
+    name = arm.cfg["poses"].get(po.look_pose, po.look_pose)
+    return name, arm.bot.poses().get(name, {}).get("angles", {})
+
+
+def _pick_offset_ik_cmd(ui, name: str, body: dict) -> str:
+    po = PickOffsetIK.shared(ui.cfg)
+    if name == "pick_offset_set":
+        if body.get("enabled") and PickOffset(ui.cfg).enabled:
+            raise RobotError("티칭 보간 방식(config.yaml pick_offset.enabled)이 켜져 있습니다. 그쪽을 끈 뒤 켜세요")
+        try:
+            msg = po.set(enabled=body.get("enabled"), url=body.get("url"))
+        except ValueError as e:
+            raise RobotError(str(e)) from None
+        ui.note(msg)
+        return msg
+    if ui.bot is None:
+        raise RobotError("팔이 연결돼 있지 않습니다. 위의 「팔 연결」을 먼저 누르세요")
+    if ui.busy:
+        raise RobotError(f"'{ui.busy}' 실행 중입니다. 끝나거나 멈춘 뒤에 누르세요")
+    look = ui.cfg["poses"].get(po.look_pose, po.look_pose)
+
+    if name == "pick_offset_ref":
+        def work(arm):
+            with po.override(False):
+                _po_go_look(arm, po)
+            time.sleep(max(0.5, po.settle_sec))
+            r = po.save_ref()
+            ui.note(f"컵 위치 기준 사진 저장: {r.get('ref') or r}")
+        ui._start(f"컵 위치 기준 사진 ({look})", work, ["pick"], slow=True)
+        return f"{look} 로 가서 팔캠 기준 사진을 저장합니다"
+
+    if name == "pick_offset_calib":
+        def work(arm):
+            with po.override(False):
+                nm, target = _po_go_look(arm, po)
+            po.calibrate(arm, nm, target, arm.speed_carry)
+        ui._start(f"컵 위치 축 맞추기 ({look})", work, ["pick"], slow=True)
+        return f"{look} 에서 손끝을 X·Y 로 {po.calib_step_cm:g} cm 씩 옮겨 봅니다"
+
+    def work(arm):                               # pick_offset_test
+        with po.override(True):
+            _po_go_look(arm, po)
+        L = po.last or {}
+        ui.note(f"컵 위치 보정 시험: 손끝 {L.get('shift_cm')} cm, 남은 차이 {L.get('err_cm')} cm ({L.get('iters')}번 옮김)")
+    ui._start(f"컵 위치 보정 시험 ({look})", work, ["pick"], slow=True)
+    return f"{look} 로 가서 보정해 봅니다 (잡지는 않음)"
+
+
+_orig_cmd_po = ArmUI.cmd
+
+
+def _cmd_with_pick_offset_ik(self, name, body):
+    if name in PICK_OFFSET_IK_CMDS:
+        return _pick_offset_ik_cmd(self, name, body or {})
+    return _orig_cmd_po(self, name, body)
+
+
+ArmUI.cmd = _cmd_with_pick_offset_ik
+
+_orig_state_po = ArmUI.state
+
+
+def _state_with_pick_offset_ik(self):
+    d = _orig_state_po(self)
+    po = PickOffsetIK.shared(self.cfg)
+    d["pick_offset_ik"] = {**po.state(), "in_pick": po.look_pose in STEP_POSES["pick"]}
+    return d
+
+
+ArmUI.state = _state_with_pick_offset_ik
+# ===== 컵 위치 보정 IK 방식 끝 =====
 
 
 def main(argv=None) -> int:

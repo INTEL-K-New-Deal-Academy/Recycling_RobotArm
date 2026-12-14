@@ -17,3 +17,4 @@ data/hook_rls.json
 *.bak
 *.bak-*
 arm_ui.log
+data/pick_offset.json

@@ -61,6 +61,7 @@ home → 컵 잡기(open → approach_cup → approach_grip → grip_cup → hol
 | `run_cup.py` | 실행. Ctrl+C 로 멈추면 대기 자세 → 토크 끄기 |
 | `teach.py` | 자세 저장: 토크를 끄고 손으로 옮긴 뒤 Enter |
 | `pick_offset.py` | 팔캠 위치 차이만큼 집기 자세 보정 (#111, 기본 꺼짐): `approach_grip` 에서 팔캠을 읽고 `grip_cup`·`lift_cup` 을 기준 자세와 ±2 cm 자세 사이에서 관절 각도 보간. 팔캠 `/offset` 은 `vision/cam_panel.py` (D) |
+| `pick_offset_ik.py` | 컵 위치 보정 IK 방식 (#167, 기본 꺼짐, 티칭 보간과 둘 중 하나): `approach_grip` 에서 팔캠 차이만큼 손끝을 IK 로 수평 이동(옮기고 다시 보기), `grip_cup`·`lift_cup` 도 같이 옮김. ±2 cm 자세 티칭 필요 없음 |
 | `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게만 재고, 무거운 컵이면 `hook_ready` 도착 뒤 처진 관절만 맞춤 (12/9). 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
 | `check_arm.py` | 연결 점검: 모터 6개 응답·각도·전압·온도 읽기, `--move` 로 관절마다 약 5° 움직여 보기 |
 | `data/poses.json` | 저장된 자세 (팔 시험 패널·teach.py 가 만듦). Pi 실측값이라 `.gitignore` 로 뺌 (#122) — 세트는 `data/pose_sets/` |
@@ -117,6 +118,7 @@ sudo cp arm-ui.service /etc/systemd/system/ && sudo systemctl daemon-reload && s
 - **자세 세트**: 지금 자세들을 이름 붙여 `data/pose_sets/` 에 저장하고 불러옵니다. 불러오기 전 자세는 자동으로 백업합니다.
 - **세트 자세 관절각 고치기** (#130): 고른 세트의 자세마다 관절 각도를 직접 고쳐 새 이름(또는 덮어쓰기, 이전 파일은 `.bak-edit-…`)으로 저장합니다. 지금 동작에 쓰려면 저장한 세트를 「불러오기」 합니다. 「새시도4_2단계_후크_개선_」 세트는 덮어쓰지 않습니다.
 - **컵 위치 보정** (#111, 기본 꺼짐): `config.yaml` `pick_offset.enabled: true` 면 pick 중 `approach_grip` 에 도착했을 때 팔캠 `GET /offset` 의 `dx_cm`(벨트 진행 방향 +)을 읽고, 그 뒤 `grip_cup`·`lift_cup` 을 기준 자세와 `_p2`(+2 cm)·`_m2`(−2 cm) 자세 사이에서 그 비율만큼 보간해 갑니다 (+1 cm 면 가운데). 결과가 없거나(ok=false·컵 못 찾음) `max_cm` 를 넘으면 집지 않고 멈추고 이유를 로그·「마지막 실행」에 남깁니다. 켜기 전에 팔 시험 패널 1-1 에서 ±2 cm 자세 4개(`grip_cup_p2`·`lift_cup_p2`·`grip_cup_m2`·`lift_cup_m2`)를 티칭하고, 팔캠 기준점은 `approach_grip` 자세에서 정합니다 (D). ±2 cm 자세는 `config.yaml` `poses:` 에 넣지 않습니다.
+- **컵 위치 보정 — IK 방식** (#167, 12/11, 기본 꺼짐): 위 티칭 보간 대신 쓰는 방식입니다 (둘 다 켜면 잡지 않고 멈춤). `approach_grip` 에 도착하면 팔캠(노트북 `vision/cam_panel.py` :8766 `GET /offset`)이 컵을 기준 사진과 같은 자리에 보도록 손끝을 수평으로 옮기고(IK, 높이·기울기·손목 회전 그대로, 최대 4번 다시 보기), 옮긴 만큼 `grip_cup`·`lift_cup` 도 옮깁니다. 벨트 방향과 가로 방향을 모두 맞추고, ±2 cm 자세 티칭이 필요 없습니다. 팔캠이 손목에 붙어 있어 「축 맞추기」로 손끝 1 cm 당 팔캠 차이(2×2)를 한 번 재 두고 씁니다. 처음 한 번: 화면 「5. 컵 위치 보정 (IK)」에서 팔캠 주소 → ① 기준 사진(컵을 티칭 자리에) → ② 축 맞추기(컵 그대로) → ③ 보정 시험(컵을 1~2 cm 옮겨서) → 「컵 잡기 때 보정」 켜기. 팔캠이 컵을 확정하지 못하거나, 3 cm 넘게 옮겨야 하거나, 다 옮겨도 1 cm 넘게 남으면 잡지 않고 멈춥니다. 값은 `config.yaml` `pick_offset_ik`, 켜짐·주소·축 맞추기 결과는 `data/pick_offset.json` (Git 에 안 올림).
 - **컵 무게 보정** (#131): `lift_cup` 에 도착하면 처짐·부하로 무게 w 를 재고, 배운 보정각 Δθ(w) 를 `lift_cup`·`hook_ready` 에만 더합니다 (`hook_engage` 부터는 티칭값 그대로). **12/9 부터는 비율 보정을 끄고(`weight_comp.poses: []`) 무거운 컵(무게 지수 `hold_min_w` 이상)만 `hook_ready` 에 도착한 뒤 처진 관절을 더 보내 티칭한 자리에 맞춥니다** (`weight_comp.hold_*`). 비율 보정은 컵을 위보다 몸 쪽으로 더 옮겨 보정각이 클수록 실패했습니다. 처음엔 학습값이 0 이라 보정도 0 — 빈 컵을 든 채 「빈 컵 영점」 → 무거운 컵에 시험 보정각(+2° 등)으로 실행 → 뚜껑이 열리면 「성공」으로 배웁니다. 학습값은 `data/hook_rls.json` (Git 에 안 올림), 끄려면 `config.yaml` `weight_comp.enabled: false`.
 - **실행**: 고른 단계를 이어서 실행합니다 (`run_cup.py --step` 과 같음). 자세별·구간 속도는 `data/pose_speeds.json` 에 남습니다.
 - **결과 기록**: 실행 뒤 뚜껑·빨대가 떨어졌는지, 컵을 놓쳤는지 눌러 `data/trials.jsonl` 에 쌓습니다.
