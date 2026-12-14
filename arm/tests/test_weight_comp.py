@@ -210,7 +210,7 @@ def _goal_deg(arm):
 
 def test_hook_ready_holds_against_sag(make_arm, monkeypatch):
     """무거운 컵: lift_cup 은 티칭값 그대로(무게만 잼), hook_ready 는 처진 만큼 더 보내 실제 각도가 티칭값 0.5° 안.
-    hook_engage 는 티칭값 그대로 보낸다 (12/9 A)"""
+    hook_engage·hook_pull 은 hook_ready 에서 더한 양을 이어서 더해 보낸다 (12/14 A #152)"""
     arm = make_arm()
     assert arm.weight.poses == [] and arm.weight.hold_poses == ["hook_ready"]
     _sag(monkeypatch, {2: 3.0, 3: -2.0, 4: 1.5})
@@ -226,10 +226,40 @@ def test_hook_ready_holds_against_sag(make_arm, monkeypatch):
         assert now[sid] == pytest.approx(t[sid], abs=0.8), sid             # 실제 자세 = 티칭 위치
     assert set(arm.weight.last["hold"]) == {"2", "3", "4"}
     assert arm.weight.last["hold"]["2"] == pytest.approx(2.5, abs=0.4)    # 처짐 3° - 허용 0.5°
+    hold = {int(k): v for k, v in arm.weight.last["hold"].items()}
+    for name in ("hook_engage", "hook_pull"):
+        arm.go(name)
+        te, g = taught(arm, name), _goal_deg(arm)
+        for sid in range(1, 6):
+            want = te[sid] + hold.get(sid, 0.0)
+            assert g[sid] == pytest.approx(want, abs=0.1), (name, sid)    # 보낸 목표 = 티칭값 + hook_ready 에서 더한 양
+
+
+def test_hold_carry_empty_keeps_taught(make_arm, monkeypatch):
+    """hold_carry 를 비우면 예전처럼 hook_engage 는 티칭값 그대로 (12/9 A)"""
+    arm = make_arm()
+    arm.weight.hold_carry = []
+    _sag(monkeypatch, {2: 3.0})
+    arm.grip("hold")
+    arm.go("lift_cup")
+    arm.go("hook_ready")
+    assert arm.weight.carry
     arm.go("hook_engage")
     te, g = taught(arm, "hook_engage"), _goal_deg(arm)
     for sid in range(1, 6):
-        assert g[sid] == pytest.approx(te[sid], abs=0.1), sid             # 보낸 목표 = 티칭값 그대로
+        assert g[sid] == pytest.approx(te[sid], abs=0.1), sid
+
+
+def test_carry_cleared_for_next_cup(make_arm, monkeypatch):
+    """다음 컵을 잡으러 lift_cup 에서 다시 재면 이전 컵의 더한 양은 지운다"""
+    arm = make_arm()
+    _sag(monkeypatch, {2: 3.0})
+    arm.grip("hold")
+    arm.go("lift_cup")
+    arm.go("hook_ready")
+    assert arm.weight.carry
+    arm.weight.clear()
+    assert arm.weight.carry == {} and arm.weight.offsets("hook_engage") == {}
 
 
 def test_try_delta_ignored_when_no_ratio_poses(make_arm, monkeypatch):
