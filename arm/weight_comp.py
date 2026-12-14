@@ -66,6 +66,10 @@ class WeightComp:
         self.hold_iters = int(s.get("hold_iters", 3))
         self.hold_max_deg = float(s.get("hold_max_deg", 10.0))
         self.hold_min_w = float(s.get("hold_min_w", 0.15))   # 이 무게 지수 이상인 컵만 처짐 맞추기 (빈 컵은 그대로)
+        # hook_ready 에서 더한 양을 이어서 더할 자세 (12/14 A 실기 #152): 300g 컵이 hook_engage 에서 티칭값으로
+        # 돌아가 다시 처져 걸쇠에 안 걸렸다. 비우면 예전처럼 hook_engage 부터 티칭값 그대로
+        self.hold_carry = [str(p) for p in (s.get("hold_carry") or [])]
+        self.carry: dict[int, float] = {}           # 마지막 처짐 맞추기에서 더한 양 (도) — hold_carry 자세에 더한다
         self.heavy = False                          # 지금 들고 있는 컵이 처짐 맞추기 대상인지
         rls = Path(s.get("rls_file", "data/hook_rls.json"))
         self.rls_path = rls if rls.is_absolute() else HERE / rls
@@ -105,9 +109,13 @@ class WeightComp:
     # ── 동작 중 ───────────────────────────────────────────────────────────
     def offsets(self, key: str) -> dict[int, float]:
         """key 자세로 갈 때 더할 관절 보정값. 보정하는 자세가 아니면 {}"""
-        if not self.active or key not in self.poses or key == self.measure_pose:
+        if not self.active or key == self.measure_pose:
             return {}
-        return dict(self.deltas)
+        out = dict(self.deltas) if key in self.poses else {}
+        if self.heavy and key in self.hold_carry:   # hook_ready 에서 더한 만큼 이어서 (#152)
+            for sid, d in self.carry.items():
+                out[sid] = out.get(sid, 0.0) + d
+        return out
 
     def holds(self, key: str) -> bool:
         """key 자세에서 도착 뒤 처짐 맞추기를 할지. lift_cup 에서 잰 무게 지수가 hold_min_w 이상인 컵만 (12/9 A)"""
@@ -133,18 +141,21 @@ class WeightComp:
         return out
 
     def note_hold(self, added: dict) -> None:
+        self.carry = {int(k): float(v) for k, v in added.items()}
         if self.last is not None:
             self.last["hold"] = {str(k): round(v, 2) for k, v in added.items()}
 
     def clear(self) -> None:
         """컵을 놓았거나 새 컵을 잡으러 갈 때"""
         self.deltas = {}
+        self.carry = {}
         self.heavy = False
 
     def measure(self, arm, key: str, target_deg: dict) -> dict[int, float]:
         """measure_pose 에 티칭값 그대로 도착한 직후 무게를 재고 관절 보정값을 정한다.
         돌려준 값이 있으면 호출한 쪽이 measure_pose 를 그만큼 더해 다시 간다"""
         self.deltas = {}
+        self.carry = {}
         self.heavy = False
         if not self.active or key != self.measure_pose:
             return {}
