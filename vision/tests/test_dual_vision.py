@@ -860,6 +860,46 @@ class TestDualVisionIntegration(unittest.TestCase):
             finally:
                 roi_mod.ROI_DIR = old_roi_dir
 
+    def test_check_lid_ood_floor_and_legacy_low_thresh_self_heal(self) -> None:
+        """오염된 빈 구역 샘플로 OOD 임계값이 0.16대로 붕괴하지 않고, 구버전 저임계 뱅크 로드 시 자동 복구되는지 검증."""
+        import cv2
+        import numpy as np
+
+        # 1) 빈 구역 잔차가 컵 잔차와 겹치더라도 0.25 이상 안전 하한선을 유지해야 함
+        tau_overlap = CheckLidHead._calibrate_ood_thresh([0.08, 0.10, 0.14, 0.175], [0.165, 0.182, 0.254])
+        self.assertGreaterEqual(tau_overlap, 0.25)
+
+        # 2) 깔끔하게 분리된 빈 구역(0.42~0.48)에서는 여유 있게 중간 이상에 배치
+        tau_clean = CheckLidHead._calibrate_ood_thresh([0.08, 0.10, 0.12, 0.14], [0.42, 0.45, 0.48])
+        self.assertGreater(tau_clean, 0.30)
+
+        # 3) 구버전 .npz에 ood_resid_thresh=0.16이 박혀 있어도 load() 시 재보정 안전 하한선으로 자가 복구
+        head = CheckLidHead()
+        rng = np.random.default_rng(123)
+        for cls_name, base_val in (("closed", 210), ("open", 70)):
+            frames = []
+            for k in range(5):
+                img = np.full((120, 120, 3), 140, dtype=np.uint8)
+                cv2.rectangle(img, (25 + k, 20), (95 + k, 105), (200, 70, 50), -1)
+                cv2.circle(img, (60 + k, 32), 24, (base_val, base_val, base_val), -1)
+                noise = rng.integers(-6, 7, size=img.shape, dtype=np.int16)
+                frames.append(np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8))
+            head.enroll(cls_name, frames, replace=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            bank_path = Path(td) / "legacy_low_ood.npz"
+            head.save(bank_path)
+            # 저장된 ood_resid_thresh를 인위적으로 0.16으로 낮춰 구버전 뱅크 모사
+            with np.load(bank_path, allow_pickle=False) as orig:
+                payload = {k: orig[k] for k in orig.files}
+            payload["ood_resid_thresh"] = np.array([0.16], dtype=np.float32)
+            payload["empty_min_resids"] = np.array([0.165, 0.182, 0.254], dtype=np.float32)
+            np.savez_compressed(bank_path, **payload)
+
+            reloaded = CheckLidHead()
+            self.assertTrue(reloaded.load(bank_path))
+            self.assertGreaterEqual(reloaded.ood_resid_thresh, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()
