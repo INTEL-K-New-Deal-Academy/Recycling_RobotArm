@@ -52,6 +52,9 @@ weight_comp:
   # hook_ready 에 도착한 뒤 실제 관절 각도를 재서, 티칭값보다 처진 만큼만 관절마다 더 보내 티칭한 자리에 맞춘다.
   # hook_engage 부터는 하지 않는다 (티칭값 그대로)
   hold_poses: [hook_ready]
+  # hook_ready 에서 더한 양을 그대로 이어서 더할 자세 (12/14 A 실기 #152). 비우면 hook_engage 부터 티칭값 그대로라
+  # 300g 컵(w≈1.3)이 다시 처져(2번 -4.9°·3번 -6.5°) 걸쇠에 안 걸렸다. 빈 컵·150g 은 그대로도 됐다
+  hold_carry: [hook_engage, hook_pull]
   hold_joints: [2, 3, 4]      # 어깨·팔꿈치·손목 굽힘. 관절마다 따로 맞추므로 컵 기울기도 목표 그대로
   hold_deadband_deg: 0.5      # 목표와 이 안이면 그대로 (서보 도착 판정 0.5° 와 같다). 넘는 만큼만 더한다
   hold_iters: 3               # 재고 다시 보내기 최대 횟수
