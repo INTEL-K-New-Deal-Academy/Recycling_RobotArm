@@ -695,6 +695,7 @@ function drawBox(v) {
     const [r0, r1, r2, r3] = v.roi;
     Object.assign(rb.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
     rb.classList.remove("hidden");
+    rb.querySelector("span").textContent = v.roi_source === "default" ? "판별 구역 (기본값)" : "판별 구역";
   } else rb.classList.add("hidden");
   if (!c || !c.bbox || !(v.kind === "target" || v.kind === "other") || !img.naturalWidth) { box.classList.add("hidden"); return; }
   // 박스가 영상 밖으로 나가지 않게 화면 안으로 자름 (#143)
