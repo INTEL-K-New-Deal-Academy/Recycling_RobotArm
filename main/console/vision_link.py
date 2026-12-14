@@ -35,6 +35,8 @@ LID_ROI = LID_DIR / "check_lid_roi.json"
 ARM_LID_BANK = LID_DIR / "arm_check_lid_bank.npz"           # 암캠 우선 뚜껑 확인 뱅크 (#137)
 ARM_LID_ROI = LID_DIR / "arm_check_lid_roi.json"            # 암캠 우선 뚜껑 확인 구역 (#137)
 CUP_ROI_DEFAULT = Path(__file__).resolve().parent / "cam1_default" / "cup_roi.json"   # deploy_roi.py 가 채움 (#164)
+STREAM_MAX_W = 480                                          # 화면 스트림 JPEG 최대 가로(px). 판별·등록 사진은 원본 그대로 (#171)
+STREAM_JPEG_QUALITY = 70                                    # 화면 스트림 JPEG 품질
 ARM_PRIMARY_GRACE_SEC = 2.4                                 # 암캠 활성 시 CAM 1 백업으로 넘기기 전 최대 대기 시간(초, 300g 반동 안정 여유)
 
 SLOT_RE = re.compile(r"^(?:t_([0-9a-z]+)_(lid|nolid|cup)|not_cup_([0-9a-z]+))$")
@@ -274,7 +276,10 @@ class VisionLink:
             if cached is not None and cached[0] == seq:
                 return cached
             import cv2
-            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            h, w = bgr.shape[:2]
+            if w > STREAM_MAX_W:     # 화면용만 줄인다. 화면의 구역·박스는 원본 크기(frame) 비율로 그려서 그대로 맞는다
+                bgr = cv2.resize(bgr, (STREAM_MAX_W, round(h * STREAM_MAX_W / w)), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), STREAM_JPEG_QUALITY])
             if not ok:
                 return None
             out = (seq, buf.tobytes())

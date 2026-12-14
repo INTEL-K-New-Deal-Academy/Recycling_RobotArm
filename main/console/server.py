@@ -17,7 +17,9 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -48,7 +50,8 @@ SESSION_HOURS = 12
 LOGIN_MAX_FAIL = 5                               # 이만큼 틀리면 LOGIN_LOCK_SEC 동안 막는다
 LOGIN_LOCK_SEC = 30
 PI_POLL_SEC = 1.0
-STREAM_FPS = 12
+STREAM_FPS = 8                                   # 화면 스트림 초당 장수 (판별은 원본 프레임으로 따로 돈다)
+STREAM_SNDBUF = 32 * 1024                        # 스트림 송신 버퍼. 작게 잡아 Wi-Fi가 밀리면 쌓지 않고 최신 프레임만 보낸다 (#171)
 UPLOAD_MAX = 4 * 1024 * 1024
 
 
@@ -375,12 +378,24 @@ def make_handler(con: Console):
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            # 받는 쪽(휴대폰 Wi-Fi 등)이 느리면 OS 송신 버퍼에 프레임이 몇 초 분량씩 쌓여 화면이 늦어진다 (#171).
+            # 버퍼를 작게 잡으면 write 가 그만큼 기다리고, 그동안 지나간 프레임은 건너뛰어 늘 최신 화면을 보낸다.
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, STREAM_SNDBUF)
+                if hasattr(socket, "TCP_NOTSENT_LOWAT"):    # Linux(Pi): 아직 안 나간 바이트도 제한
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, STREAM_SNDBUF)
+            except OSError:
+                pass
             sent = None
             try:
                 while not con._stop.is_set():
                     # 카메라 전체 화면을 보내고, 판별 구역·박스·이름은 화면(index.html)이 그린다
                     got = con.vision.arm_jpeg() if arm else con.vision.full_jpeg()
                     if got and got[0] != sent:          # 새 프레임만 보낸다
+                        # 이전 프레임이 아직 다 안 나갔으면(버퍼가 차 있으면) 이번 것은 건너뛴다 → 늘 최신 화면 (#171)
+                        if not select.select([], [self.connection], [], 0)[1]:
+                            time.sleep(1 / STREAM_FPS)
+                            continue
                         sent, jpg = got
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                          + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
