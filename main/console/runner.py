@@ -31,7 +31,7 @@ WAIT_POLL_SEC = 0.05          # 컵을 기다리는 동안 비전 판정을 보�
 STATUS_FAIL_MAX = 3           # 팔이 움직이는 동안 상태 조회가 이만큼 연달아 실패해야 운전을 멈춘다 (Wi-Fi 한 번 흔들림은 참음)
 LID_CHECK_POSE = "hook_clear"   # 이 자세에 도착한 직후에만 뚜껑 판정을 쓴다 (뚜껑 단계의 마지막 자세여야 함)
 LID_RETRY_MAX = 3              # 뚜껑이 안 열렸을 때 다시 하는 최대 횟수 (CLAUDE.md 1절)
-LID_CHECK_SEC = 2.0            # hook_clear 도착 뒤 안정 판정(같은 판정 3번)을 기다리는 최대 시간  # TODO: 실기 확인 필요
+LID_CHECK_SEC = 3.0            # hook_clear 도착 뒤 안정 판정(암캠 300g 반동 안정 포함)을 기다리는 최대 시간
 LID_RESULT_KO = {"open": "열림", "closed": "닫힘", "no_cup": "컵 안 보임", "unknown": "판정 못 함"}
 
 
