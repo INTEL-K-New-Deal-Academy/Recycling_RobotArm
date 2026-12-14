@@ -57,6 +57,8 @@ def _norm(st: dict) -> dict:
     auto = st.get("auto") or {}
     return {
         "belt": {"on": bool(st.get("belt_on"))},
+        # 팔 시험 패널 벨트 연결 감시 (#165): stops = 연락이 끊겨 Pi 가 스스로 벨트를 끈 횟수
+        "belt_watch": st.get("belt_watch") or {},
         "arm": {"connected": bool(st.get("connected")), "joints": joints, "busy": st.get("busy")},
         "panel": st.get("panel"),                          # 팀 패널(:8000) 켜짐 여부 (팔 시험 패널이 팔을 잡으면 False)
         "steps": [s for s in step_poses if s != "home"],   # 화면 순서 = run_cup.STEPS 순서
@@ -92,6 +94,10 @@ class ArmLink:
     def _cached_connected(self) -> bool:
         """콘솔 poller(1초)·runner 가 마지막으로 받은 상태로 본 연결 여부 — 명령마다 상태를 다시 묻지 않으려고"""
         return bool(self._st.get("arm", {}).get("connected"))
+
+    def belt_watch(self) -> dict:
+        """마지막으로 받은 상태의 벨트 연결 감시 (#165). Pi 에 다시 묻지 않는다"""
+        return dict(self._st.get("belt_watch") or {})
 
     def _send_connected(self, send):
         """마지막 상태가 '연결됨'이면 바로 보낸다. 그게 실패하거나 연결 전이면 예전처럼 확인(·연결) 뒤 보낸다"""
@@ -165,6 +171,9 @@ class FakeArm:
         if not self.connected:
             self.connected = True
             self._note("팔 연결 (가상)")
+
+    def belt_watch(self) -> dict:
+        return {"sec": 0.0, "watching": False, "stops": 0, "last": None}   # 가상: 연결이 끊길 일이 없다
 
     def belt_on(self) -> str:
         self.ensure_connected()

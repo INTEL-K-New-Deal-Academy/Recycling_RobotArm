@@ -1709,6 +1709,137 @@ ArmUI.state = _state_with_weight
 # ===== 컵 무게 보정 끝 =====
 
 
+# ===== 벨트 연결 감시 (#165) =====
+# 원격(HTTP /api/belt_set)으로 켠 벨트는, 켠 쪽(주소 + User-Agent)이 belt_watchdog_sec 동안 요청을 하나도 보내지
+# 않으면 Pi 가 스스로 끈다. 노트북 콘솔은 1초마다 /api/state 를 묻으므로(main/console/server.py PI_POLL_SEC),
+# 콘솔이 죽거나 와이파이가 끊기면 몇 초 안에 벨트가 멈춘다.
+# 이 화면의 「비전 자동 실행」처럼 Pi 안에서 켠 벨트는 감시하지 않는다 (요청을 보낸 쪽이 없다).
+BELT_WATCHDOG_DEFAULT_SEC = 5.0     # config.yaml belt_watchdog_sec 가 없을 때
+BELT_WATCHDOG_TICK_SEC = 0.5        # 감시 간격
+_REQ = threading.local()            # 지금 처리 중인 HTTP 요청을 보낸 쪽 (belt_set 안에서 알려고)
+_WATCH = {"owner": None, "seen": 0.0, "stops": 0, "last": None}
+_WATCH_LOCK = threading.Lock()
+
+
+def belt_watchdog_sec(cfg) -> float:
+    """0 이면 감시하지 않는다"""
+    try:
+        return max(0.0, float((cfg or {}).get("belt_watchdog_sec", BELT_WATCHDOG_DEFAULT_SEC)))
+    except (TypeError, ValueError):
+        return BELT_WATCHDOG_DEFAULT_SEC
+
+
+def _client_key(handler) -> str:
+    ip = handler.client_address[0] if handler.client_address else "?"
+    return f"{ip} {handler.headers.get('User-Agent') or ''}".strip()
+
+
+_belt_set_plain = belt_set
+_belt_release_plain = belt_release
+
+
+def belt_set(on: bool) -> str:  # noqa: F811 — 감시를 붙여 바꿔 끼운다 (명령·자동 실행 모두 이 이름을 부른다)
+    msg = _belt_set_plain(on)
+    key = getattr(_REQ, "key", None)
+    with _WATCH_LOCK:
+        if on and key:                       # 원격으로 켬 → 켠 쪽을 지켜본다
+            _WATCH["owner"], _WATCH["seen"] = key, time.monotonic()
+        else:                                # 끔, 또는 Pi 안에서 켬 → 감시 안 함
+            _WATCH["owner"] = None
+    return msg
+
+
+def belt_release() -> None:  # noqa: F811
+    _belt_release_plain()
+    with _WATCH_LOCK:
+        _WATCH["owner"] = None
+
+
+def belt_watchdog_check(ui, now: float | None = None) -> str | None:
+    """한 번 살펴보고, 벨트를 껐으면 그 이유를 돌려준다"""
+    limit = belt_watchdog_sec(ui.cfg)
+    if limit <= 0:
+        return None
+    with _WATCH_LOCK:
+        owner, seen = _WATCH["owner"], _WATCH["seen"]
+    dev = _BELT["dev"]
+    if owner is None or dev is None or not getattr(dev, "on", False):
+        return None
+    idle = (time.monotonic() if now is None else now) - seen
+    if idle < limit:
+        return None
+    who = owner.split(" ", 1)[0]
+    try:
+        belt_set(False)                      # 요청 밖(감시 스레드)에서 부르므로 감시도 풀린다
+        why = f"벨트 자동 정지: 벨트를 켠 쪽({who})에서 {idle:.0f}초 동안 연락이 없습니다 (연결 끊김·콘솔 종료)"
+    except Exception as e:  # noqa: BLE001 — 끄지 못해도 같은 알림을 계속 쌓지 않는다
+        with _WATCH_LOCK:
+            _WATCH["owner"] = None
+        why = f"벨트 자동 정지 실패 ({who}, {idle:.0f}초 연락 없음): {e}"
+    with _WATCH_LOCK:
+        _WATCH["stops"] += 1
+        _WATCH["last"] = {"at": time.strftime("%H:%M:%S"), "msg": why}
+    log.warning(why)
+    ui.note(why)
+    return why
+
+
+def start_belt_watchdog(ui) -> threading.Thread:
+    def loop():
+        while True:
+            time.sleep(BELT_WATCHDOG_TICK_SEC)
+            try:
+                belt_watchdog_check(ui)
+            except Exception as e:  # noqa: BLE001 — 감시는 멈추지 않는다
+                log.warning("벨트 감시 오류: %s", e)
+
+    t = threading.Thread(target=loop, name="belt-watchdog", daemon=True)
+    t.start()
+    return t
+
+
+_make_handler_plain = make_handler
+
+
+def make_handler(ui: ArmUI):  # noqa: F811 — 요청마다 보낸 쪽을 기록한다
+    Base = _make_handler_plain(ui)
+
+    class Handler(Base):
+        def _watched(self, fn):
+            key = _client_key(self)
+            with _WATCH_LOCK:
+                if _WATCH["owner"] == key:
+                    _WATCH["seen"] = time.monotonic()
+            _REQ.key = key
+            try:
+                return fn(self)
+            finally:
+                _REQ.key = None
+
+        def do_GET(self):
+            return self._watched(Base.do_GET)
+
+        def do_POST(self):
+            return self._watched(Base.do_POST)
+
+    return Handler
+
+
+_orig_state_watch = ArmUI.state
+
+
+def _state_with_watch(self):
+    d = _orig_state_watch(self)
+    with _WATCH_LOCK:
+        d["belt_watch"] = {"sec": belt_watchdog_sec(self.cfg), "watching": _WATCH["owner"] is not None,
+                           "stops": _WATCH["stops"], "last": _WATCH["last"]}
+    return d
+
+
+ArmUI.state = _state_with_watch
+# ===== 벨트 연결 감시 끝 =====
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="로봇팔 시험 화면 (티칭·단계 실행)")
     ap.add_argument("--port", default=PI_ARM_PORT, help='팔 포트. "fake" = 가상 팔 (기본: Pi 로봇팔)')
@@ -1732,6 +1863,7 @@ def main(argv=None) -> int:
         ui.note("화면 켜짐. 팔은 아직 잡지 않았습니다 — 「팔 연결」을 누르세요")
     # 백그라운드(nohup)로 켜면 Ctrl+C 신호가 무시된다. kill(SIGTERM)도 Ctrl+C 와 같게 정리하고 끈다
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    start_belt_watchdog(ui)              # 원격으로 켠 벨트: 켠 쪽이 연락이 없으면 끈다 (#165)
     server = ThreadingHTTPServer(("0.0.0.0", args.web), make_handler(ui))
     print(f"브라우저: http://<이 컴퓨터 주소>:{args.web}   (끝내기: Ctrl+C)")
     try:
