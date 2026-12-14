@@ -39,6 +39,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cup_arm import CupArm, load_config
+from pick_offset import PickOffset
 from run_cup import STEP_POSES, STEPS, needed_poses
 from soarm import Robot, RobotError
 from soarm import robot as R
@@ -257,6 +258,9 @@ class ArmUI:
         for key, name in self.cfg["poses"].items():
             e = saved.get(name)
             poses[key] = {"saved": e is not None, "time": e.get("timestamp") if e else None}
+        for name in PickOffset(self.cfg).side_names():   # ±2 cm 자세 (#111) — 패널 1-1 에서 저장
+            e = saved.get(name)
+            poses.setdefault(name, {"saved": e is not None, "time": e.get("timestamp") if e else None})
         try:
             if self.bot is None:
                 raise LookupError()
@@ -393,7 +397,12 @@ class ArmUI:
 
     def _save(self, key: str) -> str:
         """토크가 모두 켜져 있으면 목표 위치를, 아니면 지금 위치를 자세로 저장"""
-        name = self.cfg["poses"][key]
+        if key in self.cfg["poses"]:
+            name = self.cfg["poses"][key]
+        elif key in PickOffset(self.cfg).side_names():   # ±2 cm 자세 (#111) 는 이름 그대로 저장
+            name = key
+        else:
+            raise RobotError(f"모르는 자세: {key}")
         now = self.bot.positions()
         arm_ids = [s for s in JOINT_IDS if s != 6]
         locked = all(self.bot.is_locked(s) for s in arm_ids)
@@ -1405,13 +1414,22 @@ def _seq_save(ui, seq: dict) -> None:
 
 
 def _step_pick(self) -> None:
-    self.grip("open")
-    holding = False
-    for k in STEP_POSES["pick"]:
-        self.go(k, speed=self.speed_carry if holding else None)
-        if k == "grip_cup":
-            self.grip("hold")
-            holding = True
+    seq = STEP_POSES["pick"]
+    look = self.pick_off.look_pose
+    if self.pick_off.enabled and look not in seq:
+        raise RobotError(f"컵 위치 보정(#111)을 켰는데 pick 순서에 '{look}' 가 없습니다 — 팔캠으로 볼 자리가 없어 멈춥니다")
+    try:
+        self.grip("open")
+        holding = False
+        for k in seq:
+            self.go(k, speed=self.speed_carry if holding else None)
+            if k == look:
+                self.locate_cup()               # 팔캠으로 컵 위치 차이 보기 (#111, pick_offset 을 켰을 때만)
+            if k == "grip_cup":
+                self.grip("hold")
+                holding = True
+    finally:
+        self.pick_dx = None                     # 다음 컵은 다시 본다
 
 
 def _step_lid(self) -> None:
@@ -1702,6 +1720,7 @@ _orig_state_weight = ArmUI.state
 def _state_with_weight(self):
     d = _orig_state_weight(self)
     d["weight"] = WeightComp.shared(self.cfg).state()
+    d["pick_offset"] = PickOffset(self.cfg).state()      # 팔캠 위치 보정 (#111) 켜짐 여부·마지막 결과
     return d
 
 
