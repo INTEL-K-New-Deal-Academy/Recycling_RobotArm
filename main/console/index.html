@@ -362,7 +362,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
             </div>
             <div class="cam-foot">
               <span><b>흰 점선</b> 판별 구역 · <b style="color:var(--green)">초록 박스</b> 등록한 컵 · <b style="color:#a77b00">노란 박스</b> 기타 쓰레기 · <b style="color:#e08600">주황 점선</b> 뚜껑 확인 구역</span>
-              <span style="display:flex;gap:8px;align-items:center"><button class="btn sm" id="roiBtn">판별 구역 지정</button><label>카메라 번호 <select id="camSel"></select></label></span>
+              <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn sm" id="roiBtn">판별 구역 지정</button><label>카메라 번호 <select id="camSel"></select></label><label>암캠 <select id="armCamSel"></select></label></span>
             </div>
           </div>
         </section>
@@ -612,6 +612,12 @@ function render() {
   if (!sel.dataset.n) { sel.innerHTML = [0,1,2,3,4].map(i => `<option value="${i}">${i}</option>`).join(""); sel.dataset.n = 1; }
   if (document.activeElement !== sel && v.camera !== undefined) sel.value = v.camera;
   sel.disabled = !v.ok || v.fake;
+  const asel = $("#armCamSel");
+  if (asel) {
+    if (!asel.dataset.n) { asel.innerHTML = `<option value="-1">끄기</option>` + [0,1,2,3,4].map(i => `<option value="${i}">${i}</option>`).join(""); asel.dataset.n = 1; }
+    if (document.activeElement !== asel) asel.value = (v.arm_camera === null || v.arm_camera === undefined) ? "-1" : String(v.arm_camera);
+    asel.disabled = !v.ok || v.fake;
+  }
 
   // 로봇팔
   const total = run.total || 1, step = run.phase === "arm" ? run.step : 0;
@@ -716,11 +722,13 @@ function drawLid(v, run) {
     Object.assign(box.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
   }
   // 구역이 좁아 이름표가 다 안 들어가면(휴대폰) 짧게 쓴다 (#143). 긴 글은 title 로 보여 줌
+  const srcKo = s => s === "arm_cam" ? "암캠" : "CAM 1";
+  const activeSrc = v.lid_source === "arm_cam" ? "암캠 우선 · CAM 1 백업" : "CAM 1 백업";
   let cls = "", txt = "뚜껑 확인 구역", short = "뚜껑 확인";
   if (L && L.phase === "checking") { cls = "checking"; txt = "뚜껑 판정 중… (hook_clear)"; short = "판정 중…"; }
   else if (L && L.phase === "retry") { cls = "checking"; txt = `뚜껑 다시 열기 ${L.attempt}/${L.max}`; short = `다시 열기 ${L.attempt}/${L.max}`; }
-  else if (L && L.phase === "done") { cls = L.result === "unknown" ? "" : L.result; txt = `hook_clear 판정: ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; short = `${LID_KO[L.result] || L.result}${pct(L.confidence)}`; }
-  else if (v.lid_live && v.lid_live.result !== "unknown") { txt = `뚜껑 확인 구역 · 실시간 참고: ${LID_KO[v.lid_live.result]}`; short = `참고: ${LID_KO[v.lid_live.result]}`; }
+  else if (L && L.phase === "done") { const who = srcKo(L.source); cls = L.result === "unknown" ? "" : L.result; txt = `hook_clear[${who}]: ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; short = `[${who}] ${LID_KO[L.result] || L.result}${pct(L.confidence)}`; }
+  else if (v.lid_live && v.lid_live.result !== "unknown") { const who = srcKo(v.lid_live.source); txt = `뚜껑 확인[${who}] · 참고: ${LID_KO[v.lid_live.result]}`; short = `[${who}] ${LID_KO[v.lid_live.result]}`; }
   box.className = "roi lid" + (cls ? " " + cls : "") + (show ? "" : " hidden");
   const lt = $("#lidTxt");
   lt.textContent = txt; lt.title = txt;
@@ -728,12 +736,13 @@ function drawLid(v, run) {
 
   let msg, d = "";
   if (!v.ok || !v.lid_ready) { msg = `<b>뚜껑 확인 꺼짐</b> · ${esc((v && v.lid_why) || "비전이 꺼져 있습니다")} — 확인 없이 진행합니다`; d = "warn"; }
-  else if (!L) { msg = "<b>뚜껑 확인 켜짐</b> · 뚜껑 단계 끝(hook_clear)에서 한 번 판정하고, 안 열렸으면 최대 3회 다시 엽니다"; d = "ok"; }
+  else if (!L) { msg = `<b>뚜껑 확인 켜짐 (${activeSrc})</b> · 뚜껑 단계 끝(hook_clear)에서 한 번 판정하고, 안 열렸으면 최대 3회 다시 엽니다`; d = "ok"; }
   else if (L.phase === "skipped") { msg = `<b>뚜껑 확인 건너뜀</b> · ${esc(L.why || "")}`; d = "warn"; }
-  else if (L.phase === "checking") { msg = `<b>뚜껑 판정 중</b> · hook_clear 직후 (${L.attempt + 1}회째)`; d = "ok live"; }
+  else if (L.phase === "checking") { msg = `<b>뚜껑 판정 중 (${activeSrc})</b> · hook_clear 직후 (${L.attempt + 1}회째)`; d = "ok live"; }
   else if (L.phase === "retry") { msg = `<b>뚜껑 다시 열기 ${L.attempt}/${L.max}</b> · 직전 판정: 안 열림`; d = "warn live"; }
   else {
-    msg = `<b>hook_clear 판정: ${LID_KO[L.result] || L.result}</b>${L.confidence ? " · 확신도" + pct(L.confidence) : ""} · ${L.attempt + 1}회째`
+    const who = srcKo(L.source);
+    msg = `<b>hook_clear 판정[${who}]: ${LID_KO[L.result] || L.result}</b>${L.confidence ? " · 확신도" + pct(L.confidence) : ""} · ${L.attempt + 1}회째`
       + (L.result === "open" ? " → 쏟기로 진행" : L.result === "no_cup" || L.attempt >= L.max ? " → 정지" : " → 다시 열기");
     d = L.result === "open" ? "ok" : "bad";
   }
@@ -785,6 +794,7 @@ $("#roiBtn").onclick = () => {
   });
 })();
 $("#camSel").onchange = e => act("/api/camera", {index: +e.target.value}).catch(() => {});
+if ($("#armCamSel")) $("#armCamSel").onchange = e => act("/api/arm-camera", {index: +e.target.value}).catch(() => {});
 document.addEventListener("keydown", e => { if (e.key === "Escape") { if ($("#tour").classList.contains("on")) endTour(true); else if (openId) closeDrawer(); else { closeModal("#wiz"); closeModal("#confirm"); } } });
 
 /* ───────── 등록 목록 ───────── */

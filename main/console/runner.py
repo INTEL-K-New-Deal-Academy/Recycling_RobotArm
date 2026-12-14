@@ -101,7 +101,9 @@ class Runner:
                   current=None, queued=None, lid=None, started_at=time.time(), message="로봇팔을 대기 자세로 옮기는 중")
         self.note("운전 시작: 로봇팔 대기 자세로")
         lid_ok, lid_why = self.vision.lid_ready()
-        self.note("뚜껑 확인: 켜짐 (hook_clear 직후 판정, 최대 %d회 다시)" % LID_RETRY_MAX if lid_ok
+        lid_src = getattr(self.vision, "lid_source", lambda: "cam1")()
+        src_ko = "암캠 우선 · CAM 1 백업" if lid_src == "arm_cam" else "CAM 1 백업"
+        self.note(f"뚜껑 확인: 켜짐 ({src_ko}, hook_clear 직후 판정, 최대 {LID_RETRY_MAX}회 다시)" if lid_ok
                   else f"뚜껑 확인: 꺼짐 — {lid_why}")
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -358,9 +360,12 @@ class Runner:
             if self._stop.is_set():
                 raise Stopped
             res = v["result"]
-            self._set(lid={"phase": "done", "result": res, "confidence": float(v.get("confidence") or 0),
+            src = v.get("source") or "cam1"
+            src_label = "암캠" if src == "arm_cam" else "CAM 1"
+            self._set(lid={"phase": "done", "result": res, "source": src,
+                           "confidence": float(v.get("confidence") or 0),
                            "attempt": attempt, "max": LID_RETRY_MAX, "t": time.time()})
-            self.note(f"뚜껑 확인: {LID_RESULT_KO.get(res, res)} (확신도 {float(v.get('confidence') or 0):.2f})")
+            self.note(f"뚜껑 확인[{src_label}]: {LID_RESULT_KO.get(res, res)} (확신도 {float(v.get('confidence') or 0):.2f})")
             if res == "open":
                 return
             if res == "no_cup":

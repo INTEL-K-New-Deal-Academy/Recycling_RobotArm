@@ -13,6 +13,7 @@ rem 기본값 (실측값이 바뀌면 여기만 고칩니다)
 set "DEFAULT_PI=192.168.0.114:8001"
 rem TODO: 실기 확인 필요 - CAM 1 번호는 컴퓨터·USB 포트마다 다릅니다 (12/7·12/8 이 노트북: 1번)
 set "DEFAULT_CAM=1"
+set "DEFAULT_ARM_CAM=3"
 set "CONSOLE_PORT=8080"
 
 set "PYTHONUTF8=1"
@@ -75,12 +76,16 @@ set "CAM="
 set /p "CAM=CAM 1 카메라 번호 [%DEFAULT_CAM%]: "
 if "%CAM%"=="" set "CAM=%DEFAULT_CAM%"
 set "CAM=%CAM: =%"
+set "ARM_CAM="
+set /p "ARM_CAM=암캠 카메라 번호 [%DEFAULT_ARM_CAM%] (-1=끄기): "
+if "%ARM_CAM%"=="" set "ARM_CAM=%DEFAULT_ARM_CAM%"
+set "ARM_CAM=%ARM_CAM: =%"
 echo.
 echo 콘솔을 켭니다. 브라우저가 열리면 등록키를 입력하세요.
-echo 카메라 화면이 검게 나오면 화면 아래 '카메라 번호'에서 다른 번호를 고르면 됩니다.
+echo 카메라 화면이 검게 나오면 화면 아래 '카메라 번호'·'암캠'에서 다른 번호를 고르면 됩니다.
 echo 끝낼 때: 화면의 「안전하게 끄기」를 누른 뒤 이 창을 닫거나 Ctrl+C.
 echo.
-".venv\Scripts\python.exe" -m main.console --arm "%PI%" --camera %CAM% --port %CONSOLE_PORT% %*
+".venv\Scripts\python.exe" -m main.console --arm "%PI%" --camera %CAM% --arm-camera %ARM_CAM% --port %CONSOLE_PORT% %*
 if errorlevel 1 goto :fail
 exit /b 0
 
