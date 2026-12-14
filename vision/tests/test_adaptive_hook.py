@@ -45,10 +45,6 @@ class _MockBot:
                 "hook_engage",
                 "hook_pull",
                 "hook_clear",
-                "board_start",
-                "board_end",
-                "board_bypass",
-                "check_lid",
                 "pour_ready",
                 "pour_tilt",
                 "paper_bin",
@@ -79,13 +75,11 @@ class _MockCupArm:
         self.bot = _MockBot()
         self.cfg = {
             "poses": {k: k for k in self.bot._poses},
-            "wait": {"lid_drop_sec": 0.0, "board_drop_sec": 0.0, "pour_sec": 0.0},
-            "board": {"step_mm": 15.0, "waypoint_tol_deg": 3.0},
+            "wait": {"lid_drop_sec": 0.0, "pour_sec": 0.0},
         }
         self.speed_normal = 200
         self.speed_carry = 80
         self.speed_hook = 50
-        self.speed_board = 50
         self.timeout = 5.0
         self.log: List[str] = []
 
@@ -97,12 +91,6 @@ class _MockCupArm:
 
     def pick_cup(self) -> None:
         self.log.append("pick_cup")
-
-    def pass_board(self) -> None:
-        self.log.append("pass_board")
-
-    def _straight_to(self, key: str, speed: int = 50) -> None:
-        self.log.append(f"straight:{key}")
 
     def pour(self) -> None:
         self.log.append("pour")
@@ -163,7 +151,6 @@ class TestAdaptiveHook(unittest.TestCase):
             settle_measure_sec=0.0,
             lid_check_wait_sec=0.0,
             retry_step_offsets_deg=(2.0, -2.0, 4.0),
-            skip_board=False,
         )
         with tempfile.TemporaryDirectory() as td:
             rls_path = Path(td) / "hook_rls.json"
@@ -181,13 +168,14 @@ class TestAdaptiveHook(unittest.TestCase):
             self.assertTrue(r0.succeeded)
             self.assertEqual(r0.attempts, 1)
 
-            # 2) 무거운 컵(w=1.0, 필요 보정 +4.0°) 첫 등장 -> 0° 실패 → board_bypass → +2° 실패 → -2° 실패 → +4° 성공!
+            # 2) 무거운 컵(w=1.0, 필요 보정 +4.0°) 첫 등장 -> 0° 실패 → +2° 실패 → -2° 실패 → +4° 성공!
             wr1 = WeightReading(weight_index=1.0, sag_deg={2: 4.0, 3: 0.0, 4: 0.0}, load_raw={2: 400.0, 3: 0.0, 4: 0.0})
             r1 = ctrl.process_cup_adaptive(_physics_ok(1.0), has_lid=True, weight_override=wr1)
             self.assertIsNotNone(r1)
             self.assertTrue(r1.succeeded)
             self.assertGreater(r1.attempts, 1)
-            self.assertIn("go:board_bypass", arm.log)
+            # 시도마다 hook_ready부터 걸쇠 동작을 다시 한다 (빈 컵 1회 + 무거운 컵 시도 횟수)
+            self.assertEqual(arm.log.count("go:hook_ready"), 1 + r1.attempts)
             self.assertTrue(rls_path.exists())
             # 단 한 번도 6번 그리퍼를 move_all로 덮어쓰지 않았는지 검증
             for cmd in arm.bot.moved_angles:
@@ -213,16 +201,19 @@ class TestAdaptiveHook(unittest.TestCase):
             self.assertEqual(ctrl2.rls.reset(), 0.0)
             self.assertEqual(ctrl2.rls.predict(1.0), 0.0)
 
-    def test_retry_exhaustion_routes_via_board_bypass_before_home(self) -> None:
-        """모든 재시도가 실패했을 때 판자를 뚫지 않고 반드시 board_bypass를 경유한 뒤 home으로 복귀하는지 검증."""
+    def test_retry_exhaustion_returns_home_without_pouring(self) -> None:
+        """모든 재시도가 실패하면 거름망에 쏟지 않고 바로 home으로 복귀하는지 검증."""
         arm = _MockCupArm()
-        cfg = AdaptiveHookConfig(max_retries=1, settle_measure_sec=0.0, lid_check_wait_sec=0.0, skip_board=False)
+        cfg = AdaptiveHookConfig(max_retries=1, settle_measure_sec=0.0, lid_check_wait_sec=0.0)
         ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
         wr = WeightReading(weight_index=1.0, sag_deg={2: 4.0, 3: 0.0, 4: 0.0}, load_raw={2: 400.0, 3: 0.0, 4: 0.0})
         res = ctrl.process_cup_adaptive(lambda _a, _d: False, has_lid=True, weight_override=wr)
         self.assertIsNotNone(res)
         self.assertFalse(res.succeeded)
-        self.assertEqual(arm.log[-2:], ["go:board_bypass", "home"])
+        self.assertEqual(arm.log[-1], "home")
+        self.assertEqual(res.attempts, 2)
+        self.assertNotIn("pour", arm.log)
+        self.assertNotIn("grip:release", arm.log)
 
     def test_arm_cam_lid_checker_integration_and_stale_rejection(self) -> None:
         fake_cam = FakeVisionClient()
@@ -274,11 +265,10 @@ class TestAdaptiveHook(unittest.TestCase):
         self.assertGreater(max(j4_traj), 15.0)
         self.assertLessEqual(max(j4_traj), 19.0 + 1e-6)
 
-    def test_strainer_no_board_mode_and_conveyor_loop(self) -> None:
-        """기본 거름망 모드(skip_board=True 기본값)에서 판자 통과 생략 + cam1/Pi 벨트 연속 통합 루프 검증."""
+    def test_strainer_mode_and_conveyor_loop(self) -> None:
+        """거름망 모드(걸쇠 → 바로 거름망 쏟기) + cam1/Pi 벨트 연속 통합 루프 검증."""
         arm = _MockCupArm()
         cfg = AdaptiveHookConfig(settle_measure_sec=0.0, lid_check_wait_sec=0.0)
-        self.assertTrue(cfg.skip_board)
         ctrl = AdaptiveHookController(arm, rls_path=None, cfg=cfg)
 
         class _FakePi:
@@ -299,10 +289,8 @@ class TestAdaptiveHook(unittest.TestCase):
         done = run_conveyor_loop(ctrl, cam1, lambda _a, _d: True, pi_client=pi, max_cycles=1, poll_sec=0.01)
         self.assertEqual(done, 1)
         self.assertEqual(pi.events, ["ON", "OFF", "OFF"])
-        # 거름망 모드이므로 board_start / board_end / pass_board 는 절대 호출되지 않아야 함
-        self.assertNotIn("go:board_start", arm.log)
-        self.assertNotIn("straight:board_end", arm.log)
-        self.assertNotIn("pass_board", arm.log)
+        # 판자 자세(board_*)와 check_lid 자세는 없어졌으므로 한 번도 가지 않아야 함 (#157)
+        self.assertFalse([e for e in arm.log if "board" in e or "check_lid" in e], arm.log)
         self.assertIn("go:hook_ready", arm.log)
         self.assertIn("grip:release", arm.log)
 
@@ -434,10 +422,13 @@ class TestAdaptiveHook(unittest.TestCase):
             self.assertEqual(lines[1]["event"], "lift_cup_start")
 
             # 5) CLI --pi-monitor --pi-fake 동작 검증 (시리얼 포트 미사용)
+            #    없어진 --no-board / --with-board 도 예전 명령줄 호환용으로 받기만 하고 무시해야 함 (#157)
             rc = adaptive_hook_main([
                 "--pi-monitor",
                 "--pi-fake",
                 "--no-log",
+                "--no-board",
+                "--with-board",
                 "--rls-path",
                 str(rls_path),
                 "--poll-sec",

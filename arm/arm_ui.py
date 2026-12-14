@@ -2,14 +2,14 @@
 
 PowerShell 명령 대신 버튼으로 teach.py · run_cup.py 와 같은 일을 한다.
 
-    # Pi 에서 (팀 패널을 끈 뒤 — 팔 포트는 한 프로그램만 연다). 브라우저: http://192.168.0.114:8001
+    # Pi 에서는 arm-ui 서비스로 부팅 때 켜진다 (팔 포트는 한 프로그램만 연다). 브라우저: http://192.168.0.114:8001
     python3 arm_ui.py
     # 노트북에서 실물 없이 화면만 확인
     python arm_ui.py --port fake
 
 - 자세 저장: 토크를 끄고 팔을 손으로 옮긴 뒤 「지금 자세 저장」
 - 그리퍼 버튼: 그리퍼만 토크를 켜서 열기·잡기 (티칭할 때 컵을 쥐어 두기 좋다)
-- 실행: 고른 단계를 이어서 (run_cup.py --step pick,board 와 같다). 끝나면 그 자리에서 잡고 있다
+- 실행: 고른 단계를 이어서 (run_cup.py --step pick,lid 와 같다). 끝나면 그 자리에서 잡고 있다
 - 멈춤: 그 자리에서 멈추고 다음 동작으로 가지 않는다. 토크는 켜 둔 채 (컵을 놓치지 않게)
 - 미세 조정: 토크를 켠 채 관절을 0.5~5° 씩. 팔이 스스로 버티는 상태(실제 동작과 같은 부하)에서 자세를 맞춘다
   토크가 켜져 있으면 「지금 자세 저장」은 모터 목표 위치를 저장한다 — 다시 갈 때 처짐까지 같게 재현된다
@@ -52,9 +52,8 @@ PI_ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D041078-if00"   #
 PI_LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D044806-if00"  # 리드암 (2026-12-03 연결)
 WEB_PORT = 8001                     # 팀 패널(8000)과 겹치지 않게
 JOINT_KO = {1: "베이스", 2: "어깨", 3: "팔꿈치", 4: "손목 굽힘", 5: "손목 회전", 6: "그리퍼"}
-# 화면에서 고를 수 있는 단계. 판자 통과는 config.yaml board.enabled 가 true 일 때만 (12/4 회의로 일단 끔, #96)
-RUN_STEPS = [s for s in STEPS if s != "all"
-             and (s != "board" or load_config().get("board", {}).get("enabled", True))]
+# 화면에서 고를 수 있는 단계
+RUN_STEPS = [s for s in STEPS if s != "all"]
 TRIALS_FILE = DATA_DIR / "trials.jsonl"     # 시험 결과 한 줄에 하나
 FOLLOW_JOINTS = (1, 2, 3, 4, 5)     # 리드암을 따라 하는 관절 (그리퍼 제외)
 FOLLOW_HZ = 20                      # 따라하기 갱신 횟수 (초당)
@@ -107,12 +106,57 @@ def panel_active() -> bool | None:
     return r.stdout.strip() == "active"
 
 
+PANEL_STATE_TTL = 3.0      # 화면 상태(state)에 보여 주는 팀 패널 켜짐 여부를 다시 묻는 간격(초)
+_panel_cache: list = [0.0, None]   # [물어본 시각, 결과]
+
+
+def panel_active_cached() -> bool | None:
+    """state() 용. 폴링마다 systemctl 프로세스를 띄우지 않게 PANEL_STATE_TTL 동안 결과를 다시 쓴다.
+    명령(연결·끊기 등)은 panel_active() 로 그때그때 묻는다"""
+    now = time.monotonic()
+    if now - _panel_cache[0] >= PANEL_STATE_TTL:
+        _panel_cache[:] = [now, panel_active()]
+    return _panel_cache[1]
+
+
+_file_cache: dict = {}
+
+
+def read_cached(path, parse, default):
+    """파일이 바뀌었을 때만(수정 시각·크기) 다시 읽어 parse 한다. 없으면 default.
+    상태 폴링마다 같은 파일을 다시 읽고 파싱하지 않으려고 쓴다 — 돌려받은 값은 고치지 말고 읽기만 한다"""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        _file_cache.pop(str(p), None)
+        return default
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _file_cache.get(str(p))
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    val = parse(p.read_text(encoding="utf-8"))
+    _file_cache[str(p)] = (key, val)
+    return val
+
+
 def set_panel(on: bool) -> None:
     """팀 패널 켜기/끄기. 이 서비스 하나만 다룬다 (sudo 비밀번호 없이 되는 Pi 에서)"""
+    _panel_cache[0] = 0.0        # 다음 state() 가 바로 다시 묻게
     r = subprocess.run(["sudo", "-n", "systemctl", "start" if on else "stop", PANEL_SERVICE],
                        capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         raise RobotError(f"팀 패널 {'켜기' if on else '멈추기'} 실패: {(r.stderr or r.stdout).strip()}")
+
+
+def _parse_trials(text: str) -> list[dict]:
+    rows = []
+    for line in text.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
 
 
 def wrap_delta(now: int, start: int) -> int:
@@ -209,11 +253,14 @@ class ArmUI:
 
     # ── 상태 ─────────────────────────────────────────────────────────────
     def state(self) -> dict:
-        saved = R._load_json(R.POSES_FILE, {})
+        saved = read_cached(R.POSES_FILE, json.loads, {})
         poses = {}
         for key, name in self.cfg["poses"].items():
             e = saved.get(name)
             poses[key] = {"saved": e is not None, "time": e.get("timestamp") if e else None}
+        for name in PickOffset(self.cfg).side_names():   # ±2 cm 자세 (#111) — 패널 1-1 에서 저장
+            e = saved.get(name)
+            poses.setdefault(name, {"saved": e is not None, "time": e.get("timestamp") if e else None})
         try:
             if self.bot is None:
                 raise LookupError()
@@ -223,13 +270,16 @@ class ArmUI:
             temp = {sid: self.bot.driver.get_temperature(sid) for sid in JOINT_IDS}
             grip = self.bot.gripper_percent()
             ok = True
+            self._state_err = None
         except Exception as e:      # 연결 전, 케이블이 빠진 경우 등
             angles, torque, grip, ok, load, temp = {}, {}, None, False, {}, {}
-            if self.bot is not None:
+            # 같은 실패는 한 번만 남긴다 — 폴링마다 쌓이면 로그 200줄이 금방 밀려난다
+            if self.bot is not None and str(e) != getattr(self, "_state_err", None):
+                self._state_err = str(e)
                 self.note(f"상태 읽기 실패: {e}")
         return {
             "real": self.real, "ok": ok, "busy": self.busy,
-            "connected": self.bot is not None, "panel": panel_active() if self.real else None,
+            "connected": self.bot is not None, "panel": panel_active_cached() if self.real else None,
             "joints": [{"id": s, "name": JOINT_KO[s], "deg": angles.get(s), "torque": torque.get(s),
                         "load": load.get(s), "temp": temp.get(s)} for s in JOINT_IDS],
             "gripper_pct": grip, "gripper_cfg": self.cfg["gripper"],
@@ -242,15 +292,10 @@ class ArmUI:
 
     @staticmethod
     def trials() -> list[dict]:
+        """시험 결과 전체. 파일이 바뀌었을 때만 다시 읽는다 (state() 가 폴링마다 부른다)"""
         if not TRIALS_FILE.exists():
             return []
-        rows = []
-        for line in TRIALS_FILE.read_text(encoding="utf-8").splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
-        return rows
+        return list(read_cached(TRIALS_FILE, _parse_trials, []))
 
     def note(self, msg: str) -> None:
         self.logs.append(f"{time.strftime('%H:%M:%S')} {msg}")
@@ -352,7 +397,12 @@ class ArmUI:
 
     def _save(self, key: str) -> str:
         """토크가 모두 켜져 있으면 목표 위치를, 아니면 지금 위치를 자세로 저장"""
-        name = self.cfg["poses"][key]
+        if key in self.cfg["poses"]:
+            name = self.cfg["poses"][key]
+        elif key in PickOffset(self.cfg).side_names():   # ±2 cm 자세 (#111) 는 이름 그대로 저장
+            name = key
+        else:
+            raise RobotError(f"모르는 자세: {key}")
         now = self.bot.positions()
         arm_ids = [s for s in JOINT_IDS if s != 6]
         locked = all(self.bot.is_locked(s) for s in arm_ids)
@@ -522,7 +572,7 @@ def list_pose_sets() -> list[dict]:
     files = sorted(_sets_dir().glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for p in files:
         try:
-            n = len(json.loads(p.read_text(encoding="utf-8")))
+            n = len(read_cached(p, json.loads, {}))
         except Exception:
             n = 0
         t = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
@@ -625,7 +675,7 @@ def _cuparm_init_scaled(self, robot, config, *, slow=False):
     v = _pct_to_ticks(pct)
     if slow:
         v = min(v, int(config["speed"]["test"]))
-    for a in ("speed_normal", "speed_carry", "speed_hook", "speed_board"):
+    for a in ("speed_normal", "speed_carry", "speed_hook"):
         if hasattr(self, a):
             setattr(self, a, v)
 
@@ -773,15 +823,6 @@ def _go_with_pose_speed(self, key, speed=None):
 
 CupArm.go = _go_with_pose_speed
 
-_orig_straight = CupArm._straight_to
-
-
-def _straight_with_pose_speed(self, key, speed):
-    return _orig_straight(self, key, _ps_override(self, key, speed))
-
-
-CupArm._straight_to = _straight_with_pose_speed
-
 _orig_cmd3 = ArmUI.cmd
 
 
@@ -835,7 +876,7 @@ import urllib.request as _urlreq
 
 AUTO_FILE = Path(R.POSES_FILE).parent / "auto_vision.json"      # 마지막에 쓴 비전 주소·지연 (재시작해도 남음)
 AUTO_DEFAULT = {"url": "http://192.168.0.61:8765/cup",         # 2026-12-04 승준 님 노트북 CAM 1. IP 는 바뀔 수 있음
-                "delay": 0.3}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기 0.8 → 2026-12-07 C 요청 0.3)
+                "delay": 0.1}                                  # 컵 확정 뒤 벨트를 더 돌리는 초 (2026-12-04 실기 0.8 → 12-07 0.3 → 12-10 C 요청 0.1, #138)
 AUTO_POLL_SEC = 0.2
 AUTO_MAX_AGE_SEC = 1.5            # 비전 결과가 이보다 오래되면 판단하지 않음 (vision_client 와 같은 기준)
 AUTO_MAX_VISION_ERRORS = 10       # 연속 이만큼(약 2초) 비전이 응답 없으면 멈춤
@@ -1341,6 +1382,7 @@ SEQ_FILE = DATA_DIR / "step_sequence.json"
 SEQ_STEPS = ("pick", "lid", "pour", "drop")
 SEQ_PROTECTED = {"home", "grip_cup", "pour_tilt", "paper_bin"}
 SEQ_DEFAULT = {s: list(STEP_POSES[s]) for s in SEQ_STEPS}
+SEQ_FIRST = "__first__"            # 자세 추가 위치 「맨 앞에」 (#149). 화면 arm_ui.html seqAfterOpts 와 같은 값
 _SEQ_NAME = _seq_re.compile(r"^[\w가-힣-]{1,40}$")
 
 
@@ -1372,12 +1414,17 @@ def _seq_save(ui, seq: dict) -> None:
 
 
 def _step_pick(self) -> None:
-    self.locate_cup()                           # 팔캠으로 컵 위치 차이 보기 (#111, pick_offset 을 켰을 때만)
+    seq = STEP_POSES["pick"]
+    look = self.pick_off.look_pose
+    if self.pick_off.enabled and look not in seq:
+        raise RobotError(f"컵 위치 보정(#111)을 켰는데 pick 순서에 '{look}' 가 없습니다 — 팔캠으로 볼 자리가 없어 멈춥니다")
     try:
         self.grip("open")
         holding = False
-        for k in STEP_POSES["pick"]:
+        for k in seq:
             self.go(k, speed=self.speed_carry if holding else None)
+            if k == look:
+                self.locate_cup()               # 팔캠으로 컵 위치 차이 보기 (#111, pick_offset 을 켰을 때만)
             if k == "grip_cup":
                 self.grip("hold")
                 holding = True
@@ -1386,8 +1433,12 @@ def _step_pick(self) -> None:
 
 
 def _step_lid(self) -> None:
-    for i, k in enumerate(STEP_POSES["lid"]):
-        self.go(k, speed=self.speed_carry if i == 0 else self.speed_hook)   # 첫 자세까지는 컵 든 속도, 그 뒤는 걸쇠 속도
+    seq = STEP_POSES["lid"]
+    # hook_ready(걸쇠 옆)까지는 컵 든 속도, 그 뒤는 걸쇠 속도. hook_ready 가 없으면 첫 자세까지.
+    # 맨 앞에 자세를 넣어도(#149) hook_ready 가 걸쇠 속도로 느려지지 않게 한다
+    carry_until = seq.index("hook_ready") if "hook_ready" in seq else 0
+    for i, k in enumerate(seq):
+        self.go(k, speed=self.speed_carry if i <= carry_until else self.speed_hook)
     time.sleep(self.cfg["wait"]["lid_drop_sec"])
 
 
@@ -1397,8 +1448,9 @@ def _step_pour(self) -> None:
         self.go(k, speed=self.speed_carry)
         if k == "pour_tilt":
             time.sleep(self.cfg["wait"]["pour_sec"])
-    if seq and seq[-1] != seq[0]:
-        self.go(seq[0])                         # 처음 자세(pour_ready)로 돌아와 컵을 세운다 (예전과 같음)
+    back = "pour_ready" if "pour_ready" in seq else (seq[0] if seq else None)
+    if back and seq[-1] != back:
+        self.go(back)                           # pour_ready 로 돌아와 컵을 세운다. 맨 앞에 자세를 넣어도(#149) 같은 자리
 
 
 def _step_drop(self) -> None:
@@ -1439,10 +1491,14 @@ def _seq_cmd(ui, name: str, body: dict) -> str:
         if any(key in seq[s] for s in SEQ_STEPS):
             raise RobotError(f"'{key}' 는 다른 단계에 이미 있습니다. 다른 이름을 쓰세요")
         lst = seq[step]
-        pos = lst.index(after) + 1 if after in lst else len(lst)
+        if after == SEQ_FIRST:
+            pos, where = 0, "맨 앞"
+        elif after in lst:
+            pos, where = lst.index(after) + 1, f"{after} 다음"
+        else:
+            pos, where = len(lst), "맨 끝"
         lst.insert(pos, key)
         _seq_save(ui, seq)
-        where = f"{after} 다음" if after in lst else "맨 끝"
         msg = f"자세 추가: {step} 단계 {where}에 '{key}' — 이제 「지금 자세 저장」으로 티칭하세요"
     elif name == "seq_delete":
         keys = [str(k) for k in (body.get("keys") or [])]
@@ -1597,7 +1653,7 @@ ArmUI.cmd = _cmd_with_set_edit
 
 
 # ===== 컵 무게 보정 (추가, 2026-12-09) =====
-# lift_cup 에서 무게를 재고 lift_cup·hook_ready 만 보정한다 (weight_comp.py). 여기는 패널 명령·상태만
+# lift_cup 에서 무게만 재고, 무거운 컵이면 hook_ready 도착 뒤 처진 관절만 맞춘다 (weight_comp.py, 12/9). 여기는 패널 명령·상태만
 from weight_comp import WeightComp
 
 WEIGHT_CMDS = ("weight_calibrate", "weight_try", "weight_feedback", "weight_reset")

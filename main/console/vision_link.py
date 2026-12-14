@@ -8,14 +8,25 @@
     타겟 컵: t_<id>_lid (뚜껑 있음) · t_<id>_nolid (뚜껑 없음) · t_<id>_cup (뚜껑 표시 안 함)
     기타 쓰레기: not_cup_<id>   (vision 이 OTHER_TRASH 로 다루는 이름 규칙)
 
-비전 내부 속성(_recent_rgb, _clf_lock, voter)을 읽으므로 vision/cam_panel.py 가 바뀌면 같이 확인한다.
+- 뚜껑 확인(CAM 1 보조 구역, #134): 개발자가 캠 패널에서 학습해 저장소에 올린 main/console/lid_default/
+  (deploy_lid.py 로 복사)의 학습 파일·구역을 쓴다. 사용자가 콘솔에서 바꾸지 않는다.
+  판정은 운전 코드가 hook_clear 직후에 lid_verdict() 로 한 번만 묻는다. 그 전에 나온 판정은 쓰지 않는다.
+
+비전 내부 속성(_recent_rgb, _clf_lock, voter, lid_roi, lid_voter, _lid_ts)을 읽으므로
+vision/cam_panel.py 가 바뀌면 같이 확인한다.
 """
 from __future__ import annotations
 
+import itertools
+import json
 import re
 import threading
 import time
 from pathlib import Path
+
+LID_DIR = Path(__file__).resolve().parent / "lid_default"   # deploy_lid.py 가 채우는 저장소 폴더
+LID_BANK = LID_DIR / "check_lid_bank.npz"
+LID_ROI = LID_DIR / "check_lid_roi.json"
 
 SLOT_RE = re.compile(r"^(?:t_([0-9a-z]+)_(lid|nolid|cup)|not_cup_([0-9a-z]+))$")
 
@@ -36,17 +47,37 @@ def parse_slot(label: str) -> tuple[str | None, bool | None]:
     return m.group(1), {"lid": True, "nolid": False}.get(m.group(2))
 
 
+def lid_result(c: dict) -> str:
+    """비전 뚜껑 판정 한 건 → "open" | "closed" | "no_cup" | "unknown" """
+    status = c.get("status")
+    probs = c.get("probs") or {}
+    if status in ("EMPTY", "OTHER_TRASH") or not c.get("is_cup"):
+        if status in (None, "UNKNOWN", "MOVING"):
+            return "unknown"
+        # 확신이 낮은 판정도 비전이 OTHER_TRASH 로 바꿔 내보낸다 → '빈 구역'이 가장 높을 때만 컵 없음
+        top = max(probs, key=probs.get) if probs else "empty"
+        return "no_cup" if top == "empty" else "unknown"
+    if c.get("lid_removed") or c.get("has_lid") is False:
+        return "open"
+    if c.get("has_lid") is True:
+        return "closed"
+    return "unknown"
+
+
 class _TapCamera:
     """비전 카메라를 감싸 마지막 원본 프레임(판별 구역으로 자르기 전)을 기억한다. 나머지는 그대로 넘긴다"""
+    _counter = itertools.count(1)    # 카메라를 바꿔 새로 감싸도 번호가 겹치지 않게 모두가 같이 쓴다
 
     def __init__(self, cam):
         self._cam = cam
         self.last = None
+        self.seq = 0                  # 새 프레임마다 바뀌는 번호 — 화면 스트림이 같은 프레임을 다시 인코딩하지 않게
 
     def read(self):
         ok, bgr = self._cam.read()
         if ok and bgr is not None:
             self.last = bgr.copy()   # 비전이 같은 배열 위에 박스를 그리므로 복사해 둔다
+            self.seq = next(self._counter)
         return ok, bgr
 
     def __getattr__(self, name):
@@ -57,6 +88,8 @@ class VisionLink:
     def __init__(self, camera: int, fake: bool, width: int, height: int, bank: Path, fps: int = 15):
         self.bank = Path(bank)
         self.error = ""
+        self._jpeg: tuple[int, bytes] | None = None   # 마지막으로 인코딩한 (프레임 번호, JPEG)
+        self._jpeg_lock = threading.Lock()
         self.panel = None
         self.camera = camera
         self.fake = fake
@@ -66,12 +99,16 @@ class VisionLink:
         except Exception as e:  # noqa: BLE001 — 비전 없이도 콘솔(벨트·등록 목록)은 켠다
             self.error = f"비전 모듈을 불러오지 못했습니다: {e}"
             return
+        self.lid_roi = self._load_lid_roi()
+        lid_bank = LID_BANK if LID_BANK.exists() else None   # 없으면 비전 기본(robot_state) 파일
         try:
-            self.panel = Panel(camera, fake, width, height, self.bank, cam_fps=fps, bg_free=True, role="cam1")
+            self.panel = Panel(camera, fake, width, height, self.bank, cam_fps=fps, bg_free=True, role="cam1",
+                               lid_bank=lid_bank)
         except Exception as e:  # noqa: BLE001
             self.error = f"비전 시작 실패: {e}"
             return
         self._tap()
+        self._apply_lid_roi()
         threading.Thread(target=self.panel.loop, daemon=True).start()
 
     def _tap(self) -> None:
@@ -79,6 +116,27 @@ class VisionLink:
         with p._cam_lock:
             if p.cam is not None and not isinstance(p.cam, _TapCamera):
                 p.cam = _TapCamera(p.cam)
+
+    @staticmethod
+    def _load_lid_roi():
+        try:
+            roi = json.loads(LID_ROI.read_text(encoding="utf-8")).get("roi")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return roi if isinstance(roi, list) and len(roi) == 4 else None
+
+    def _apply_lid_roi(self) -> None:
+        """저장소의 뚜껑 확인 구역을 비전에 넣는다. robot_state 의 구역 파일은 덮어쓰지 않는다
+        (set_check_lid_roi 는 파일에 저장하므로 쓰지 않는다). 카메라를 바꾼 뒤에도 다시 넣는다"""
+        if self.panel is None or self.lid_roi is None:
+            return
+        from vision.roi import normalize
+        p = self.panel
+        with p._state_lock:
+            p.lid_roi = normalize(self.lid_roi)
+            p.lid_voter.reset()
+            p._prev_lid_small = None
+            p._recent_lid_rgb.clear()
 
     @property
     def ok(self) -> bool:
@@ -95,24 +153,24 @@ class VisionLink:
                     pass
 
     # ── 화면 ────────────────────────────────────────────────────────────
-    def annotated_jpeg(self) -> bytes | None:
-        """비전이 그린 화면 (판별 박스 포함)"""
+    def full_jpeg(self) -> tuple[int, bytes] | None:
+        """(프레임 번호, 카메라 전체 화면 JPEG) — 판별 구역으로 자르기 전, 박스 없음. 화면 표시용.
+        새 프레임일 때만 한 번 인코딩하고, 화면 스트림 여러 개(메인·서랍·마법사)가 같은 결과를 나눠 쓴다"""
         if self.panel is None:
             return None
-        with self.panel.lock:
-            return self.panel.jpeg
-
-    def full_jpeg(self) -> bytes | None:
-        """카메라 전체 화면 (판별 구역으로 자르기 전, 박스 없음) — 화면 표시용"""
-        if self.panel is None:
-            return None
-        import cv2
         cam = self.panel.cam
-        bgr = getattr(cam, "last", None)
+        seq, bgr = getattr(cam, "seq", 0), getattr(cam, "last", None)
         if bgr is None:
             return None
-        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        return buf.tobytes() if ok else None
+        with self._jpeg_lock:
+            if self._jpeg is not None and self._jpeg[0] == seq:
+                return self._jpeg
+            import cv2
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                return None
+            self._jpeg = (seq, buf.tobytes())
+            return self._jpeg
 
     def raw_jpeg(self) -> bytes:
         """판별 구역만 자른 원본 프레임 (박스 없음) — 비전이 실제로 보는 부분이라 등록 사진으로 쓴다"""
@@ -142,6 +200,7 @@ class VisionLink:
         res = self.panel.switch_camera(int(index))
         self.camera = int(index)
         self._tap()
+        self._apply_lid_roi()
         return res
 
     # ── 판별 결과 ────────────────────────────────────────────────────────
@@ -173,10 +232,63 @@ class VisionLink:
             roi = list(self.panel.roi) if self.panel.roi is not None else None
         last = getattr(self.panel.cam, "last", None)
         frame = [int(last.shape[1]), int(last.shape[0])] if last is not None else [self.panel.width, self.panel.height]
+        with self.panel._state_lock:
+            lid_roi = list(self.panel.lid_roi) if self.panel.lid_roi is not None else None
+            lc = dict(self.panel.check_lid)
+            lid_age = time.time() - self.panel._lid_ts
+        lid_ok, lid_why = self.lid_ready()
+        # 화면 표시용 실시간 판정 (참고). 운전은 hook_clear 직후 lid_verdict 결과만 쓴다
+        lid_live = {"result": lid_result(lc) if lid_ok and lid_age < 1.5 and lc.get("stable") else "unknown",
+                    "confidence": lc.get("confidence", 0.0)}
         return {"ok": True, "cup": cup, "label": label, "kind": kind, "target_id": tid if t else None,
                 "has_lid": cup.get("has_lid") if lid is None else lid,
                 "fps": fps, "cam_error": cam_error, "camera": self.camera, "fake": self.fake,
-                "frame": frame, "roi": roi}
+                "frame": frame, "roi": roi,
+                "lid_roi": lid_roi, "lid_ready": lid_ok, "lid_why": lid_why, "lid_live": lid_live}
+
+    # ── 뚜껑 확인 (hook_clear 직후에만, #134) ─────────────────────────────
+    def lid_ready(self) -> tuple[bool, str]:
+        """뚜껑 확인을 할 수 있는지와 못 하는 까닭"""
+        p = self.panel
+        if p is None:
+            return False, self.error or "비전이 꺼져 있습니다"
+        if p.lid_head is None or not p.lid_head.is_ready:
+            return False, "뚜껑 확인 학습 파일이 없습니다 (main/console/lid_default, deploy_lid.py)"
+        with p._state_lock:
+            has_roi = p.lid_roi is not None
+        if not has_roi:
+            return False, "뚜껑 확인 구역이 없습니다 (main/console/lid_default, deploy_lid.py)"
+        return True, ""
+
+    def lid_verdict(self, timeout: float, stop=None, poll: float = 0.1) -> dict:
+        """지금(팔이 hook_clear 에 멈춘 뒤)부터 새로 나온 안정 판정만 본다.
+        부르기 전의 투표를 비워서, 걸쇠 동작 중에 쌓인 열림·닫힘 판정은 쓰지 않는다.
+        → {"result": "open" | "closed" | "no_cup" | "unknown", "status", "confidence", "probs"}
+        stop 이 set 되면 바로 "unknown" 으로 돌아온다"""
+        p = self.panel
+        if p is None:
+            return {"result": "unknown", "status": "UNKNOWN", "confidence": 0.0, "probs": {}}
+        with p._state_lock:
+            p.lid_voter.reset()
+            p._prev_lid_small = None
+            t0 = time.time()
+            p._lid_ts = t0               # 이 시각 이전 판정은 오래된 것으로 본다
+        deadline = t0 + max(0.0, timeout)
+        last = {}
+        while True:
+            with p._state_lock:
+                c = dict(p.check_lid)
+                ts = p._lid_ts
+            last = c
+            if ts > t0 and c.get("stable") and not c.get("moving"):
+                result = lid_result(c)
+                if result != "unknown":
+                    return {"result": result, "status": c.get("status"), "confidence": c.get("confidence", 0.0),
+                            "probs": c.get("probs") or {}}
+            if time.time() >= deadline or (stop is not None and stop.is_set()):
+                return {"result": "unknown", "status": last.get("status", "UNKNOWN"),
+                        "confidence": last.get("confidence", 0.0), "probs": last.get("probs") or {}}
+            time.sleep(poll)
 
     # ── 등록 반영 ────────────────────────────────────────────────────────
     def clear(self) -> None:

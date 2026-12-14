@@ -1,0 +1,33 @@
+{
+  "host": "DESKTOP-GVLABMV",
+  "machine": "AMD64",
+  "python": "3.12.10",
+  "onnxruntime": "1.19.2",
+  "numpy": "1.26.4",
+  "opencv": "4.11.0",
+  "cpu_count": 14,
+  "runs": 200,
+  "classifier_onnx": {
+    "backend": "onnx_stage0",
+    "mean_ms": 9.43,
+    "p50_ms": 9.13,
+    "p95_ms": 11.29,
+    "max_ms": 14.94,
+    "fps": 106.0
+  },
+  "classifier_numpy": {
+    "backend": "numpy_stage0",
+    "mean_ms": 10.8,
+    "p50_ms": 10.73,
+    "p95_ms": 11.75,
+    "max_ms": 12.66,
+    "fps": 92.6
+  },
+  "encoder_onnx_ref": {
+    "mean_ms": 3.03,
+    "p50_ms": 2.96,
+    "p95_ms": 3.59,
+    "max_ms": 4.91,
+    "fps": 330.2
+  }
+}

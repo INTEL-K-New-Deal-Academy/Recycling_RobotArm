@@ -94,7 +94,7 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <section class="wide"><h2>1-1. 위치 보정 자세 (±2 cm, #111)</h2>
 <div class="row" id="offPill"></div>
 <div id="offPoses"></div>
-<p class="hint">컵을 기준 자리에서 <b>벨트 진행 방향으로 2 cm 더 간 자리(+2)</b>와 <b>2 cm 덜 온 자리(−2)</b>에 놓고, 각각 컵 다가가기·잡기·들어올리기 자세를 저장합니다. 기준 자세(approach_cup·grip_cup·lift_cup)와 같은 방법으로 티칭하세요. <b>look_cup</b>(팔캠으로 컵을 보는 자세)도 저장하세요. config.yaml <code>pick_offset.enabled: true</code> 로 켜면, 컵 집기 맨 앞에서 look_cup 으로 가 팔캠이 알려 준 cm 만큼 기준 자세와 ±2 cm 자세 사이를 나눠 갑니다 (예: +1 cm 면 가운데). 팔캠 결과가 없거나 ±2 cm 를 넘으면 집지 않고 멈춥니다.</p>
+<p class="hint">컵을 기준 자리에서 <b>벨트 진행 방향으로 2 cm 더 간 자리(+2)</b>와 <b>2 cm 덜 온 자리(−2)</b>에 놓고, 각각 컵 잡기·들어올리기 자세(grip_cup·lift_cup)를 저장합니다. 기준 자세와 같은 방법으로 티칭하세요. config.yaml <code>pick_offset.enabled: true</code> 로 켜면, 컵 집기 중 approach_grip 에 도착했을 때 팔캠으로 컵을 보고, 알려 준 cm 만큼 기준 자세와 ±2 cm 자세 사이를 나눠 갑니다 (예: +1 cm 면 가운데). 팔캠 결과가 없거나 ±2 cm 를 넘으면 집지 않고 멈춥니다.</p>
 </section>
 <section class="wide"><h2>2. 실행</h2>
 <div class="row" id="steps"></div>
@@ -114,7 +114,7 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 </section>
 <section class="wide"><h2>3. 결과 기록 <span class="pill" id="lr"></span></h2>
 <div id="rec"></div>
-<div class="row" style="margin-top:10px"><input id="memo" placeholder="메모 (판자 높이 mm, 걸린 곳 등)" style="flex:1;min-width:200px;font:inherit;padding:9px;border:1px solid var(--line);border-radius:9px">
+<div class="row" style="margin-top:10px"><input id="memo" placeholder="메모 (걸쇠에 걸린 곳, 쏟은 양 등)" style="flex:1;min-width:200px;font:inherit;padding:9px;border:1px solid var(--line);border-radius:9px">
 <button class="primary" id="recbtn" onclick="record()">결과 저장</button></div>
 <p class="hint">실행이 끝날 때마다 눈으로 본 결과를 누르고 저장하세요. 모아서 #37(자세·뚜껑 시험)에 올립니다.</p>
 <div style="overflow-x:auto"><table id="trials" style="margin-top:8px;font-size:14px"></table></div>
@@ -141,6 +141,15 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 <script>
 const $=id=>document.getElementById(id);
 let S=null, picked=new Set(['pick','lid','pour']), drawn=false;
+// /api/state 를 화면 구역들이 나눠 쓴다. 예전에는 타이머 5개가 따로 불러 1초에 약 4.5번 (Pi 시리얼 읽기도 그만큼).
+// fresh=true 면 새로 묻고, 아니면 STATE_TTL 안에 받은 것을 다시 쓴다 (버튼을 누른 뒤에는 fresh 로 부른다)
+const STATE_TTL=1000; let _stP=null, _stT=0;
+function getState(fresh){
+  const now=Date.now();
+  if(!fresh && _stP && now-_stT<STATE_TTL) return _stP;
+  _stT=now; _stP=fetch('/api/state').then(r=>r.json()); _stP.catch(()=>{_stT=0});
+  return _stP;
+}
 const R={cup:'빈 컵',lid:null,straw:null,dropped:null};
 const Q=[['cup','컵',['빈 컵','물 컵']],['lid','뚜껑 떨어짐',['O','X','부분','없음']],['straw','빨대 떨어짐',['O','X','없음']],['dropped','컵 놓침',['X','O']]];
 function drawRec(){$('rec').innerHTML=Q.map(([k,t,opts])=>`<div class="pose"><b>${t}</b><div class="row">${opts.map(o=>`<button class="${R[k]===o?'primary':''}" onclick="R['${k}']='${o}';drawRec()">${o}</button>`).join('')}</div></div>`).join('')}
@@ -156,7 +165,7 @@ function toggleConn(){
   } else if(confirm('팔을 놓으면 토크가 꺼져 팔이 처집니다. 팔을 손으로 받치셨나요?\n팀 패널(8000)은 켜지 않습니다. 필요하면 손으로 켜 주세요.')) api('disconnect',{});
 }
 function drawJog(){$('jogsteps').innerHTML='<span class="pill">한 번에</span>'+S.jog_steps.map(v=>`<button class="${jog===v?'primary':''}" onclick="jog=${v};drawJog()">${v}°</button>`).join('')}
-const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',board:'판자 통과',pour:'붓기',drop:'버리기'};
+const STEP_KO={home:'대기',pick:'컵 잡기',lid:'뚜껑(고리)',pour:'붓기',drop:'버리기'};
 async function api(name,body={}){
   const r=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const d=await r.json(); $('msg').textContent=(d.ok?'':'⚠ ')+d.msg; $('msg').style.color=d.ok?'var(--green)':'var(--red)'; poll();
@@ -196,7 +205,7 @@ function draw(){
   $('poses').innerHTML=keys.map(k=>{const p=S.poses[k];
     return `<div class="pose"><div><input type="checkbox" ${SEQ_PROT.includes(k)?'disabled title="그리퍼·쏟기가 붙은 자세라 지울 수 없어요"':''} ${SEQ_SEL.has(k)?'checked':''} onchange="seqPick('${k}',this.checked)"> <b>${k}</b> ${p.saved?`<small class="ok">✔ 저장됨 ${p.time||''}</small>`:'<small class="no">아직 없음</small>'}</div>
     <button ${S.busy&&!S.following?'disabled':''} onclick="api('save',{key:'${k}'})">지금 자세 저장</button></div>`}).join('');
-  const OFF=[['p2','+2 cm (벨트 진행 방향으로 더 감)'],['m2','−2 cm (덜 옴)']], OFFB=['approach_cup','grip_cup','lift_cup'];
+  const OFF=[['p2','+2 cm (벨트 진행 방향으로 더 감)'],['m2','−2 cm (덜 옴)']], OFFB=(S.pick_offset&&S.pick_offset.poses)||['grip_cup','lift_cup'];
   const offKeys=OFF.flatMap(([s])=>OFFB.map(b=>b+'_'+s)).filter(k=>S.poses[k]), offOk=offKeys.filter(k=>S.poses[k].saved).length;
   $('offPill').innerHTML=offKeys.length?`<span class="pill ${offOk<offKeys.length?'warn':'on'}">저장 ${offOk}/${offKeys.length}</span>`:'<span class="pill bad">config.yaml 에 보정 자세가 없습니다</span>';
   const PO=S.pick_offset; if(PO){const L=PO.last;
@@ -226,7 +235,7 @@ function wcDraw(){
   if(W.max_deg!=null){$('wctry').min=-W.max_deg;$('wctry').max=W.max_deg}
   if(document.activeElement.id!=='wctry')$('wctry').value=W.try_delta==null?'':W.try_delta;
 }
-async function poll(){try{S=await (await fetch('/api/state')).json();draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}
+async function poll(){try{S=await getState(true);draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}
 poll(); setInterval(poll,700);
 
 </script>
@@ -323,9 +332,9 @@ async function seApi(name, body) {
   return r.json();
 }
 function seMsg(t, ok) { const m = document.getElementById('seMsg'); m.textContent = (ok ? '' : '⚠ ') + t; m.style.color = ok ? '#1f9d55' : '#d64545'; }
-async function seRefresh() {
+async function seRefresh(fresh) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(fresh);
     const sel = document.getElementById('seList'), cur = sel.value;
     const sets = s.pose_sets || [];
     sel.innerHTML = sets.length ? sets.map(p => `<option value="${p.name}">${p.name} · ${p.count}개 · ${p.time}</option>`).join('')
@@ -380,7 +389,7 @@ async function seSaveGo() {
   const d = await seApi('set_edit_save', {name: SE.name, changes, save_as: saveAs});
   seMsg(d.msg, d.ok);
   if (d.ok) {
-    await seRefresh(); if (typeof psRefresh === 'function') psRefresh();
+    await seRefresh(true); if (typeof psRefresh === 'function') psRefresh();
     const target = over ? SE.name : saveAs.replace(/[^0-9A-Za-z가-힣_-]+/g, '_').slice(0, 40);
     document.getElementById('seList').value = target;
     const keep = d.msg; await seOpen(target); seMsg(keep, true);
@@ -416,7 +425,7 @@ async function sbApi(name, body) {
   let m = t;
   try { const j = JSON.parse(t); m = j.msg || j.message || t; } catch (e) {}
   document.getElementById('sbMsg').textContent = m;
-  sbRefresh();
+  sbRefresh(true);
 }
 function sbShow() {
   const p = Number(document.getElementById('sbSpeed').value);
@@ -429,9 +438,9 @@ function sbSetSpeed() {
 function sbBelt(on) {
   sbApi('belt_set', {on: on});
 }
-async function sbRefresh() {
+async function sbRefresh(fresh) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(fresh);
     const pct = (s.speed_pct === undefined) ? null : s.speed_pct;
     const ap = document.getElementById('sbApplied');
     if (pct === null) { ap.textContent = '지금 적용 중: 기본(config) — 아주 느림 (컵 들고 80, 걸쇠 50 틱/초). 슬라이더를 움직이면 바로 적용돼요'; ap.style.background = '#fff3d6'; ap.style.color = '#7a5600'; }
@@ -476,7 +485,7 @@ function psdSet(pose) {
 async function psdRender(force) {
   try {
     const s = await (await fetch('/api/state')).json();
-    const keys = Object.keys(s.poses || {});
+    const keys = Object.keys(s.poses || {}).filter(k => !/_(p2|m2)$/.test(k));   // ±2 cm 자세(#111)는 기준 자세 속도를 따른다
     const sp = s.pose_speeds || {};
     const box = document.getElementById('psdRows');
     if (force || keys.join() !== psdKeys) {
@@ -544,7 +553,7 @@ function pssPreview(pose) {
 }
 async function pssRender(force) {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await getState(force);
     const sp = s.step_poses || {};
     const cur = s.pose_speeds || {};
     const key = JSON.stringify([sp, cur]);
@@ -595,7 +604,7 @@ function calSave(){
 }
 async function calRefresh(){
   try{
-    const s=await (await fetch('/api/state')).json(); const c=s.calib||{};
+    const s=await getState(!!(S&&S.calib&&S.calib.active)); const c=s.calib||{};   // 기록 중에만 0.5초마다 새로
     const st=document.getElementById('calst');
     if(c.error){st.textContent='오류: '+c.error;st.className='pill bad';return}
     st.textContent=c.active?(c.mid_set?'기록 중 · 기준 자세 있음':'기록 중 · 기준 자세 아직'):(c.saved?'저장됨 '+c.saved_at:'아직 안 함 (예전 따라하기 방식)');
@@ -631,7 +640,8 @@ function seqOpen() {
 function seqClose() { $('seqAdd').style.display = 'none'; }
 function seqAfterOpts() {
   const lst = S.seq.lists[$('seqStep').value] || [];
-  $('seqAfter').innerHTML = lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
+  $('seqAfter').innerHTML = '<option value="__first__">맨 앞에</option>'
+    + lst.map(k => `<option value="${k}">${k} 다음에</option>`).join('') + '<option value="">맨 끝에</option>';
   if (lst.length) $('seqAfter').value = lst[lst.length - 1];
 }
 async function seqAdd() {

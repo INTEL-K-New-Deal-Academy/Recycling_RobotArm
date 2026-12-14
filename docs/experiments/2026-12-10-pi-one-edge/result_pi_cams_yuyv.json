@@ -1,0 +1,21 @@
+{
+  "host": "applepi",
+  "mjpg": false,
+  "request": "640x480",
+  "cams": {
+    "/dev/video2": {
+      "fps": 30.0,
+      "frames": 600,
+      "read_fail": 0,
+      "size": "640x480",
+      "fourcc": "YUYV"
+    },
+    "/dev/video0": {
+      "fps": 30.0,
+      "frames": 600,
+      "read_fail": 0,
+      "size": "640x480",
+      "fourcc": "YUYV"
+    }
+  }
+}

@@ -161,11 +161,12 @@ def test_process_cup_order_unchanged(make_arm, monkeypatch):
     arm = make_arm()
     arm.weight.set_try(3.0)
     seen = []
-    real_go, real_move = arm.bot.go_pose, arm.bot.move_all
+    real_go = arm.bot.go_pose
     monkeypatch.setattr(arm.bot, "go_pose", lambda name, *a, **k: (seen.append(name), real_go(name, *a, **k))[1])
     arm._go_offset = (lambda orig: lambda name, *a, **k: (seen.append(name + "+"), orig(name, *a, **k))[1])(arm._go_offset)
     arm.process_cup()
-    assert seen[:6] == ["approach_cup", "grip_cup", "lift_cup", "lift_cup+", "hook_ready+", "hook_engage"]
+    assert seen[:7] == ["approach_cup", "approach_grip", "grip_cup", "lift_cup", "lift_cup+", "hook_ready+",
+                        "hook_engage"]
 
 
 @pytest.mark.usefixtures("ratio_poses")

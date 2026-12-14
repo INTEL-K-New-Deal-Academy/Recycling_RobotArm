@@ -3,12 +3,12 @@
 컵이 벨트 위 티칭 위치에서 벨트 진행 방향으로 1~2 cm 어긋나 서도 잡을 수 있게 한다.
 손-눈 캘리브레이션이나 기구학 계산 없이, 사람이 세 곳에서 티칭한 자세 사이를 관절 각도로 직선 보간한다.
 
-    기준 자세        approach_cup · grip_cup · lift_cup           (컵이 티칭 위치에 있을 때)
-    +2 cm 자세       approach_cup_p2 · grip_cup_p2 · lift_cup_p2  (벨트 진행 방향으로 2 cm 더 간 컵)
-    −2 cm 자세       approach_cup_m2 · grip_cup_m2 · lift_cup_m2  (2 cm 덜 온 컵)
+    기준 자세        grip_cup · lift_cup           (컵이 티칭 위치에 있을 때)
+    +2 cm 자세       grip_cup_p2 · lift_cup_p2     (벨트 진행 방향으로 2 cm 더 간 컵)
+    −2 cm 자세       grip_cup_m2 · lift_cup_m2     (2 cm 덜 온 컵)
 
-흐름 (CupArm.locate_cup → pick):
-    1. look_cup 자세로 가서 잠깐 멈춘 뒤 팔캠 서버(승준 님 vision/cam_panel.py, #110)의 GET /offset 을 읽는다.
+흐름 (pick: approach_cup → approach_grip → CupArm.locate_cup → grip_cup → lift_cup):
+    1. approach_grip(look_pose)에 도착해 잠깐 멈춘 뒤 팔캠 서버(승준 님 vision/cam_panel.py, #110)의 GET /offset 을 읽는다.
     2. dx_cm(벨트 진행 방향 +) 가 +1 cm 면 기준 자세와 +2 cm 자세의 가운데 각도로 간다.
     3. 결과가 없거나(ok=false, 컵 못 찾음, 오래된 화면) 허용 범위를 넘으면 집지 않고 멈춘다 (작업자 확인).
 
@@ -44,12 +44,12 @@ class PickOffset:
         s = config.get("pick_offset") or {}
         self.enabled = bool(s.get("enabled", False))
         self.url = str(s.get("url", ""))
-        self.look_pose = str(s.get("look_pose", "look_cup"))
-        self.poses = list(s.get("poses", ["approach_cup", "grip_cup", "lift_cup"]))
+        self.look_pose = str(s.get("look_pose", "approach_grip"))
+        self.poses = list(s.get("poses", ["grip_cup", "lift_cup"]))
         self.step_cm = float(s.get("step_cm", 2.0))           # ± 자세를 티칭한 거리
         self.max_cm = float(s.get("max_cm", self.step_cm))    # 이보다 멀면 집지 않음. step_cm 보다 크면 그만큼 직선으로 늘려 간다
         self.min_cm = float(s.get("min_cm", 0.2))             # 이보다 가까우면 기준 자세 그대로
-        self.settle_sec = float(s.get("settle_sec", 0.5))     # look_cup 도착 뒤 화면이 흔들림을 멈출 때까지
+        self.settle_sec = float(s.get("settle_sec", 0.5))     # look_pose 도착 뒤 화면이 흔들림을 멈출 때까지
         self.read_tries = max(1, int(s.get("read_tries", 10)))
         self.read_interval_sec = float(s.get("read_interval_sec", 0.2))
         self.fetch = fetch or http_get_json
@@ -109,6 +109,10 @@ class PickOffset:
             out[sid] = a + t * (b - a)
         return out
 
+    def side_names(self) -> list[str]:
+        """티칭해 둘 ±2 cm 자세 이름 (config.yaml poses: 에는 넣지 않는다, #158)"""
+        return [f"{k}_{s}" for s in ("p2", "m2") for k in self.poses]
+
     def state(self) -> dict:
-        return {"enabled": self.enabled, "url": self.url, "look_pose": self.look_pose,
+        return {"enabled": self.enabled, "url": self.url, "look_pose": self.look_pose, "poses": self.poses,
                 "step_cm": self.step_cm, "max_cm": self.max_cm, "last": _LAST["v"]}

@@ -60,6 +60,11 @@ class Store:
         d["dirty"] = d["rev"] != d["applied_rev"]
         return d
 
+    def names(self) -> dict[str, dict]:
+        """{대상 id: {"name", "kind"}} — 운전 중 판정마다 부르므로 snapshot() 처럼 전체를 깊은 복사하지 않는다"""
+        with self.lock:
+            return {t["id"]: {"name": t["name"], "kind": t["kind"]} for t in self.data["targets"]}
+
     def get(self, tid: str) -> dict:
         for t in self.data["targets"]:
             if t["id"] == tid:

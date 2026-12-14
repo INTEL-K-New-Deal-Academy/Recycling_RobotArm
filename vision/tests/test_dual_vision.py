@@ -17,7 +17,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from vision import roi as roi_mod
-from vision.cam_panel import CHECK_LID_MIN_CONF, PAGE, Panel, make_handler
+from vision.cam_panel import ARM_CHECK_LID_BANK, CHECK_LID_MIN_CONF, PAGE, Panel, make_handler
 from vision.camera import render_synthetic_frame
 from vision.check_lid_head import CheckLidHead
 from vision.dual_vision import (
@@ -26,6 +26,7 @@ from vision.dual_vision import (
     evaluate_cam1_check_lid,
     evaluate_grasp_snapshot,
     evaluate_lid_removed_snapshot,
+    fuse_dual_check_lid,
 )
 from vision.launch import build_dual_panel_cmds
 from vision.vision_client import FakeVisionClient, VisionClient
@@ -230,7 +231,8 @@ class TestDualVisionIntegration(unittest.TestCase):
                     srv.server_close()
                     worker.join(timeout=2.0)
 
-                # 3) arm_cam 패널은 보조 뚜껑 확인 구역 설정을 거절해야 함
+                # 3) arm_cam 패널도 독립 보조 뚜껑 확인 구역 및 전용 뱅크(arm_check_lid_bank.npz)를 지원해야 함
+                arm_lid_bank = Path(td) / "arm_check_lid_bank.npz"
                 arm_panel = Panel(
                     cam_index=3,
                     fake=True,
@@ -239,9 +241,21 @@ class TestDualVisionIntegration(unittest.TestCase):
                     bank=Path(td) / "arm_bank.npz",
                     bg_free=True,
                     role="arm_cam",
+                    lid_bank=arm_lid_bank,
                 )
-                with self.assertRaises(ValueError):
-                    arm_panel.set_check_lid_roi((0.5, 0.1, 0.9, 0.9))
+                arm_default_panel = Panel(
+                    cam_index=3,
+                    fake=True,
+                    width=320,
+                    height=240,
+                    bank=Path(td) / "arm_bank.npz",
+                    bg_free=True,
+                    role="arm_cam",
+                )
+                self.assertEqual(arm_default_panel.lid_bank, ARM_CHECK_LID_BANK)
+                res_arm_roi = arm_panel.set_check_lid_roi((0.2, 0.1, 0.85, 0.9))
+                self.assertTrue(res_arm_roi["ok"])
+                self.assertIsNotNone(arm_panel.lid_head)
             finally:
                 roi_mod.ROI_DIR = old_roi_dir
 
@@ -251,11 +265,108 @@ class TestDualVisionIntegration(unittest.TestCase):
         self.assertIn("cam1", cmds[0])
         self.assertIn("arm_cam", cmds[1])
         self.assertIn("--pause-on-arm-move", cmds[1])
-        # 역할 분리 UI 확인: arm_cam은 컵 존재 유무 전용(+ 컵 있음 / 빈손), CAM 1은 보조 뚜껑 확인 구역 제공
+        # 역할 분리 UI 확인: arm_cam 주 슬롯은 파지 전용(+ 컵 있음 / 빈손), 보조 뚜껑 확인 카드(lidCard)는 양쪽 모두 제공
         self.assertIn("document.getElementById('btnLid').style.display=isArm?'none':'';", PAGE)
-        self.assertIn("document.getElementById('lidCard').style.display=isArm?'none':'';", PAGE)
+        self.assertIn("document.getElementById('lidCard').style.display='';", PAGE)
         self.assertIn("/check-lid-roi", PAGE)
         self.assertIn("이동 중", PAGE)
+
+    def test_dual_check_lid_arm_primary_and_fail_safe_fusion(self) -> None:
+        """암캠 우선(기본 arm_primary + CAM 1 자동 백업) 및 선택 fail_safe(닫힘 거부권 · AND 합의) 검증."""
+        c1 = FakeVisionClient()
+        ac = FakeVisionClient()
+        dv = DualVisionClient(c1, ac, max_arm_age_sec=0.6)
+
+        # 0) 둘 다 보조 ROI 미지정 -> NO_CHECK_LID_ROI
+        r0 = dv.verify_lid_removed_dual(timeout_sec=0.02, poll_sec=0.01)
+        self.assertFalse(r0["ready"])
+        self.assertEqual(r0["action"], "NO_CHECK_LID_ROI")
+        self.assertEqual(r0["mode"], "arm_primary")
+        self.assertIsNone(r0["selected"])
+
+        # 1) 암캠 미지정/미연결 시 CAM 1 자동 백업
+        c1.set_check_lid_roi((0.55, 0.05, 0.88, 0.55))
+        c1.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.91, age_sec=0.05)
+        r_fb = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01)
+        self.assertTrue(r_fb["ready"] and r_fb["removed"])
+        self.assertEqual(r_fb["action"], "PROCEED_POUR")
+        self.assertEqual(r_fb["selected"], "cam1")
+        self.assertEqual(r_fb["source"], "cam1_check_lid")
+
+        # 2) [arm_primary 기본] 양쪽 활성 + 암캠 open / CAM 1 closed -> 암캠 우선 채택(PROCEED_POUR, CAM 1 오탐에 막히지 않음!)
+        ac.set_check_lid_roi((0.15, 0.10, 0.85, 0.90))
+        c1.set_check_lid(status="paper_cup_with_lid", is_cup=True, has_lid=True, lid_removed=False, stable=True, confidence=0.59, age_sec=0.05)
+        ac.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.83, age_sec=0.05)
+        r_arm_open = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01)
+        self.assertTrue(r_arm_open["ready"] and r_arm_open["removed"])
+        self.assertEqual(r_arm_open["action"], "PROCEED_POUR")
+        self.assertEqual(r_arm_open["selected"], "arm_cam")
+        self.assertTrue(r_arm_open["dual_active"])
+        self.assertAlmostEqual(r_arm_open["confidence"], 0.83, places=3)
+
+        # 3) [arm_primary] 암캠 closed / CAM 1 open -> 암캠 우선 채택(RETRY_LID)
+        c1.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.88, age_sec=0.05)
+        ac.set_check_lid(status="paper_cup_with_lid", is_cup=True, has_lid=True, lid_removed=False, stable=True, confidence=0.84, age_sec=0.05)
+        r_arm_closed = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01)
+        self.assertTrue(r_arm_closed["ready"] and not r_arm_closed["removed"])
+        self.assertEqual(r_arm_closed["action"], "RETRY_LID")
+        self.assertEqual(r_arm_closed["selected"], "arm_cam")
+
+        # 4) [arm_primary] 암캠 no_cup -> 암캠 기준 컵 탈락 감지 (dropped=True)
+        ac.set_check_lid(status="OTHER_TRASH", is_cup=False, has_lid=None, lid_removed=False, stable=True, confidence=0.82, age_sec=0.05)
+        r_arm_drop = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01)
+        self.assertTrue(r_arm_drop["ready"] and r_arm_drop["dropped"])
+        self.assertEqual(r_arm_drop["action"], "NO_CUP_IN_LID_ROI")
+        self.assertEqual(r_arm_drop["selected"], "arm_cam")
+
+        # 5) [arm_primary] 암캠 대기(WAIT) 중이면 CAM 1 결과로 성급히 결정하지 않고 대기 / 암캠 LID_UNKNOWN이면 CAM 1 백업
+        ev_wait = {"ready": False, "action": "WAIT_CHECK_LID", "confidence": 0.0}
+        ev_closed = {"ready": True, "action": "RETRY_LID", "has_lid": True, "confidence": 0.8}
+        ev_open = {"ready": True, "action": "PROCEED_POUR", "has_lid": False, "removed": True, "confidence": 0.9}
+        ev_unk = {"ready": True, "action": "LID_UNKNOWN", "has_lid": None, "confidence": 0.5}
+        self.assertEqual(fuse_dual_check_lid(ev_closed, ev_wait)["action"], "WAIT_CHECK_LID")
+        fb_unk = fuse_dual_check_lid(ev_open, ev_unk)
+        self.assertEqual(fb_unk["action"], "PROCEED_POUR")
+        self.assertEqual(fb_unk["selected"], "cam1")
+        with self.assertRaises(ValueError):
+            fuse_dual_check_lid(ev_open, ev_open, mode="invalid_mode")
+
+        # 6) [fail_safe 선택 모드] 양쪽 동등 닫힘 거부권(Closed Veto) + AND 열림 합의 + 이중 no_cup 검증
+        c1.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.91, age_sec=0.05)
+        ac.set_check_lid(status="paper_cup_with_lid", is_cup=True, has_lid=True, lid_removed=False, stable=True, confidence=0.84, age_sec=0.05)
+        r_veto_arm = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01, mode="fail_safe")
+        self.assertEqual(r_veto_arm["action"], "RETRY_LID")
+        self.assertEqual(r_veto_arm["veto_by"], "arm_cam")
+
+        c1.set_check_lid(status="paper_cup_with_lid", is_cup=True, has_lid=True, lid_removed=False, stable=True, confidence=0.88, age_sec=0.05)
+        ac.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.93, age_sec=0.05)
+        r_veto_c1 = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01, mode="fail_safe")
+        self.assertEqual(r_veto_c1["action"], "RETRY_LID")
+        self.assertEqual(r_veto_c1["veto_by"], "cam1")
+
+        c1.set_check_lid(status="paper_cup_no_lid", is_cup=True, has_lid=False, lid_removed=True, stable=True, confidence=0.89, age_sec=0.05)
+        r_open_fs = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01, mode="fail_safe")
+        self.assertTrue(r_open_fs["ready"] and r_open_fs["removed"])
+        self.assertAlmostEqual(r_open_fs["confidence"], 0.89, places=3)
+
+        c1.set_check_lid(status="OTHER_TRASH", is_cup=False, has_lid=None, lid_removed=False, stable=True, confidence=0.74, age_sec=0.05)
+        r_mismatch = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01, mode="fail_safe")
+        self.assertFalse(r_mismatch["dropped"])
+        self.assertEqual(r_mismatch["action"], "RETRY_LID")
+
+        ac.set_check_lid(status="OTHER_TRASH", is_cup=False, has_lid=None, lid_removed=False, stable=True, confidence=0.82, age_sec=0.05)
+        r_drop_fs = dv.verify_lid_removed_dual(timeout_sec=0.05, poll_sec=0.01, mode="fail_safe")
+        self.assertTrue(r_drop_fs["ready"] and r_drop_fs["dropped"])
+        self.assertEqual(fuse_dual_check_lid(ev_closed, ev_wait, mode="fail_safe")["action"], "RETRY_LID")
+        self.assertEqual(fuse_dual_check_lid(ev_open, ev_wait, mode="fail_safe")["action"], "WAIT_CHECK_LID")
+
+        # 7) summary()에도 dual_lid_check(기본 arm_primary) 및 arm_cam.check_lid 포함
+        s = dv.summary()
+        self.assertIn("dual_lid_check", s)
+        self.assertEqual(s["dual_lid_check"]["mode"], "arm_primary")
+        self.assertEqual(s["dual_lid_check"]["selected"], "arm_cam")
+        self.assertEqual(s["dual_lid_check"]["action"], "NO_CUP_IN_LID_ROI")
+        self.assertIsNotNone(s["arm_cam"]["check_lid"])
 
     def test_check_lid_closed_form_ridge_head_recoil_robustness_and_motion_gate(self) -> None:
         """보조 `check_lid` 닫힌해 Ridge 헤드(공통 흰 그리퍼 배경 무시·반동 이동 내성·저장/복원) + 움직임 게이트 검증."""
@@ -397,6 +508,357 @@ class TestDualVisionIntegration(unittest.TestCase):
             self.assertFalse(st_rec["moving"])
             self.assertTrue(st_rec["stable"])
             self.assertTrue(st_rec["lid_removed"])
+
+    def test_check_lid_140d_vb6_large_shift_mislabel_guard_and_dup_warn(self) -> None:
+        """140D VB6+Global CheckLidHead의 큰 좌우/상하(무게 처짐) 외란 내성·오라벨 자동 방어·중복 경고 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_scene(kind: str, shift_xy=(0, 0), seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((160, 160, 3), (182, 152, 112), dtype=np.uint8)
+            cv2.circle(img, (80, 96), 52, (238, 240, 242), 16)
+            cv2.rectangle(img, (18, 122), (142, 156), (232, 235, 238), -1)
+            dx, dy = int(shift_xy[0]), int(shift_xy[1])
+            cx, cy = 80 + dx, 76 + dy
+            if kind in ("closed", "open"):
+                cv2.ellipse(img, (cx, cy + 16), (34, 24), 0, 0, 360, (185, 42, 36), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (120, 26, 22), -1)
+                cv2.ellipse(img, (cx, cy), (34, 20), 0, 0, 360, (245, 245, 245), 3)
+            if kind == "closed":
+                cv2.ellipse(img, (cx, cy - 2), (38, 24), 0, 0, 360, (230, 234, 238), -1)
+                cv2.line(img, (cx, cy - 2), (cx + 3, cy - 34), (25, 25, 28), 6)
+            if seed > 0:
+                img = np.clip(img.astype(np.float32) + rng.normal(0.0, 2.0, size=img.shape), 0, 255).astype(np.uint8)
+            return img
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_scene("empty", seed=1 + i) for i in range(5)], replace=True)
+        head.enroll("closed", [_make_scene("closed", shift_xy=(i - 2, 0), seed=20 + i) for i in range(5)], replace=True)
+        # 의도적으로 닫힘 사진 1장을 'open'에 실수 등록(오라벨 오염) + 정상 열림 5장
+        dirty_open = [_make_scene("closed", seed=999)] + [
+            _make_scene("open", shift_xy=(i - 2, 0), seed=40 + i) for i in range(5)
+        ]
+        from vision.check_lid_head import CHECK_LID_HEAD_DIM
+
+        info = head.enroll("open", dirty_open, replace=True)
+        self.assertEqual(info["feature_dim"], CHECK_LID_HEAD_DIM)
+        self.assertTrue(
+            any(m["class_name"] == "open" and m["sample_index"] == 0 and m["predicted"] == "closed" for m in info["suspected_mislabels"]),
+            msg=f"mislabel not detected: {info['suspected_mislabels']}",
+        )
+
+        # 오라벨 1장이 섞였는데도 큰 좌우(±16px)·상하(±7px) 무게 처짐 외란에서 열림/닫힘 정확 유지
+        for shift in ((16, 0), (-16, 0), (0, 7), (0, -7), (10, -5)):
+            p_op = head.predict(_make_scene("open", shift_xy=shift, seed=200))
+            self.assertTrue(p_op.is_cup and p_op.lid_removed, msg=f"open failed at shift={shift}: {p_op}")
+            p_cl = head.predict(_make_scene("closed", shift_xy=shift, seed=201))
+            self.assertTrue(p_cl.is_cup and p_cl.has_lid is True, msg=f"closed failed at shift={shift}: {p_cl}")
+
+        # 동일 정지 화면 연타 시 duplicate_warn=True 반환
+        static_frame = _make_scene("open", seed=0)
+        head.enroll("open", [static_frame], replace=False)
+        dup_info = head.enroll("open", [static_frame], replace=False)
+        self.assertTrue(dup_info["duplicate_warn"])
+
+    def test_check_lid_v3_where_what_wide_roi_extreme_sag_and_2class_mode(self) -> None:
+        """Where+What 분리 CheckLidHead v3: 넓은 ROI·반투명 뚜껑(빨대 없음)·±24px 큰 처짐·2클래스 모드·저장/증분학습 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_wide_scene(kind: str, shift_xy=(0, 0), seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((240, 240, 3), (175, 165, 150), dtype=np.uint8)
+            img[:90, 140:] = (90, 115, 150)
+            cv2.rectangle(img, (0, 185), (240, 240), (140, 115, 90), -1)
+            cv2.rectangle(img, (15, 150), (225, 190), (235, 238, 240), -1)
+            dx, dy = int(shift_xy[0]), int(shift_xy[1])
+            cx, cy = 120 + dx, 125 + dy
+            if kind in ("closed", "open"):
+                cv2.rectangle(img, (cx - 24, cy), (cx + 24, cy + 48), (195, 36, 34), -1)
+                cv2.ellipse(img, (cx, cy), (25, 8), 0, 0, 360, (110, 22, 20), -1)
+                cv2.ellipse(img, (cx, cy), (25, 8), 0, 0, 360, (240, 240, 242), 2)
+            if kind == "closed":
+                overlay = img.copy()
+                cv2.ellipse(overlay, (cx, cy - 6), (28, 16), 0, 180, 360, (238, 242, 246), -1)
+                img = cv2.addWeighted(overlay, 0.55, img, 0.45, 0)
+                cv2.ellipse(img, (cx, cy - 6), (28, 16), 0, 180, 360, (245, 248, 252), 2)
+            if seed > 0:
+                img = np.clip(img.astype(np.float32) + rng.normal(0.0, 2.5, size=img.shape), 0, 255).astype(np.uint8)
+            return img
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_wide_scene("empty", seed=1 + i) for i in range(4)], replace=True)
+        head.enroll("closed", [_make_wide_scene("closed", (i * 2 - 4, 0), seed=10 + i) for i in range(5)], replace=True)
+        info = head.enroll("open", [_make_wide_scene("open", (i * 2 - 4, 0), seed=20 + i) for i in range(5)], replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.95)
+
+        # 빈 구역 -> OTHER_TRASH + probs['empty'] 최대 (콘솔 no_cup 계약)
+        p_emp = head.predict(_make_wide_scene("empty", seed=88))
+        self.assertFalse(p_emp.is_cup)
+        self.assertEqual(max(p_emp.probs, key=p_emp.probs.get), "empty")
+
+        # 넓은 ROI + ±24px 좌우·+22px 하방 무게 처짐·대각선 외란에서도 컵을 자동 추적해 닫힘/열림 분리
+        for sh in ((0, 0), (24, 0), (-24, 0), (0, 22), (20, 18), (-20, -18)):
+            pc = head.predict(_make_wide_scene("closed", sh, seed=99))
+            po = head.predict(_make_wide_scene("open", sh, seed=99))
+            self.assertTrue(pc.is_cup and pc.has_lid is True, msg=f"wide closed failed at {sh}: {pc}")
+            self.assertTrue(po.is_cup and po.lid_removed, msg=f"wide open failed at {sh}: {po}")
+            self.assertIsNotNone(po.cup_bbox64)
+
+        # 저장 파일 크기(<250KB) + 복원 후 동일 판별 + 증분 학습
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "check_lid_v3.npz"
+            head.save(fp)
+            self.assertLess(fp.stat().st_size, 250 * 1024)
+            head2 = CheckLidHead()
+            self.assertTrue(head2.load(fp))
+            p2 = head2.predict(_make_wide_scene("open", (20, 18), seed=99))
+            self.assertTrue(p2.is_cup and p2.lid_removed)
+            inc = head2.enroll("open", [_make_wide_scene("open", (12, 10), seed=123)], replace=False)
+            self.assertEqual(inc["num_samples"], 6)
+
+        # 2-클래스 모드(빈 구역 미등록, closed + open만 등록)에서도 정상 동작
+        head_2c = CheckLidHead()
+        head_2c.enroll("closed", [_make_wide_scene("closed", (i * 2 - 2, 0), seed=30 + i) for i in range(4)], replace=True)
+        head_2c.enroll("open", [_make_wide_scene("open", (i * 2 - 2, 0), seed=40 + i) for i in range(4)], replace=True)
+        self.assertTrue(head_2c.is_trained)
+        self.assertTrue(head_2c.predict(_make_wide_scene("closed", (16, 10), seed=77)).has_lid is True)
+        self.assertTrue(head_2c.predict(_make_wide_scene("open", (-16, 10), seed=77)).lid_removed)
+        self.assertFalse(head_2c.predict(_make_wide_scene("empty", seed=77)).is_cup)
+
+        # 정직한 LOGO CV + 빈 화면 오라벨 1장 내성 + 고속 Dual Ridge(<250ms) 검증
+        head_dirty = CheckLidHead()
+        head_dirty.enroll("empty", [_make_wide_scene("empty", seed=1 + i) for i in range(4)], replace=True)
+        head_dirty.enroll("closed", [_make_wide_scene("closed", (i * 2 - 4, 0), seed=10 + i) for i in range(5)], replace=True)
+        # open에 실수로 빈 구역 1장을 섞어 등록
+        dirty_open = [_make_wide_scene("empty", seed=555)] + [
+            _make_wide_scene("open", (i * 2 - 4, 0), seed=20 + i) for i in range(5)
+        ]
+        info_d = head_dirty.enroll("open", dirty_open, replace=True)
+        # v5 Foveal Zoom(192x192->96x96) 6장 신규 추출 + Dual Ridge LOGO CV 합산 기준 (<650ms)
+        self.assertLess(float(info_d["fit_ms"]), 650.0, msg=f"Dual Ridge too slow: {info_d['fit_ms']}ms")
+        self.assertLess(float(info_d["cv_acc"]), 1.0, "빈 화면 오라벨이 섞였는데 cv_acc가 1.0이면 안 됩니다")
+        self.assertTrue(
+            any(m["class_name"] == "open" and m["predicted"] == "empty" for m in info_d["suspected_mislabels"]),
+            msg=f"empty-in-open mislabel not caught: {info_d['suspected_mislabels']}",
+        )
+        # 빈 화면 오라벨 1장이 섞여도 실제 빈 구역은 여전히 no_cup으로 차단
+        self.assertFalse(head_dirty.predict(_make_wide_scene("empty", seed=88)).is_cup)
+
+        # allow_pickle=False 보안 검증: object dtype pickle 포함 구형 npz는 안전하게 False 반환
+        with tempfile.TemporaryDirectory() as td:
+            pkl_path = Path(td) / "legacy_obj.npz"
+            np.savez(pkl_path, format=np.array(["check_lid_manifold_v5"], dtype=object))
+            self.assertFalse(CheckLidHead().load(pkl_path))
+
+    def test_check_lid_v4_topdown_white_gripper_tonic_luminance_invariance(self) -> None:
+        """상단 대각선 흰 그리퍼 시점(하얀 무채색 뚜껑 vs 어두운 빈 구멍, 빨대 없음) + ±25% 조명 변화 내성 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_topdown(kind: str, dx: int = 0, dy: int = 0, bright: float = 1.0, seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((180, 180, 3), (140, 142, 145), dtype=np.uint8)
+            cx, cy = 90 + dx, 90 + dy
+            # 양옆 흰색 3D프린트 그리퍼 (닫힘/열림 공통 — VB6 max 독식 유발 조건)
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, 140, 230, (245, 246, 248), 16)
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, -50, 40, (245, 246, 248), 16)
+            if kind in ("closed", "open"):
+                cv2.ellipse(img, (cx, cy + 22), (38, 30), 0, 0, 360, (185, 42, 34), -1)
+                cv2.ellipse(img, (cx, cy - 6), (40, 28), 0, 0, 360, (240, 240, 242), -1)
+                if kind == "open":
+                    cv2.ellipse(img, (cx, cy - 6), (34, 22), 0, 0, 360, (52, 46, 44), -1)
+                    cv2.ellipse(img, (cx, cy - 10), (24, 14), 0, 0, 360, (30, 26, 26), -1)
+                else:
+                    cv2.ellipse(img, (cx, cy - 6), (37, 25), 0, 0, 360, (224, 227, 230), -1)
+                    cv2.ellipse(img, (cx, cy - 6), (31, 20), 0, 0, 360, (206, 210, 214), 2)
+            return np.clip(img.astype(np.float32) * bright + rng.normal(0.0, 2.5, img.shape), 0, 255).astype(np.uint8)
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_topdown("empty", seed=1 + i) for i in range(4)], replace=True)
+        head.enroll("closed", [_make_topdown("closed", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=10 + i) for i in range(5)], replace=True)
+        info = head.enroll("open", [_make_topdown("open", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=20 + i) for i in range(5)], replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.99)
+
+        for br in (0.75, 1.0, 1.25):
+            for dx, dy in ((0, 0), (-10, 6), (10, -6)):
+                pe = head.predict(_make_topdown("empty", dx=dx, dy=dy, bright=br, seed=100))
+                self.assertFalse(pe.is_cup, msg=f"empty failed br={br} shift={(dx,dy)}: {pe}")
+                pc = head.predict(_make_topdown("closed", dx=dx, dy=dy, bright=br, seed=101))
+                self.assertTrue(pc.is_cup and pc.has_lid is True, msg=f"closed failed br={br} shift={(dx,dy)}: {pc}")
+                po = head.predict(_make_topdown("open", dx=dx, dy=dy, bright=br, seed=102))
+                self.assertTrue(po.is_cup and po.lid_removed, msg=f"open failed br={br} shift={(dx,dy)}: {po}")
+
+    def test_check_lid_v5_foveal_zoom_popped_slightly_lifted_lid_crescent_gap(self) -> None:
+        """v5 Foveal Zoom(192->96) + 8방위 외곽 결합선 + Black-Hat 틈새 채널:
+        뚜껑이 컵 위에 얹힌 채 한쪽(7~10시)만 살짝 들려 얇은 그림자 틈새·이중 테두리만 생긴 '살짝 열림' 판별 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_popped_scene(kind: str, dx: int = 0, dy: int = 0, bright: float = 1.0, seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((220, 220, 3), (146, 148, 150), dtype=np.uint8)
+            cx, cy = 110 + dx, 112 + dy
+            # 양옆 흰 그리퍼 (br=1.2에서도 8비트 포화(255)되지 않는 현실적 밝기 범위)
+            cv2.ellipse(img, (cx, cy + 20), (66, 48), 0, 140, 230, (206, 208, 210), 16)
+            cv2.ellipse(img, (cx, cy + 20), (66, 48), 0, -50, 40, (206, 208, 210), 16)
+            if kind in ("closed", "open"):
+                # 빨간 컵 몸통 + 흰 컵 입구 테두리
+                cv2.ellipse(img, (cx, cy + 24), (48, 38), 0, 0, 360, (182, 42, 34), -1)
+                cv2.ellipse(img, (cx, cy - 4), (50, 38), 0, 0, 360, (212, 214, 216), -1)
+                if kind == "open":
+                    # 살짝 들려 오른쪽 위로 6px 밀린 흰 뚜껑 → 왼쪽 아래(7~10시)에 얇은 어두운 초승달 틈새 + 이중 테두리 노출!
+                    cv2.ellipse(img, (cx - 2, cy - 4), (46, 34), 0, 110, 245, (38, 34, 32), 5)
+                    lx, ly = cx + 6, cy - 9
+                else:
+                    # 꽉 닫힌 뚜껑 (컵 림과 완전 동심 밀착)
+                    lx, ly = cx, cy - 4
+                cv2.ellipse(img, (lx, ly), (48, 36), 0, 0, 360, (204, 207, 210), -1)
+                cv2.ellipse(img, (lx, ly), (40, 29), 0, 0, 360, (188, 192, 196), 2)
+                # 중앙 검은 빨대 (닫힘/살짝 열림 모두 동일하게 존재!)
+                cv2.line(img, (lx + 2, ly - 2), (lx + 6, ly - 58), (28, 26, 26), 7)
+            return np.clip(img.astype(np.float32) * bright + rng.normal(0.0, 2.0, img.shape), 0, 255).astype(np.uint8)
+
+        head = CheckLidHead()
+        head.enroll("empty", [_make_popped_scene("empty", seed=1 + i) for i in range(4)], replace=True)
+        head.enroll("closed", [_make_popped_scene("closed", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=10 + i) for i in range(5)], replace=True)
+        info = head.enroll("open", [_make_popped_scene("open", dx=(i - 2) * 3, dy=(i % 3 - 1) * 3, seed=20 + i) for i in range(5)], replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.99, msg=f"popped lid cv_acc too low: {info}")
+
+        for br in (0.80, 1.0, 1.20):
+            for dx, dy in ((0, 0), (-8, 5), (8, -5)):
+                pe = head.predict(_make_popped_scene("empty", dx=dx, dy=dy, bright=br, seed=200))
+                self.assertFalse(pe.is_cup, msg=f"empty failed br={br} shift={(dx,dy)}: {pe}")
+                pc = head.predict(_make_popped_scene("closed", dx=dx, dy=dy, bright=br, seed=201))
+                self.assertTrue(pc.is_cup and pc.has_lid is True, msg=f"closed failed br={br} shift={(dx,dy)}: {pc}")
+                po = head.predict(_make_popped_scene("open", dx=dx, dy=dy, bright=br, seed=202))
+                self.assertTrue(po.is_cup and po.lid_removed, msg=f"popped-open failed br={br} shift={(dx,dy)}: {po}")
+
+        # 빈 구역 잔차가 낮아도 OOD 임계값이 과도하게 무너지지 않음(>= 0.18 하한 방어)
+        low_ood = CheckLidHead._calibrate_ood_thresh([0.05, 0.06, 0.07, 0.17, 0.18], [0.25, 0.18])
+        self.assertGreaterEqual(low_ood, 0.18)
+
+        # 극단 입력(완전 검정·완전 흰색·초소형 4x4)에서도 NaN/Inf·예외 없이 안전 판정
+        for name, bad_img in (
+            ("black", np.zeros((64, 64, 3), dtype=np.uint8)),
+            ("white", np.full((64, 64, 3), 255, dtype=np.uint8)),
+            ("tiny4x4", np.full((4, 4, 3), 120, dtype=np.uint8)),
+        ):
+            pr = head.predict(bad_img)
+            self.assertTrue(np.isfinite(pr.confidence), msg=f"non-finite conf on {name}: {pr}")
+            self.assertTrue(all(np.isfinite(v) for v in pr.probs.values()), msg=f"non-finite probs on {name}: {pr}")
+
+    def test_live_dual_http_servers_arm_check_lid_and_pause_on_arm_move(self) -> None:
+        """실제 2대 HTTP 패널(cam1 + arm_cam) 동시 구동: 독립 뱅크 저장·DualVisionClient HTTP 융합·arm_move 중 MOVING 게이트 검증."""
+        with tempfile.TemporaryDirectory() as td:
+            old_roi_dir = roi_mod.ROI_DIR
+            roi_mod.ROI_DIR = Path(td)
+            try:
+                p_c1 = Panel(
+                    cam_index=2,
+                    fake=True,
+                    width=320,
+                    height=240,
+                    bank=Path(td) / "cup_bank.npz",
+                    bg_free=True,
+                    role="cam1",
+                    lid_bank=Path(td) / "check_lid_bank.npz",
+                )
+                p_ac = Panel(
+                    cam_index=3,
+                    fake=True,
+                    width=320,
+                    height=240,
+                    bank=Path(td) / "arm_bank.npz",
+                    bg_free=True,
+                    role="arm_cam",
+                    pause_on_arm_move=True,
+                    lid_bank=Path(td) / "arm_check_lid_bank.npz",
+                )
+                # arm_state를 테스트 제어 가능하게 교체
+                moving_flag = {"moving": False}
+                p_ac.arm_state = lambda: {"moving": moving_flag["moving"], "step": "test"}  # type: ignore[method-assign]
+
+                t1 = threading.Thread(target=p_c1.loop, daemon=True)
+                t2 = threading.Thread(target=p_ac.loop, daemon=True)
+                t1.start()
+                t2.start()
+                s1 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(p_c1))
+                s2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(p_ac))
+                st1 = threading.Thread(target=s1.serve_forever, daemon=True)
+                st2 = threading.Thread(target=s2.serve_forever, daemon=True)
+                st1.start()
+                st2.start()
+                try:
+                    c1_cli = VisionClient(host="127.0.0.1", port=s1.server_address[1])
+                    ac_cli = VisionClient(host="127.0.0.1", port=s2.server_address[1])
+                    dv = DualVisionClient(c1_cli, ac_cli, max_arm_age_sec=1.0)
+                    time.sleep(0.25)
+
+                    # 양쪽 모두 HTTP로 보조 ROI 설정 및 독립 학습
+                    self.assertTrue(c1_cli.set_check_lid_roi((0.50, 0.15, 0.95, 0.85))["ok"])
+                    self.assertTrue(ac_cli.set_check_lid_roi((0.15, 0.10, 0.85, 0.90))["ok"])
+                    time.sleep(0.25)
+
+                    for port_i in (s1.server_address[1], s2.server_address[1]):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port_i}/enroll",
+                            data=json.dumps({"slot": "paper_cup_no_lid", "zone": "check_lid"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=5.0) as r:
+                            enr = json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(enr["ok"] and enr["zone"] == "check_lid")
+
+                    # 파일 격리 검증: 양쪽 lid 뱅크만 생성되고 주 뱅크는 미오염
+                    self.assertTrue((Path(td) / "check_lid_bank.npz").exists())
+                    self.assertTrue((Path(td) / "arm_check_lid_bank.npz").exists())
+                    self.assertFalse((Path(td) / "cup_bank.npz").exists())
+                    self.assertFalse((Path(td) / "arm_bank.npz").exists())
+
+                    time.sleep(0.45)
+                    # 양쪽 /cup 12키 계약 유지 + /state lid_roi 노출 + summary() dual_lid_check 활성 검증
+                    self.assertEqual(set(c1_cli.get_cup().keys()), EXPECTED_CUP_KEYS)
+                    self.assertEqual(set(ac_cli.get_cup().keys()), EXPECTED_CUP_KEYS)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{s2.server_address[1]}/state", timeout=5.0) as r:
+                        ac_state = json.loads(r.read().decode("utf-8"))
+                    self.assertIsNotNone(ac_state["lid_roi"])
+                    self.assertTrue(ac_state["check_lid"]["has_roi"])
+                    summ = dv.summary()
+                    self.assertTrue(summ["cam1"]["online"] and summ["arm_cam"]["online"])
+                    self.assertTrue(summ["dual_lid_check"]["dual_active"])
+
+                    # arm_cam이 팔 이동 중(pause_on_arm_move)일 때는 check_lid도 즉시 MOVING(stable=False)으로 차단 + 워커 스레드 무중단 검증
+                    moving_flag["moving"] = True
+                    time.sleep(0.30)
+                    self.assertTrue(t2.is_alive(), "arm_cam worker thread crashed during pause_on_arm_move!")
+                    ac_cl = ac_cli.get_check_lid()
+                    self.assertTrue(ac_cl["moving"])
+                    self.assertFalse(ac_cl["stable"])
+                    self.assertEqual(ac_cl["status"], "MOVING")
+                    # 이동 종료 후 정상 재개 확인 (정지 프레임 1~2틱 내 moving=False 복귀)
+                    moving_flag["moving"] = False
+                    resumed = False
+                    for _ in range(10):
+                        time.sleep(0.12)
+                        self.assertTrue(t2.is_alive())
+                        if not ac_cli.get_check_lid()["moving"]:
+                            resumed = True
+                            break
+                    self.assertTrue(resumed, "arm_cam check_lid did not resume after arm stopped moving!")
+                finally:
+                    p_c1.running = False
+                    p_ac.running = False
+                    s1.shutdown()
+                    s2.shutdown()
+                    s1.server_close()
+                    s2.server_close()
+                    t1.join(timeout=2.0)
+                    t2.join(timeout=2.0)
+            finally:
+                roi_mod.ROI_DIR = old_roi_dir
 
 
 if __name__ == "__main__":
