@@ -35,7 +35,7 @@ LID_ROI = LID_DIR / "check_lid_roi.json"
 ARM_LID_BANK = LID_DIR / "arm_check_lid_bank.npz"           # 암캠 우선 뚜껑 확인 뱅크 (#137)
 ARM_LID_ROI = LID_DIR / "arm_check_lid_roi.json"            # 암캠 우선 뚜껑 확인 구역 (#137)
 CUP_ROI_DEFAULT = Path(__file__).resolve().parent / "cam1_default" / "cup_roi.json"   # deploy_roi.py 가 채움 (#164)
-ARM_PRIMARY_GRACE_SEC = 1.5                                 # 암캠 활성 시 CAM 1 백업으로 넘기기 전 최대 대기 시간(초)
+ARM_PRIMARY_GRACE_SEC = 2.4                                 # 암캠 활성 시 CAM 1 백업으로 넘기기 전 최대 대기 시간(초, 300g 반동 안정 여유)
 
 SLOT_RE = re.compile(r"^(?:t_([0-9a-z]+)_(lid|nolid|cup)|not_cup_([0-9a-z]+))$")
 
@@ -389,14 +389,26 @@ class VisionLink:
         arm_lid_roi = None
         arm_cam_err = self.arm_error
         arm_live = None
+        arm_fps = 0.0
+        arm_frame = [self.width, self.height]
         if self.arm_panel is not None:
             with self.arm_panel._state_lock:
                 arm_lid_roi = list(self.arm_panel.lid_roi) if self.arm_panel.lid_roi is not None else None
                 alc = dict(self.arm_panel.check_lid)
                 alid_age = time.time() - self.arm_panel._lid_ts
                 arm_cam_err = self.arm_panel.cam_error or self.arm_error
-            arm_live = {"result": lid_result(alc) if arm_ok and alid_age < 1.5 and alc.get("stable") else "unknown",
-                        "confidence": alc.get("confidence", 0.0), "source": "arm_cam"}
+                arm_fps = round(getattr(self.arm_panel, "fps", 0.0), 1)
+            alast = getattr(self.arm_panel.cam, "last", None)
+            if alast is not None:
+                arm_frame = [int(alast.shape[1]), int(alast.shape[0])]
+            arm_live = {
+                "result": lid_result(alc) if arm_ok and alid_age < 1.5 and alc.get("stable") else "unknown",
+                "status": alc.get("status", "UNKNOWN"),
+                "confidence": alc.get("confidence", 0.0),
+                "moving": bool(alc.get("moving", False)),
+                "stable": bool(alc.get("stable", False)),
+                "source": "arm_cam",
+            }
         lid_ok, lid_why = self.lid_ready()
         lid_src = self.lid_source()
         # 화면 표시용 실시간 판정 (참고). 운전은 hook_clear 직후 lid_verdict 결과만 쓴다
@@ -411,7 +423,8 @@ class VisionLink:
                 "frame": frame, "roi": roi, "roi_source": self.roi_source,
                 "lid_roi": lid_roi, "lid_ready": lid_ok, "lid_why": lid_why, "lid_live": lid_live,
                 "lid_source": lid_src, "arm_camera": self.arm_camera, "arm_cam_ok": arm_ok,
-                "arm_cam_error": arm_cam_err or ("" if arm_ok else arm_why), "arm_lid_roi": arm_lid_roi}
+                "arm_cam_error": arm_cam_err or ("" if arm_ok else arm_why), "arm_lid_roi": arm_lid_roi,
+                "arm_fps": arm_fps, "arm_frame": arm_frame, "arm_live": arm_live}
 
     # ── 뚜껑 확인 (hook_clear 직후에만, #134 · #137 암캠 우선 + CAM 1 백업) ──
     @staticmethod

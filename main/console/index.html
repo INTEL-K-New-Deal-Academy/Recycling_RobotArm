@@ -121,6 +121,8 @@ h1,h2,h3,p{margin:0}
 .bbox.wait{border-style:dashed}
 .cam-badge{position:absolute;top:12px;left:12px;display:flex;gap:6px}
 .cam-badge .pill{background:rgba(255,255,255,.92)}
+.cam-nav{position:absolute;top:50%;right:10px;transform:translateY(-50%);width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,.35);background:rgba(22,24,29,.62);color:#fff;font-size:20px;font-weight:700;line-height:1;display:grid;place-items:center;cursor:pointer;z-index:8;backdrop-filter:blur(4px);transition:background .15s,transform .15s}
+.cam-nav:hover{background:rgba(22,24,29,.88);transform:translateY(-50%) scale(1.06)}
 .cam-foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12.5px;color:var(--ink2);gap:10px;flex-wrap:wrap}
 select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;background:#fff;font:inherit}
 
@@ -345,10 +347,11 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
       <div class="col">
         <!-- 카메라 -->
         <section class="card" id="camCard">
-          <div class="card-h"><h2>실시간 카메라 <span class="tag">CAM 1 · 벨트</span></h2><span class="pill" id="fpsPill"><span class="dot"></span>연결 중</span></div>
+          <div class="card-h"><h2>실시간 카메라 <span class="tag" id="camTag">CAM 1 · 벨트</span></h2><span class="pill" id="fpsPill"><span class="dot"></span>연결 중</span></div>
           <div class="card-b">
             <div class="cam">
               <img id="stream" alt="벨트 카메라 실시간 화면">
+              <button type="button" class="cam-nav" id="camSwapBtn" title="CAM 1 ↔ 암캠 화면 전환">›</button>
               <div class="roi hidden" id="roiBox"><span>판별 구역</span></div>
               <div class="roi lid hidden" id="lidBox"><span id="lidTxt">뚜껑 확인 구역</span></div>
               <div class="bbox hidden" id="bbox"><span id="bboxTxt"></span></div>
@@ -498,7 +501,17 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtT = t => new Date(t * 1000).toLocaleTimeString("ko-KR", {hour12: false});
-let S = null, tab = "target", openId = null, dLid = true, pollTimer = null;
+let S = null, tab = "target", openId = null, dLid = true, pollTimer = null, camView = "cam1";
+function setCamView(next) {
+  const target = (next === "arm") ? "arm" : "cam1";
+  if (camView === target) return;
+  camView = target;
+  const img = $("#stream");
+  if (img && img.src) img.src = (camView === "arm" ? "/api/arm-stream" : "/api/stream") + "?t=" + Date.now();
+  const btn = $("#camSwapBtn");
+  if (btn) { btn.textContent = camView === "arm" ? "‹" : "›"; btn.title = camView === "arm" ? "CAM 1 · 벨트 화면으로" : "암캠 · 뚜껑 확인 화면으로"; }
+  if (S) render();
+}
 
 function toast(msg, err) {
   const el = document.createElement("div");
@@ -589,12 +602,32 @@ function render() {
   $("#s3").textContent = running ? "운전 중" : "운전 시작";
   $("#s4").textContent = running ? "끝나면 정지를 누르세요" : "작업이 끝나면 정지";
 
-  // 카메라
-  $("#camEmpty").classList.toggle("hidden", camOk);
-  $("#camEmpty").textContent = !v.ok ? (v.error || "카메라를 시작하지 못했습니다") : (v.cam_error || "");
-  $("#fpsPill").innerHTML = camOk ? `<span class="dot ok live"></span>${v.fps} fps${v.fake ? " · 가상" : ""}` : `<span class="dot bad"></span>연결 안 됨`;
+  // 카메라 (CAM 1 · 벨트 ↔ 암캠 · 뚜껑 확인 전환 지원)
+  const isArmView = camView === "arm";
+  const armViewOk = !!(v.ok && v.arm_camera !== null && v.arm_camera !== undefined && !v.arm_cam_error);
+  const viewOk = isArmView ? armViewOk : camOk;
+  const tagEl = $("#camTag");
+  if (tagEl) tagEl.textContent = isArmView ? `암캠 · 뚜껑 확인${v.arm_camera != null ? " (#" + v.arm_camera + ")" : ""}` : "CAM 1 · 벨트";
+  $("#camEmpty").classList.toggle("hidden", viewOk);
+  $("#camEmpty").textContent = isArmView
+    ? (v.arm_camera == null ? "암캠이 꺼져 있습니다 (아래 '암캠' 번호를 선택하세요)" : (v.arm_cam_error || "암캠 화면을 기다리는 중"))
+    : (!v.ok ? (v.error || "카메라를 시작하지 못했습니다") : (v.cam_error || ""));
+  $("#fpsPill").innerHTML = viewOk
+    ? `<span class="dot ok live"></span>${isArmView ? (v.arm_fps ?? 0) : v.fps} fps${v.fake ? " · 가상" : ""}`
+    : `<span class="dot bad"></span>연결 안 됨`;
   const rec = $("#recog");
-  if (v.ok) {
+  if (v.ok && isArmView) {
+    const al = v.arm_live || {};
+    const ares = al.result || "unknown";
+    const statusTxt = al.moving ? "움직임 대기 (MOVING)" : ares !== "unknown" ? `암캠 실시간: ${LID_KO[ares] || ares}` : "암캠 확인 중";
+    rec.className = "recog " + (ares === "open" ? "target" : ares === "closed" || ares === "no_cup" ? "other" : "");
+    rec.querySelector("use").setAttribute("href", "#i-cup");
+    $("#recLabel").textContent = statusTxt;
+    $("#recSub").textContent = !armViewOk ? "암캠 미연결 (CAM 1 백업 사용 중)"
+      : al.moving ? "로봇팔 흔들림 안정화 대기 중 (300g 반동 유예 2.4초)"
+      : `${al.stable ? "안정 확정" : "3회 연속 확인 중"} · 상태: ${al.status || "-"} · 우선권: ${v.lid_source === "arm_cam" ? "암캠 우선" : "CAM 1 백업"}`;
+    $("#recConf").textContent = al.confidence && ares !== "unknown" ? Math.round(al.confidence * 100) + "%" : "-";
+  } else if (v.ok) {
     const c = v.cup || {};
     rec.className = "recog " + (v.kind === "target" ? "target" : v.kind === "other" ? "other" : "");
     rec.querySelector("use").setAttribute("href", v.kind === "other" ? "#i-trash" : "#i-cup");
@@ -605,7 +638,12 @@ function render() {
       : !targets.length || reg.applied_rev < 0 ? "1단계에서 타겟 컵을 등록하면 인식을 시작합니다" : "판별 중입니다";
     $("#recConf").textContent = c.confidence && (v.kind === "target" || v.kind === "other") ? Math.round(c.confidence * 100) + "%" : "-";
   }
-  drawBox(v);
+  if (isArmView) {
+    $("#roiBox").classList.add("hidden");
+    $("#bbox").classList.add("hidden");
+  } else {
+    drawBox(v);
+  }
   drawLid(v, run);
   $$("[data-roi-for]").forEach(el => placeRoi(document.getElementById(el.dataset.roiFor), el, v));
   const sel = $("#camSel");
@@ -714,11 +752,14 @@ function drawBox(v) {
 const LID_KO = {open: "열림", closed: "닫힘", no_cup: "컵 안 보임", unknown: "판정 못 함"};
 function drawLid(v, run) {
   const box = $("#lidBox"), img = $("#stream"), L = run.lid, pct = c => c ? ` ${Math.round(c * 100)}%` : "";
-  const show = !!(v.ok && v.lid_roi && img.naturalWidth);
+  const isArmView = camView === "arm";
+  const roiUse = isArmView ? v.arm_lid_roi : v.lid_roi;
+  const frameUse = isArmView ? v.arm_frame : v.frame;
+  const show = !!(v.ok && roiUse && img.naturalWidth);
   if (show) {
-    const [fw, fh] = (v.frame && v.frame[0]) ? v.frame : [img.naturalWidth, img.naturalHeight];
+    const [fw, fh] = (frameUse && frameUse[0]) ? frameUse : [img.naturalWidth, img.naturalHeight];
     const cw = img.clientWidth, ch = img.clientHeight, s = Math.min(cw / fw, ch / fh);
-    const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2, [r0, r1, r2, r3] = v.lid_roi;
+    const ox = (cw - fw * s) / 2, oy = (ch - fh * s) / 2, [r0, r1, r2, r3] = roiUse;
     Object.assign(box.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
   }
   // 구역이 좁아 이름표가 다 안 들어가면(휴대폰) 짧게 쓴다 (#143). 긴 글은 title 로 보여 줌
@@ -775,6 +816,7 @@ $$("[data-inject]").forEach(b => b.onclick = () => act("/api/run/inject", {what:
 /* 판별 구역 드래그 */
 let roiMode = false;
 $("#roiBtn").onclick = () => {
+  if (!roiMode && camView !== "cam1") setCamView("cam1");
   roiMode = !roiMode; const cam = $("#camCard .cam");
   cam.classList.toggle("drawing", roiMode); $("#roiBtn").textContent = roiMode ? "취소" : "판별 구역 지정";
   if (roiMode) toast("컵이 멈추는 자리를 넉넉히 감싸도록 드래그하세요");
@@ -794,7 +836,8 @@ $("#roiBtn").onclick = () => {
   });
 })();
 $("#camSel").onchange = e => act("/api/camera", {index: +e.target.value}).catch(() => {});
-if ($("#armCamSel")) $("#armCamSel").onchange = e => act("/api/arm-camera", {index: +e.target.value}).catch(() => {});
+if ($("#armCamSel")) $("#armCamSel").onchange = e => act("/api/arm-camera", {index: +e.target.value}).then(() => { if (camView === "arm") { const img = $("#stream"); if (img) img.src = "/api/arm-stream?t=" + Date.now(); } }).catch(() => {});
+if ($("#camSwapBtn")) $("#camSwapBtn").onclick = () => setCamView(camView === "cam1" ? "arm" : "cam1");
 document.addEventListener("keydown", e => { if (e.key === "Escape") { if ($("#tour").classList.contains("on")) endTour(true); else if (openId) closeDrawer(); else { closeModal("#wiz"); closeModal("#confirm"); } } });
 
 /* ───────── 등록 목록 ───────── */
