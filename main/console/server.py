@@ -57,11 +57,19 @@ class Console:
         self.log: deque = deque(maxlen=120)
         self.store = Store(DATA_DIR)
         cfg = self._vision_cfg()
+        arm_cfg = self._arm_vision_cfg()
         cam = args.camera if args.camera is not None else int(cfg.get("camera", 2))
+        arm_cam_arg = getattr(args, "arm_camera", None)
+        arm_cam = arm_cam_arg if arm_cam_arg is not None else int(arm_cfg.get("camera", 3))
+        if arm_cam < 0:
+            arm_cam = None
         self.vision = VisionLink(cam, args.fake or args.cam == "fake", int(cfg.get("width", 640)),
-                                 int(cfg.get("height", 480)), BANK_FILE, fps=int(cfg.get("fps", 15)))
+                                 int(cfg.get("height", 480)), BANK_FILE, fps=int(cfg.get("fps", 15)),
+                                 arm_camera=arm_cam)
         if self.vision.error:
             self.note(self.vision.error)
+        if getattr(self.vision, "arm_error", ""):
+            self.note(self.vision.arm_error)
         reg = self.store.snapshot()
         if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
             self.vision.clear()          # 남아 있던 기억 파일이 지운 대상을 알아보지 않게
@@ -76,13 +84,24 @@ class Console:
         self.last_apply: dict | None = None
         self._stop = threading.Event()
         threading.Thread(target=self._poll_pi, daemon=True).start()
-        self.note(f"콘솔 시작 (카메라 {'가상' if self.vision.fake else cam}, 팔 시험 패널 {getattr(self.pi, 'base', '?')})")
+        lid_src = self.vision.lid_source() if self.vision.ok else "none"
+        arm_txt = "끔" if self.vision.arm_camera is None else f"#{self.vision.arm_camera}"
+        src_txt = {"arm_cam": "암캠 우선 · CAM 1 백업", "cam1": "CAM 1 백업", "none": "꺼짐"}.get(lid_src, lid_src)
+        self.note(f"콘솔 시작 (CAM 1={'가상' if self.vision.fake else cam}, 암캠={arm_txt}, 뚜껑 확인={src_txt}, 팔 시험 패널 {getattr(self.pi, 'base', '?')})")
 
     @staticmethod
     def _vision_cfg() -> dict:
         try:
             from vision.vision_client import load_runtime_config
             return dict(load_runtime_config().get("cam1") or {})
+        except Exception:  # noqa: BLE001 — 설정을 못 읽어도 기본값으로 켠다
+            return {}
+
+    @staticmethod
+    def _arm_vision_cfg() -> dict:
+        try:
+            from vision.vision_client import load_runtime_config
+            return dict(load_runtime_config().get("arm_cam") or {})
         except Exception:  # noqa: BLE001 — 설정을 못 읽어도 기본값으로 켠다
             return {}
 
@@ -264,6 +283,15 @@ class Console:
             self.vision.switch_camera(int(body.get("index", 0)))
             self.note(f"카메라 {body.get('index')}번으로 바꿈")
             return {"msg": "카메라를 바꿨습니다"}
+        if path == "/api/arm-camera":
+            idx = int(body.get("index", -1))
+            res = self.vision.switch_arm_camera(idx)
+            if idx < 0:
+                self.note("암캠 끔 (뚜껑 확인: CAM 1 백업 사용)")
+                return {"msg": "암캠을 껐습니다 (CAM 1 백업 사용)"}
+            ok_txt = "연결됨 — 암캠 우선" if res.get("arm_ok") else "연결 대기 — CAM 1 백업"
+            self.note(f"암캠 {idx}번으로 바꿈 ({ok_txt})")
+            return {"msg": f"암캠 #{idx} ({ok_txt})"}
         raise LookupError("없는 주소")
 
     def shutdown(self) -> None:
@@ -330,7 +358,9 @@ def make_handler(con: Console):
             if path == "/api/state":
                 return self._json(200, con.state())
             if path == "/api/stream":
-                return self._stream()
+                return self._stream(arm=False)
+            if path == "/api/arm-stream":
+                return self._stream(arm=True)
             m = re.fullmatch(r"/api/img/([0-9a-z]+)/([0-9a-f]+\.jpg)", path)
             if m:
                 try:
@@ -340,7 +370,7 @@ def make_handler(con: Console):
                 return self._send(200, data, "image/jpeg", {"Cache-Control": "max-age=86400"})
             return self._json(404, {"ok": False, "msg": "없는 주소"})
 
-        def _stream(self):
+        def _stream(self, arm: bool = False):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
@@ -349,7 +379,7 @@ def make_handler(con: Console):
             try:
                 while not con._stop.is_set():
                     # 카메라 전체 화면을 보내고, 판별 구역·박스·이름은 화면(index.html)이 그린다
-                    got = con.vision.full_jpeg()
+                    got = con.vision.arm_jpeg() if arm else con.vision.full_jpeg()
                     if got and got[0] != sent:          # 새 프레임만 보낸다
                         sent, jpg = got
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
@@ -395,6 +425,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fake", action="store_true", help="카메라·Pi 모두 가상")
     ap.add_argument("--cam", default="real", choices=["real", "fake"], help="CAM 1 만 가상으로")
     ap.add_argument("--camera", type=int, default=None, help="CAM 1 카메라 번호 (기본 vision/config.yaml)")
+    ap.add_argument("--arm-camera", type=int, default=None, help="암캠 카메라 번호 (기본 vision/config.yaml, -1=암캠 끄기)")
     ap.add_argument("--arm", "--pi", default="", help="팔 시험 패널 주소 host[:port] 또는 fake (기본 interfaces 주소 :8001)")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 와이파이의 다른 기기에서도 열기")
     ap.add_argument("--port", type=int, default=HTTP_PORT)
