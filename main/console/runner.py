@@ -57,6 +57,7 @@ class Runner:
         self.last_seq = None
         self.belt = False
         self.belt_delay = BELT_DELAY_DEFAULT   # 팔 시험 패널 자동 실행 delay (시작·컵 처리 때 받은 상태에서 갱신)
+        self._watch_stops = 0                  # 팔 시험 패널이 연락이 끊겨 벨트를 스스로 끈 횟수 (#165), 마지막으로 본 값
 
     # ── 화면에 보낼 상태 ─────────────────────────────────────────────────
     def snapshot(self) -> dict:
@@ -93,6 +94,7 @@ class Runner:
             raise RuntimeError("팔 시험 패널에 아직 티칭하지 않은 자세가 있습니다: " + ", ".join(st["teach"]["missing"]))
         self.phases = [STEP_KO.get(s, s) for s in st["steps"]] + ["마무리"]
         self._update_belt_delay(st)
+        self._watch_stops = int((st.get("belt_watch") or {}).get("stops") or 0)
         self._stop.clear()
         self.last_seq = None
         self._set(mode="running", phase="arm", step=0, total=1, step_label="대기 자세로", arm_phase="준비",
@@ -208,6 +210,22 @@ class Runner:
         except (TypeError, ValueError):
             self.belt_delay = BELT_DELAY_DEFAULT
 
+    def _check_belt_watch(self) -> None:
+        """연락이 끊긴 사이 팔 시험 패널이 벨트를 스스로 껐으면(#165) 멈추고 알린다.
+        콘솔은 벨트가 돈다고 믿고 컵을 기다리는데 벨트는 서 있으면, 운전이 아무 말 없이 멈춰 버리기 때문이다"""
+        try:
+            w = self.arm.belt_watch()
+        except AttributeError:
+            return
+        stops = int(w.get("stops") or 0)
+        if stops < self._watch_stops:          # 팔 시험 패널을 다시 켜서 횟수가 처음부터 다시 셈
+            self._watch_stops = stops
+        if stops > self._watch_stops:
+            self._watch_stops = stops
+            if self.belt:
+                msg = (w.get("last") or {}).get("msg") or "팔 시험 패널이 벨트를 스스로 껐습니다"
+                raise RuntimeError(f"{msg}. 와이파이·Pi 연결을 확인한 뒤 다시 시작해 주세요")
+
     def _stop_belt_for_cup(self, ev: dict) -> None:
         """새 컵: 벨트가 돌고 있으면 팔 시험 패널과 같은 시간만큼 더 돌린 뒤 끈다"""
         if self.belt:
@@ -237,6 +255,7 @@ class Runner:
                 elif ev and ev["kind"] == "other":
                     self._count_other(ev)
                     self._belt(True, "기타 쓰레기 통과")
+                self._check_belt_watch()
                 self._wait(WAIT_POLL_SEC)
         except Stopped:
             pass
