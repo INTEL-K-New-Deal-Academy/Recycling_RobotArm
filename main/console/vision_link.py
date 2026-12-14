@@ -11,6 +11,9 @@
 - 뚜껑 확인(CAM 1 보조 구역, #134): 개발자가 캠 패널에서 학습해 저장소에 올린 main/console/lid_default/
   (deploy_lid.py 로 복사)의 학습 파일·구역을 쓴다. 사용자가 콘솔에서 바꾸지 않는다.
   판정은 운전 코드가 hook_clear 직후에 lid_verdict() 로 한 번만 묻는다. 그 전에 나온 판정은 쓰지 않는다.
+- 컵 판별 구역 기본값(#164): 현장 구역 파일(robot_state/roi_cam<N>.json)이 없으면 저장소의
+  main/console/cam1_default/cup_roi.json(deploy_roi.py 로 복사)을 쓴다. 카메라 번호와 상관없이 같은 값을 쓰고,
+  파일에 저장하지 않는다. 현장에서 「판별 구역 지정」을 하면 그 값(파일)이 우선한다.
 
 비전 내부 속성(_recent_rgb, _clf_lock, voter, lid_roi, lid_voter, _lid_ts)을 읽으므로
 vision/cam_panel.py 가 바뀌면 같이 확인한다.
@@ -27,6 +30,7 @@ from pathlib import Path
 LID_DIR = Path(__file__).resolve().parent / "lid_default"   # deploy_lid.py 가 채우는 저장소 폴더
 LID_BANK = LID_DIR / "check_lid_bank.npz"
 LID_ROI = LID_DIR / "check_lid_roi.json"
+CUP_ROI_DEFAULT = Path(__file__).resolve().parent / "cam1_default" / "cup_roi.json"   # deploy_roi.py 가 채움 (#164)
 
 SLOT_RE = re.compile(r"^(?:t_([0-9a-z]+)_(lid|nolid|cup)|not_cup_([0-9a-z]+))$")
 
@@ -93,6 +97,8 @@ class VisionLink:
         self.panel = None
         self.camera = camera
         self.fake = fake
+        self.roi_source = "none"      # 판별 구역이 어디서 왔는지: "site"(현장 파일) | "default"(저장소) | "none"(화면 전체)
+        self._roi_cleared = False     # 사용자가 이번 실행에서 구역을 풀었으면 기본값을 다시 넣지 않는다
         try:
             import cv2  # noqa: F401 — 비전에 필요한 패키지가 있는지 먼저 본다
             from vision.cam_panel import Panel
@@ -109,6 +115,7 @@ class VisionLink:
             return
         self._tap()
         self._apply_lid_roi()
+        self._apply_default_roi()
         threading.Thread(target=self.panel.loop, daemon=True).start()
 
     def _tap(self) -> None:
@@ -137,6 +144,44 @@ class VisionLink:
             p.lid_voter.reset()
             p._prev_lid_small = None
             p._recent_lid_rgb.clear()
+
+    @staticmethod
+    def _load_default_roi():
+        try:
+            roi = json.loads(CUP_ROI_DEFAULT.read_text(encoding="utf-8")).get("roi")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return roi if isinstance(roi, list) and len(roi) == 4 else None
+
+    def _apply_default_roi(self) -> None:
+        """현장 구역 파일이 없으면 저장소 기본 구역을 비전에 넣는다 (#164). 파일에는 저장하지 않는다.
+        가상 카메라는 비전이 구역을 쓰지 않으므로 건너뛴다. 카메라를 바꾼 뒤에도 다시 본다"""
+        p = self.panel
+        if p is None:
+            return
+        with p._state_lock:
+            has_site = p.roi is not None
+        if has_site:
+            self.roi_source = "site"
+            return
+        self.roi_source = "none"
+        if self.fake or self._roi_cleared:
+            return
+        roi = self._load_default_roi()
+        if roi is None:
+            return
+        from vision.roi import normalize
+        try:
+            roi = normalize(roi)
+        except (TypeError, ValueError):
+            return
+        with p._state_lock:
+            p.roi = roi
+            p.bg_gen += 1
+            p.want_bg = not p.bg_free
+            p._invalidate_cup_locked(clear_active=True)
+            p.roi_note = "기본 판별 구역 (저장소 값, 현장에서 다시 지정하면 그 값을 씁니다)"
+        self.roi_source = "default"
 
     @property
     def ok(self) -> bool:
@@ -190,7 +235,10 @@ class VisionLink:
         """판별 구역 [x0, y0, x1, y1] (0~1) 저장. None 이면 화면 전체. 비전이 카메라 번호별 파일에 저장한다"""
         if self.panel is None:
             raise RuntimeError(self.error or "비전이 꺼져 있습니다")
-        return self.panel.set_roi(roi)
+        res = self.panel.set_roi(roi)
+        self._roi_cleared = roi is None
+        self.roi_source = "none" if roi is None else "site"
+        return res
 
     def switch_camera(self, index: int) -> dict:
         if self.panel is None:
@@ -201,6 +249,7 @@ class VisionLink:
         self.camera = int(index)
         self._tap()
         self._apply_lid_roi()
+        self._apply_default_roi()
         return res
 
     # ── 판별 결과 ────────────────────────────────────────────────────────
@@ -243,7 +292,7 @@ class VisionLink:
         return {"ok": True, "cup": cup, "label": label, "kind": kind, "target_id": tid if t else None,
                 "has_lid": cup.get("has_lid") if lid is None else lid,
                 "fps": fps, "cam_error": cam_error, "camera": self.camera, "fake": self.fake,
-                "frame": frame, "roi": roi,
+                "frame": frame, "roi": roi, "roi_source": self.roi_source,
                 "lid_roi": lid_roi, "lid_ready": lid_ok, "lid_why": lid_why, "lid_live": lid_live}
 
     # ── 뚜껑 확인 (hook_clear 직후에만, #134) ─────────────────────────────
