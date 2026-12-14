@@ -675,19 +675,21 @@ class CheckLidHead:
     def _calibrate_ood_thresh(cup_resids: Sequence[float], emp_resids: Sequence[float]) -> float:
         """오라벨 1장에 무너지지 않는 강건 분위수(p90 컵 / p20 빈 구역)로 OOD 임계값을 자동 보정한다.
 
-        - 실제 컵이 미세 이동·조명 변화로 `컵 안 보임(no_cup)` 오정지되지 않도록
-          임계값을 빈 구역 쪽(0.35:0.65)으로 여유 있게 두고, 최소 하한선(>=0.18)을 보장한다.
+        - 실제 컵이 미세 이동·조명 변화·팔 진입 후 각도 변동으로 `컵 안 보임(no_cup)` 오정지되지 않도록
+          학습/LOO 컵 잔차 상위 90%(r_cup_hi) 대비 충분한 안전 하한선(`min_safe_cup`)을 보장한다.
+        - 빈 구역 샘플에 팔·배경이 섞여 잔차가 컵과 겹칠 때는 임계값을 0.16대로 깎아내리지 않고
+          안전 하한선을 유지한다.
         """
         r_cup_hi = float(np.percentile(cup_resids, 90)) if cup_resids else 0.12
+        min_safe_cup = float(np.clip(max(0.22, r_cup_hi + 0.08), 0.22, 0.42))
         if emp_resids:
             r_emp_lo = float(np.percentile(emp_resids, 20))
-            if r_emp_lo > r_cup_hi + 0.05:
+            if r_emp_lo > min_safe_cup + 0.03:
                 tau = 0.35 * r_cup_hi + 0.65 * r_emp_lo
-                floor_v = min(max(0.18, r_cup_hi + 0.07), max(0.16, r_emp_lo - 0.015))
-                return float(np.clip(tau, floor_v, 0.55))
-            # 빈 구역과 컵의 1단계 PCA 잔차가 충분히 분리되지 않을 때는 과도한 저하(0.13 등)를 막는다.
-            return float(np.clip(max(0.18, r_cup_hi + 0.10), 0.18, 0.45))
-        return float(np.clip(max(0.18, r_cup_hi + 0.12), 0.18, 0.45))
+                return float(np.clip(tau, min_safe_cup, 0.55))
+            # 빈 구역과 컵의 1단계 PCA 잔차가 충분히 분리되지 않을 때는 과도한 저하(0.16 등)를 막는다.
+            return float(np.clip(max(0.25, r_cup_hi + 0.09), 0.25, 0.45))
+        return float(np.clip(max(0.20, r_cup_hi + 0.06), 0.20, 0.40))
 
     def _refit(self) -> None:
         t0 = time.perf_counter()
@@ -727,6 +729,16 @@ class CheckLidHead:
                 for grp in self.raw_man_samples[c]:
                     d = grp[0] - self.mu_man
                     cup_resids.append(float(np.linalg.norm(d - (d @ self.Uk) @ self.Uk.T)))
+        # 인샘플(in-sample) 잔차 과소추정을 막기 위해 샘플이 4장 이상이면 LOO(1장 제외) 컵 잔차도 반영한다.
+        if len(all_cup_man) >= 4:
+            loo_resids: List[float] = []
+            for idx_g, grp_g in enumerate(all_cup_man):
+                tr_g = [g for j_g, g in enumerate(all_cup_man) if j_g != idx_g]
+                mu_l, Uk_l = self._fit_where_subspace(tr_g)
+                d_l = grp_g[0] - mu_l
+                loo_resids.append(float(np.linalg.norm(d_l - (d_l @ Uk_l) @ Uk_l.T)))
+            if loo_resids:
+                cup_resids = loo_resids
         self.cup_resid_med = float(np.median(cup_resids)) if cup_resids else 0.05
 
         if len(self.raw_maps.get("empty", [])) > 0:
@@ -958,12 +970,12 @@ class CheckLidHead:
         bw, bh = self.win_wh
         best_resid, (u0, v0, _, _), _ = self._scan_where(e_map, bw, bh, self.mu_man, self.Uk)
 
-        # 빈 구역이 등록돼 있고 잔차가 경계 영역(ood ~ ood+0.12)일 때,
-        # 전역 망막 유사도가 빈 구역보다 컵에 명확히 가까우면(+0.010 이상) 거짓 `컵 안 보임` 오정지를 구제한다.
+        # 빈 구역이 등록돼 있고 잔차가 경계 영역(ood ~ ood+0.06)일 때,
+        # 전역 망막 유사도가 빈 구역보다 컵에 명확히 가까우면(+0.015 이상) 거짓 `컵 안 보임` 오정지를 구제한다.
         is_ood_empty = best_resid >= self.ood_resid_thresh
         if (
             is_ood_empty
-            and best_resid < self.ood_resid_thresh + 0.12
+            and best_resid < self.ood_resid_thresh + 0.06
             and len(self.full_bases.get("empty", [])) > 0
         ):
             cup_bases = [b for c in self.cup_classes for b in self.full_bases.get(c, [])]
@@ -971,7 +983,7 @@ class CheckLidHead:
                 q_full = pool_vbands(e_map, CHECK_LID_N_BANDS)
                 sim_emp = float((np.stack(self.full_bases["empty"], axis=0) @ q_full).max())
                 sim_cup = float((np.stack(cup_bases, axis=0) @ q_full).max())
-                if sim_cup >= sim_emp + 0.010:
+                if sim_cup >= sim_emp + 0.015:
                     is_ood_empty = False
 
         if is_ood_empty:
@@ -1156,5 +1168,7 @@ class CheckLidHead:
 
         self._refit()
         if saved_ood is not None:
-            self.ood_resid_thresh = saved_ood
+            # 구버전 뱅크에 0.16 등 비정상적으로 낮은 OOD 임계값이 박혀 있어도
+            # 재보정된 안전 하한선 아래로 떨어지지 않도록 보호한다.
+            self.ood_resid_thresh = max(float(saved_ood), float(self.ood_resid_thresh))
         return self.is_ready
