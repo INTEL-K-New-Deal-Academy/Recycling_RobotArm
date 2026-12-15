@@ -26,7 +26,7 @@ def read_env(path: Path) -> dict:
     for line in path.read_text(encoding="utf-8").splitlines():
         if "=" in line and not line.lstrip().startswith("#"):
             k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
+            out[k.strip()] = v.strip().strip("'\"")
     return out
 
 

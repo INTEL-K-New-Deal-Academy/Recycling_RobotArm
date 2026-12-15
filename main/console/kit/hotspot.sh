@@ -28,10 +28,10 @@ load_env() {
 	if [ ! -f "$ENVF" ]; then
 		local serial ssid psk
 		serial=$(tr -d '\0' </proc/device-tree/serial-number 2>/dev/null | tail -c 4 || true)
-		ssid="CGB-${serial:-$(tr -dc 'a-f0-9' </dev/urandom | head -c 4)}"
+		ssid="CGB 콘솔 - No. ${serial:-$(tr -dc '0-9' </dev/urandom | head -c 4)}"   # 휴대폰 알림·창 맨 위에 그대로 보인다
 		psk=$(tr -dc 'abcdefghjkmnpqrstuvwxyz23456789' </dev/urandom | head -c 10 || true)
 		mkdir -p "$(dirname "$ENVF")"
-		printf 'SSID=%s\nPSK=%s\n' "$ssid" "$psk" >"$ENVF"
+		printf "SSID='%s'\nPSK='%s'\n" "$ssid" "$psk" >"$ENVF"
 		chown "$OWNER": "$ENVF"; chmod 600 "$ENVF"
 		echo "새 핫스팟 이름·비밀번호를 만들었습니다: $ENVF"
 	fi
