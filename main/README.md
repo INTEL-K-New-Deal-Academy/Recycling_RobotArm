@@ -55,6 +55,33 @@
 - 옵션: `--cam fake` (카메라만 가상), `--arm fake` (팔·벨트만 가상) 또는 `--arm 192.168.0.114:8001`, `--camera 2`, `--host 0.0.0.0` (같은 와이파이의 다른 기기에서 열기), `--port`
 - 끝내기: 화면의 「안전하게 끄기」(벨트 끄기 → 대기 자세 → 토크 끄기) 뒤 Ctrl+C. Ctrl+C만 누르면 벨트 끄기 → 팔 그 자리에서 멈춤입니다. 팔을 놓는 것은 팔 시험 패널의 「팔 놓기」로 합니다 (팀 패널은 켜지지 않음, #127).
 
+### Pi 한 대 + 휴대폰 (핫스팟 키트 모드, #177)
+
+노트북 없이 Pi 가 콘솔을 띄우고, Pi 가 연 Wi-Fi(핫스팟)에 휴대폰이 붙으면 콘솔이 **자동으로** 뜹니다. 영화관 Wi-Fi 는 쓰지 않습니다 (처음 연결할 방법이 없고, 주소가 매장마다 다르며, 기기끼리 막아 둔 Wi-Fi 가 많기 때문, #142).
+
+| 단계 | 하는 일 |
+|---|---|
+| Pi 켜기 | 팔 시험 패널(`arm-ui`)과 콘솔(`cgb-console`)이 저절로 켜지고, 핫스팟(`CGB-xxxx`, Pi 주소 `10.42.0.1`)이 열립니다 |
+| QR 찍기 | 휴대폰이 핫스팟에 붙습니다. 휴대폰이 인터넷 확인 요청을 보내면 Pi 가 콘솔로 돌려보내서 **"네트워크 로그인" 창으로 콘솔이 뜹니다** (아이폰은 바로, 안드로이드는 알림을 누르면) |
+| 다 쓰면 | 화면의 「연결 끝내기」를 누르거나, 화면을 닫거나 끄면 30초 뒤 그 휴대폰만 핫스팟에서 빠집니다 (2분 동안 다시 못 붙음). 휴대폰은 원래 Wi-Fi·데이터로 돌아갑니다. Pi 핫스팟은 계속 켜져 있습니다 |
+
+설치 (Pi 에서 한 번, `main/console/kit/`):
+
+```bash
+cd ~/Recycling_RobotArm
+sudo main/console/kit/hotspot.sh install   # 핫스팟 설정·DNS·80포트·내보내기 도구·콘솔 자동 실행 (Wi-Fi 는 아직 그대로)
+sudo main/console/kit/hotspot.sh on 10     # 시험: 핫스팟 켜기, 10분 뒤 원래 Wi-Fi 로 저절로 돌아감
+sudo main/console/kit/hotspot.sh off       # 핫스팟 끄고 원래 Wi-Fi 로
+sudo main/console/kit/hotspot.sh boot-on   # 키트 모드: Pi 를 켜면 핫스팟으로 시작 (boot-off 로 되돌림)
+main/console/kit/hotspot.sh status         # 지금 Wi-Fi·서비스·붙은 기기
+```
+
+- **핫스팟을 켜면 Pi 의 원래 Wi-Fi(교육장)가 끊깁니다.** Wi-Fi 칩이 하나뿐이라 SSH·VS Code·노트북 콘솔 접속도 끊깁니다. 노트북을 핫스팟에 붙이면 `ssh intel@10.42.0.1` 로 들어갈 수 있습니다 (그동안 노트북은 인터넷이 안 됩니다).
+- 핫스팟 이름·비밀번호는 `robot_state/hotspot.env`, 콘솔 현장 옵션(카메라 번호 등)은 `robot_state/console.env` 에 있습니다. 둘 다 Git 에 올리지 않습니다.
+- 스티커 QR: `python main/console/kit/make_label.py robot_state/hotspot.env` (segno 필요) → `robot_state/kit_label.html`. 비밀번호가 들어 있으니 Git 에 올리지 않습니다.
+- 콘솔 옵션 `--portal 10.42.0.1`(서비스가 `CONSOLE_PORTAL` 로 켬)이 이 모드를 켭니다. 핫스팟이 아닌 Wi-Fi 에서는 IP 로 들어오는 접속을 그대로 두므로 노트북에서 `http://<Pi 주소>:8080` 으로 여는 것은 예전과 같습니다.
+- 콘솔 서비스와 손으로 켠 콘솔은 같은 8080 포트·카메라를 쓰므로 **하나만** 켭니다 (`sudo systemctl stop cgb-console`).
+
 ### 화면 구성 (한 페이지)
 | 영역 | 하는 일 |
 |---|---|
