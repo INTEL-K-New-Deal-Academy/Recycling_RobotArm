@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from main.console.pi_link import PiError, make_arm  # noqa: E402
+from main.console.portal import Portal  # noqa: E402
 from main.console.runner import Runner  # noqa: E402
 from main.console.store import DefaultSet, Store, StoreError, has_cup  # noqa: E402
 from main.console.vision_link import VisionLink  # noqa: E402
@@ -43,7 +44,7 @@ HERE = Path(__file__).resolve().parent
 
 # ── 설정값 (CLAUDE.md 4.2) ───────────────────────────────────────────────
 HTTP_PORT = 8080
-REG_KEY = os.environ.get("CONSOLE_KEY", "0000")   # 로봇 키트에 적힌 등록키 (시연용 가상값)
+REG_KEY = os.environ.get("CONSOLE_KEY", "0000")   # 등록키. 키트(Pi)에서는 키트 번호 (robot_state/console.env, #177). 노트북 기본 0000
 DATA_DIR = ROOT / "robot_state" / "console"      # .gitignore — 현장마다 다른 등록 기억
 BANK_FILE = DATA_DIR / "cup_bank.npz"            # 콘솔이 만든 컵 기억 (vision 기본 기억 파일과 따로 둔다)
 SESSION_HOURS = 12
@@ -83,6 +84,8 @@ class Console:
         self.sessions: dict[str, float] = {}
         self.fail = {"n": 0, "until": 0.0}
         self.dev = bool(args.fake or args.arm == "fake")
+        # 핫스팟 키트 모드 (#177): 휴대폰이 Pi 핫스팟에 붙으면 콘솔을 자동으로 띄우고, 화면을 닫으면 내보낸다
+        self.portal = Portal(args.portal, self.note) if getattr(args, "portal", "") else None
         self.apply_lock = threading.Lock()
         self.last_apply: dict | None = None
         self._stop = threading.Event()
@@ -174,7 +177,7 @@ class Console:
             self.fail["n"] += 1
             if self.fail["n"] >= LOGIN_MAX_FAIL:
                 self.fail = {"n": 0, "until": now + LOGIN_LOCK_SEC}
-            raise PermissionError("등록키가 맞지 않습니다. 로봇 키트 상자에 적힌 4자리 숫자를 확인해 주세요")
+            raise PermissionError("등록키가 맞지 않습니다. 키트 번호(Wi-Fi 이름 「No.」 뒤 4자리)를 확인해 주세요")
         self.fail = {"n": 0, "until": 0.0}
         token = secrets.token_urlsafe(24)
         self.sessions[token] = now + SESSION_HOURS * 3600
@@ -207,6 +210,7 @@ class Console:
             "last_apply": self.last_apply,
             "log": list(self.log)[:40],
             "dev": self.dev,
+            "portal": bool(self.portal),
             "now": time.time(),
         }
 
@@ -341,6 +345,8 @@ class Console:
         except Exception as e:  # noqa: BLE001
             print(f"끝내기: 벨트 끄기 실패 {e}")
         self.vision.close()
+        if self.portal:
+            self.portal.close()
 
 
 def _torque_state(joints: list) -> bool | None:
@@ -385,6 +391,10 @@ def make_handler(con: Console):
 
         def do_GET(self):
             path, _, qs = self.path.partition("?")
+            if con.portal:      # 휴대폰의 인터넷 확인 요청 → 콘솔 첫 화면 (네트워크 로그인 창으로 뜬다, #177)
+                loc = con.portal.redirect_for(self.headers.get("Host", ""), path, self.client_address[0])
+                if loc:
+                    return self._send(302, b"", "text/html; charset=utf-8", {"Location": loc})
             if path in ("/", "/index.html"):
                 return self._send(200, page_path.read_bytes(), "text/html; charset=utf-8")
             if path == "/api/session":
@@ -393,6 +403,8 @@ def make_handler(con: Console):
             if not con.valid(self._token()):
                 return self._json(401, {"ok": False, "msg": "로그인이 필요합니다"})
             if path == "/api/state":
+                if con.portal:
+                    con.portal.touch(self.client_address[0])   # 화면이 살아 있음 (끊기면 내보냄)
                 return self._json(200, con.state())
             if path == "/api/stream":
                 return self._stream(arm=False)
@@ -450,6 +462,10 @@ def make_handler(con: Console):
                 cookie = f"cgb_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_HOURS * 3600}"
                 return self._json(200, {"ok": True, "onboarded": con.store.data["onboarded"]},
                                   {"Set-Cookie": cookie})
+            if path == "/api/bye":                       # 「연결 끝내기」: 이 휴대폰을 핫스팟에서 내보낸다 (#177)
+                if con.portal:
+                    con.portal.bye(self.client_address[0])
+                return self._json(200, {"ok": True, "portal": bool(con.portal)})
             if path == "/api/logout":
                 con.sessions.pop(self._token() or "", None)
                 con.note("로그아웃")
@@ -479,6 +495,8 @@ def main(argv=None) -> int:
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 와이파이의 다른 기기에서도 열기")
     ap.add_argument("--port", type=int, default=HTTP_PORT)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--portal", default=os.environ.get("CONSOLE_PORTAL", ""),
+                    help="핫스팟 키트 모드: 핫스팟에서 Pi 주소 (예: 10.42.0.1). 휴대폰에 콘솔 자동 표시·닫으면 내보내기 (#177)")
     args = ap.parse_args(argv)
 
     con = Console(args)

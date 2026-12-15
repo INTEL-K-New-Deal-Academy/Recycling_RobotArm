@@ -305,7 +305,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
   <div class="login-card">
     <span class="logo"><svg><use href="#i-logo"/></svg>C<span class="g">G</span>B</span>
     <h1>분리수거 로봇 콘솔</h1>
-    <p>로봇 키트에 들어 있는 4자리 등록키를 입력해 주세요</p>
+    <p>등록키 4자리를 입력해 주세요<br><small>키트 번호와 같습니다 (Wi-Fi 이름 「No.」 뒤 4자리)</small></p>
     <form id="loginForm" autocomplete="off">
       <label class="pin" id="pin">
         <input id="pinIn" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="등록키 4자리">
@@ -328,6 +328,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
     <span class="logo" aria-label="CGB"><svg><use href="#i-logo"/></svg>C<span class="g">G</span>B</span>
     <div class="right">
       <button class="btn ghost sm" id="helpBtn"><svg class="icon"><use href="#i-help"/></svg><span class="lbl">사용 안내</span></button>
+      <button class="btn sm hidden" id="byeBtn" title="이 휴대폰을 로봇 Wi-Fi 에서 빼고 원래 Wi-Fi·데이터로 돌아갑니다"><svg class="icon"><use href="#i-x"/></svg><span class="lbl">연결 끝내기</span></button>
       <button class="btn sm" id="logoutBtn"><svg class="icon"><use href="#i-out"/></svg><span class="lbl">로그아웃</span></button>
     </div>
   </header>
@@ -569,6 +570,15 @@ async function showApp() {
   await refresh();
   if (!pollTimer) pollTimer = setInterval(refresh, 700);
 }
+// 핫스팟 키트 모드 (#177): 로봇 Wi-Fi 에서 이 휴대폰을 뺀다. 화면을 닫거나 꺼도 30초 뒤 저절로 빠진다
+$("#byeBtn").onclick = async () => {
+  if (!confirm("로봇 Wi-Fi 연결을 끝낼까요?\n휴대폰이 원래 Wi-Fi·데이터로 돌아갑니다. 다시 쓰려면 QR 을 다시 찍으면 됩니다.")) return;
+  await api("/api/bye", {}).catch(() => {});
+  clearInterval(pollTimer); pollTimer = null;
+  $("#stream").removeAttribute("src"); $("#dStream").removeAttribute("src");
+  document.body.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;padding:24px;text-align:center;font:16px/1.6 system-ui,sans-serif">
+    <div><b style="font-size:20px">연결을 끝냈습니다</b><br>휴대폰이 곧 원래 Wi-Fi·데이터로 돌아갑니다.<br>이 창은 닫아도 됩니다.</div></div>`;
+};
 $("#logoutBtn").onclick = async () => { await api("/api/logout", {}).catch(() => {}); pins.clear(); showLogin(); };
 
 /* ───────── 상태 그리기 ───────── */
@@ -578,6 +588,7 @@ async function refresh() {
 }
 function render() {
   const reg = S.registry, v = S.vision, pi = S.pi, run = S.run;
+  $("#byeBtn").classList.toggle("hidden", !S.portal);
   const targets = reg.targets.filter(t => t.kind === "target"), others = reg.targets.filter(t => t.kind === "other");
   const readyT = targets.some(t => t.images.length) || !!reg.base_ready;   // base_ready: 팀이 넣어 둔 컵 기억이 있음 (#176, 내용은 보이지 않음)
 

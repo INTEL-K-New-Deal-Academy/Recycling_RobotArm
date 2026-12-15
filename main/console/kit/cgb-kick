@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# 핫스팟에 붙은 휴대폰 하나를 내보낸다 (#177). 콘솔(main/console/portal.py)이 sudo 로 부른다.
+#   연결 끊기(iw station del) + 2분 동안 통신 막기(nft set kicked) → 휴대폰이 원래 Wi-Fi·데이터로 돌아간다
+# 사용: sudo /usr/local/sbin/cgb-kick 10.42.0.23
+set -eu
+IFACE=wlan0
+IP=${1:-}
+if ! [[ $IP =~ ^10\.42\.0\.([0-9]{1,3})$ ]] || (( BASH_REMATCH[1] < 2 || BASH_REMATCH[1] > 254 )); then
+	echo "잘못된 주소: $IP" >&2; exit 2
+fi
+MAC=$(/usr/sbin/ip neigh show "$IP" dev "$IFACE" | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1)}' | head -n 1)
+if [ -z "$MAC" ]; then
+	echo "MAC 을 찾지 못함: $IP" >&2; exit 3
+fi
+/usr/sbin/nft add element inet cgb_captive kicked "{ $MAC }" 2>/dev/null || true
+/usr/sbin/iw dev "$IFACE" station del "$MAC"
+echo "$MAC"
