@@ -78,7 +78,7 @@ class Runner:
         if self.snapshot()["mode"] == "releasing":
             raise RuntimeError("컵 꺼내기 중입니다 (그리퍼 힘이 빠져 있음). 「컵 꺼냈어요 → 대기 자세로」를 먼저 눌러 주세요")
         reg = self.store.snapshot()
-        if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
+        if not any(t["kind"] == "target" and t["images"] for t in self.store.all_targets(reg)):
             raise RuntimeError("먼저 타겟 컵을 등록해 주세요 (1단계)")
         if reg["applied_rev"] < 0:
             raise RuntimeError("등록한 컵을 아직 비전에 반영하지 않았습니다. '비전에 반영'을 눌러 주세요")
@@ -280,7 +280,7 @@ class Runner:
         if self._inject:
             what, self._inject = self._inject, None
             is_cup = what in ("cup", "cup_nolid")
-            reg = self.store.snapshot()["targets"]
+            reg = self.store.snapshot()["targets"]      # 화면에 보이는 현장 등록만 (기본 등록은 감춤, #176)
             pick = next((t for t in reg if t["kind"] == ("target" if is_cup else "other")), None)
             return {"kind": "target" if is_cup else "other",
                     "label": pick["name"] if pick else ("가상 컵" if is_cup else "가상 쓰레기"),

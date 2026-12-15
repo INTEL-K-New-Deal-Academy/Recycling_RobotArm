@@ -13,9 +13,10 @@
   암캠(`arm_check_lid_bank.npz`, `arm_check_lid_roi.json`)이 켜져 있으면 **암캠을 우선 채택(`arm_primary`)**하고,
   암캠이 꺼져 있거나 판정 불가일 때만 **CAM 1(`check_lid_bank.npz`)으로 자동 백업**한다.
   판정은 운전 코드가 hook_clear 직후에 lid_verdict() 로 한 번만 묻는다. 그 전에 나온 판정은 쓰지 않는다.
-- 컵 판별 구역 기본값(#164): 현장 구역 파일(robot_state/roi_cam<N>.json)이 없으면 저장소의
-  main/console/cam1_default/cup_roi.json(deploy_roi.py 로 복사)을 쓴다. 카메라 번호와 상관없이 같은 값을 쓰고,
-  파일에 저장하지 않는다. 현장에서 「판별 구역 지정」을 하면 그 값(파일)이 우선한다.
+- 컵 판별 구역(#164, #176): 키트에 함께 배포하는 저장소의 main/console/cam1_default/cup_roi.json
+  (deploy_roi.py 로 복사)을 쓴다. 카메라 번호와 상관없이 같은 값을 쓰고, 파일에 저장하지 않는다.
+  사용자는 콘솔에서 구역을 바꾸거나 풀 수 없다. 현장 구역 파일(robot_state/roi_cam<N>.json)은
+  저장소 기본값이 없을 때만 쓴다 (개발자가 vision/cam_panel.py 로 정한 뒤 deploy_roi.py 로 옮기는 용도).
 
 비전 내부 속성(_recent_rgb, _clf_lock, voter, lid_roi, lid_voter, _lid_ts)을 읽으므로
 vision/cam_panel.py 가 바뀌면 같이 확인한다.
@@ -114,7 +115,6 @@ class VisionLink:
         self.fps = fps
         self.fake = fake
         self.roi_source = "none"      # 판별 구역이 어디서 왔는지: "site"(현장 파일) | "default"(저장소) | "none"(화면 전체)
-        self._roi_cleared = False     # 사용자가 이번 실행에서 구역을 풀었으면 기본값을 다시 넣지 않는다
         try:
             import cv2  # noqa: F401 — 비전에 필요한 패키지가 있는지 먼저 본다
             from vision.cam_panel import Panel
@@ -219,18 +219,16 @@ class VisionLink:
         return roi if isinstance(roi, list) and len(roi) == 4 else None
 
     def _apply_default_roi(self) -> None:
-        """현장 구역 파일이 없으면 저장소 기본 구역을 비전에 넣는다 (#164). 파일에는 저장하지 않는다.
-        가상 카메라는 비전이 구역을 쓰지 않으므로 건너뛴다. 카메라를 바꾼 뒤에도 다시 본다"""
+        """저장소 기본 구역을 비전에 넣는다 (#164). 현장 구역 파일이 있어도 기본값이 우선한다 (#176).
+        파일에는 저장하지 않는다. 기본값이 없으면 현장 파일(이미 비전이 읽은 값)을 그대로 쓴다.
+        가상 카메라는 비전이 구역을 쓰지 않으므로 건너뛴다. 카메라를 바꾼 뒤에도 다시 넣는다"""
         p = self.panel
         if p is None:
             return
         with p._state_lock:
-            has_site = p.roi is not None
-        if has_site:
-            self.roi_source = "site"
-            return
-        self.roi_source = "none"
-        if self.fake or self._roi_cleared:
+            site = p.roi
+        self.roi_source = "none" if site is None else "site"
+        if self.fake:
             return
         roi = self._load_default_roi()
         if roi is None:
@@ -240,13 +238,15 @@ class VisionLink:
             roi = normalize(roi)
         except (TypeError, ValueError):
             return
+        self.roi_source = "default"
+        if site is not None and tuple(site) == tuple(roi):
+            return
         with p._state_lock:
             p.roi = roi
             p.bg_gen += 1
             p.want_bg = not p.bg_free
             p._invalidate_cup_locked(clear_active=True)
-            p.roi_note = "기본 판별 구역 (저장소 값, 현장에서 다시 지정하면 그 값을 씁니다)"
-        self.roi_source = "default"
+            p.roi_note = "판별 구역 (키트 기본값)"
 
     @property
     def ok(self) -> bool:
@@ -308,15 +308,6 @@ class VisionLink:
         if not ok:
             raise RuntimeError("사진 저장 실패")
         return buf.tobytes()
-
-    def set_roi(self, roi) -> dict:
-        """판별 구역 [x0, y0, x1, y1] (0~1) 저장. None 이면 화면 전체. 비전이 카메라 번호별 파일에 저장한다"""
-        if self.panel is None:
-            raise RuntimeError(self.error or "비전이 꺼져 있습니다")
-        res = self.panel.set_roi(roi)
-        self._roi_cleared = roi is None
-        self.roi_source = "none" if roi is None else "site"
-        return res
 
     def switch_camera(self, index: int) -> dict:
         if self.panel is None:
@@ -425,7 +416,7 @@ class VisionLink:
         return {"ok": True, "cup": cup, "label": label, "kind": kind, "target_id": tid if t else None,
                 "has_lid": cup.get("has_lid") if lid is None else lid,
                 "fps": fps, "cam_error": cam_error, "camera": self.camera, "fake": self.fake,
-                "frame": frame, "roi": roi, "roi_source": self.roi_source,
+                "frame": frame, "roi": roi,
                 "lid_roi": lid_roi, "lid_ready": lid_ok, "lid_why": lid_why, "lid_live": lid_live,
                 "lid_source": lid_src, "arm_camera": self.arm_camera, "arm_cam_ok": arm_ok,
                 "arm_cam_error": arm_cam_err or ("" if arm_ok else arm_why), "arm_lid_roi": arm_lid_roi,
@@ -586,10 +577,10 @@ class VisionLink:
             try:
                 info = clf.enroll_class(slot, frames, cup_type="paper_cup" if is_cup else "OTHER_TRASH",
                                         is_cup=is_cup, has_lid=g["lid"] if is_cup else None)
-                report.append({"name": g["t"]["name"], "lid": g["lid"], "kind": g["t"]["kind"],
+                report.append({"id": g["t"]["id"], "name": g["t"]["name"], "lid": g["lid"], "kind": g["t"]["kind"],
                                "used": int(info.get("num_samples", 0)), "photos": len(frames)})
             except Exception as e:  # noqa: BLE001 — 한 대상이 실패해도 나머지는 반영한다
-                report.append({"name": g["t"]["name"], "lid": g["lid"], "kind": g["t"]["kind"],
+                report.append({"id": g["t"]["id"], "name": g["t"]["name"], "lid": g["lid"], "kind": g["t"]["kind"],
                                "used": 0, "photos": len(frames), "error": str(e)})
         if not clf.keys:
             raise RuntimeError("사진에서 물체를 찾지 못했습니다. 물체가 화면 가운데에 크게 보이게 다시 찍어 주세요")

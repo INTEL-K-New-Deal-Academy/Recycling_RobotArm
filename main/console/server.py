@@ -36,7 +36,7 @@ if str(ROOT) not in sys.path:
 
 from main.console.pi_link import PiError, make_arm  # noqa: E402
 from main.console.runner import Runner  # noqa: E402
-from main.console.store import Store, StoreError  # noqa: E402
+from main.console.store import DefaultSet, Store, StoreError, has_cup  # noqa: E402
 from main.console.vision_link import VisionLink  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -58,7 +58,7 @@ UPLOAD_MAX = 4 * 1024 * 1024
 class Console:
     def __init__(self, args):
         self.log: deque = deque(maxlen=120)
-        self.store = Store(DATA_DIR)
+        self.store = Store(DATA_DIR, DefaultSet())     # 저장소 기본 등록 + 현장 등록 (#176)
         cfg = self._vision_cfg()
         arm_cfg = self._arm_vision_cfg()
         cam = args.camera if args.camera is not None else int(cfg.get("camera", 2))
@@ -74,7 +74,7 @@ class Console:
         if getattr(self.vision, "arm_error", ""):
             self.note(self.vision.arm_error)
         reg = self.store.snapshot()
-        if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
+        if not has_cup(self.store.all_targets(reg)):
             self.vision.clear()          # 남아 있던 기억 파일이 지운 대상을 알아보지 않게
         self.pi = make_arm("fake" if args.fake else args.arm)
         self.pi_status: dict = {}
@@ -91,6 +91,40 @@ class Console:
         arm_txt = "끔" if self.vision.arm_camera is None else f"#{self.vision.arm_camera}"
         src_txt = {"arm_cam": "암캠 우선 · CAM 1 백업", "cam1": "CAM 1 백업", "none": "꺼짐"}.get(lid_src, lid_src)
         self.note(f"콘솔 시작 (CAM 1={'가상' if self.vision.fake else cam}, 암캠={arm_txt}, 뚜껑 확인={src_txt}, 팔 시험 패널 {getattr(self.pi, 'base', '?')})")
+        self._start_defaults(reg)
+
+    @staticmethod
+    def dev_log(msg: str) -> None:
+        """개발자용 기록 — 터미널에만 찍고 화면 기록에는 넣지 않는다 (기본 등록은 사용자에게 감춤, #176)"""
+        try:
+            print(f"{datetime.now().strftime('%H:%M:%S')} [개발] {msg}", flush=True)
+        except (UnicodeError, OSError):
+            pass
+
+    def _start_defaults(self, reg: dict) -> None:
+        """저장소 기본 등록 안내(터미널), 바뀐 기본 등록은 스스로 비전에 반영 (#176)"""
+        d = self.store.defaults
+        if d.error:
+            self.dev_log(d.error)
+        if not d.targets:
+            return
+        n_t = sum(1 for t in reg["defaults"] if t["kind"] == "target")
+        n_o = sum(1 for t in reg["defaults"] if t["kind"] == "other")
+        self.dev_log(f"기본 등록 사용: 타겟 컵 {n_t}종 · 기타 쓰레기 {n_o}종 ({d.stamp})")
+        panel = getattr(self.vision, "panel", None)
+        roi = list(panel.roi) if panel is not None and panel.roi is not None else None
+        if d.roi and roi is not None and any(abs(a - b) > 0.02 for a, b in zip(roi, d.roi)):
+            self.dev_log("주의: 판별 구역이 기본 등록 사진을 찍은 구역과 다릅니다 (deploy_roi·deploy_enroll 을 같은 구역으로 다시 배포)")
+        if reg.get("applied_default", "") != d.stamp and self.vision.ok:
+            threading.Thread(target=self._auto_apply, daemon=True).start()
+
+    def _auto_apply(self) -> None:
+        try:
+            self.apply(quiet=True)
+            self.dev_log("기본 등록이 바뀌어 스스로 비전에 반영했습니다")
+        except Exception as e:  # noqa: BLE001 — 실패하면 사용자가 「비전에 반영」을 누르면 된다
+            self.dev_log(f"기본 등록 자동 반영 실패: {e}")
+            self.note("비전을 준비하지 못했습니다. 「비전에 반영」을 눌러 주세요")
 
     @staticmethod
     def _vision_cfg() -> dict:
@@ -156,8 +190,8 @@ class Console:
 
     # ── 화면 상태 한 번에 ───────────────────────────────────────────────
     def state(self) -> dict:
-        reg = self.store.snapshot()
-        names = {t["id"]: t for t in reg["targets"]}
+        reg = self.store.public_snapshot()          # 기본 등록은 화면에 보내지 않는다 (#176)
+        names = self.store.names()
         st = self.pi_status or {}
         joints = st.get("arm", {}).get("joints") or []
         return {
@@ -179,29 +213,38 @@ class Console:
     def load_rgb(self, tid: str, file: str):
         import cv2
         import numpy as np
-        buf = np.frombuffer(self.store.image_path(tid, file).read_bytes(), dtype=np.uint8)
+        buf = np.frombuffer(self.store.load_path(tid, file).read_bytes(), dtype=np.uint8)
         bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError("사진을 읽지 못했습니다")
         # 크기를 바꾸지 않는다: 촬영 사진은 비전이 실시간으로 보는 '판별 구역' 크기 그대로라야 같은 특징이 나온다
         return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-    def apply(self) -> str:
+    def apply(self, quiet: bool = False) -> str:
         if not self.apply_lock.acquire(blocking=False):
             raise RuntimeError("이미 반영 중입니다")
         try:
             reg = self.store.snapshot()
-            if not any(t["kind"] == "target" and t["images"] for t in reg["targets"]):
+            targets = self.store.all_targets(reg)          # 기본 등록 + 현장 등록 (#176)
+            if not has_cup(targets):
                 self.vision.clear()
-                self.store.mark_applied(reg["rev"])
+                self.store.mark_applied(reg["rev"], reg["default_stamp"])
                 self.last_apply = None
                 self.note("비전 기억 비움 (사진이 있는 타겟 컵이 없음)")
                 return "등록한 컵이 없어 비전 기억을 비웠습니다"
-            res = self.vision.apply(reg["targets"], self.load_rgb)
-            self.store.mark_applied(reg["rev"])
-            self.last_apply = {**res, "t": time.time()}
-            bad = [r for r in res["report"] if r.get("error") or not r["used"]]
-            self.note(f"비전에 반영: 기억 {res['slots']}개 ({res['sec']}초)" + (f", 확인 필요 {len(bad)}건" if bad else ""))
+            res = self.vision.apply(targets, self.load_rgb)
+            self.store.mark_applied(reg["rev"], reg["default_stamp"])
+            # 화면에는 현장 등록 결과만 (기본 등록은 감춤, #176)
+            shown = [r for r in res["report"] if not self.store.is_default(r.get("id", ""))]
+            hidden = len(res["report"]) - len(shown)
+            self.last_apply = {**res, "report": shown, "slots": len(shown), "t": time.time()}
+            bad = [r for r in shown if r.get("error") or not r["used"]]
+            bad_base = [r for r in res["report"] if r not in shown and (r.get("error") or not r["used"])]
+            if hidden:
+                self.dev_log(f"비전 반영: 기본 등록 기억 {hidden}개 포함" + (f", 기본 등록 확인 필요 {len(bad_base)}건" if bad_base else ""))
+            if quiet and not shown:
+                return "비전을 준비했습니다"
+            self.note(f"비전에 반영: 기억 {len(shown)}개 ({res['sec']}초)" + (f", 확인 필요 {len(bad)}건" if bad else ""))
             return "등록한 내용을 비전에 반영했습니다" + (f" (사진에서 물체를 못 찾은 항목 {len(bad)}개)" if bad else "")
         finally:
             self.apply_lock.release()
@@ -228,7 +271,7 @@ class Console:
                 name = s.get(tid)["name"]
                 s.delete(tid)
                 self.note(f"삭제: {name}")
-                if not any(t["kind"] == "target" and t["images"] for t in s.snapshot()["targets"]):
+                if not has_cup(s.all_targets()):
                     self.apply()         # 마지막 컵을 지우면 바로 비전 기억도 비운다
                 return {"msg": f"'{name}' 을(를) 삭제했습니다"}
             lid = _lid(body.get("lid") if act == "capture" else query.get("lid"))
@@ -273,15 +316,6 @@ class Console:
             msg = self.pi.torque(bool(body.get("on")))
             self.note(msg)
             return {"msg": "로봇팔 토크를 " + ("켰습니다" if body.get("on") else "껐습니다")}
-        if path == "/api/roi":
-            roi = body.get("roi")
-            if roi is not None:
-                roi = [min(1.0, max(0.0, float(v))) for v in roi][:4]
-                if len(roi) != 4 or roi[2] - roi[0] < 0.05 or roi[3] - roi[1] < 0.05:
-                    raise ValueError("판별 구역이 너무 작습니다. 다시 그려 주세요")
-            self.vision.set_roi(roi)
-            self.note("판별 구역 " + ("해제 (화면 전체)" if roi is None else "다시 지정"))
-            return {"msg": "판별 구역을 저장했습니다. 컵 사진을 다시 찍어야 할 수 있습니다" if roi else "판별 구역을 풀었습니다 (화면 전체)"}
         if path == "/api/camera":
             self.vision.switch_camera(int(body.get("index", 0)))
             self.note(f"카메라 {body.get('index')}번으로 바꿈")

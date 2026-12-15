@@ -112,9 +112,6 @@ h1,h2,h3,p{margin:0}
 @keyframes lidPulse{50%{box-shadow:0 0 0 4px rgba(255,159,28,.45)}}
 .lid-line{display:flex;gap:8px;align-items:center;margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--line2);font-size:12.5px;color:var(--ink2)}
 .lid-line b{color:var(--ink)} .lid-line .dot{flex:none}
-.cam.drawing{cursor:crosshair}
-.cam.drawing::after{content:"판별 구역으로 쓸 부분을 드래그하세요";position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(22,24,29,.85);color:#fff;font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:99px;pointer-events:none}
-.drag{position:absolute;border:2px solid var(--yellow);background:rgba(245,183,0,.15);border-radius:6px;pointer-events:none}
 .bbox{position:absolute;border:2.5px solid var(--green);border-radius:8px;transition:all .15s;pointer-events:none}
 .bbox span{position:absolute;left:4px;top:4px;white-space:nowrap;background:var(--green);color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:7px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
 .bbox.other{border-color:var(--yellow)} .bbox.other span{background:var(--yellow);color:#3a2a00}
@@ -365,7 +362,7 @@ select{height:30px;border:1px solid var(--line);border-radius:8px;padding:0 8px;
             </div>
             <div class="cam-foot">
               <span><b>흰 점선</b> 판별 구역 · <b style="color:var(--green)">초록 박스</b> 등록한 컵 · <b style="color:#a77b00">노란 박스</b> 기타 쓰레기 · <b style="color:#e08600">주황 점선</b> 뚜껑 확인 구역</span>
-              <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn sm" id="roiBtn">판별 구역 지정</button><label>카메라 번호 <select id="camSel"></select></label><label>암캠 <select id="armCamSel"></select></label></span>
+              <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label>카메라 번호 <select id="camSel"></select></label><label>암캠 <select id="armCamSel"></select></label></span>
             </div>
           </div>
         </section>
@@ -582,7 +579,7 @@ async function refresh() {
 function render() {
   const reg = S.registry, v = S.vision, pi = S.pi, run = S.run;
   const targets = reg.targets.filter(t => t.kind === "target"), others = reg.targets.filter(t => t.kind === "other");
-  const readyT = targets.some(t => t.images.length);
+  const readyT = targets.some(t => t.images.length) || !!reg.base_ready;   // base_ready: 팀이 넣어 둔 컵 기억이 있음 (#176, 내용은 보이지 않음)
 
   // 연결 상태
   const camOk = v.ok && !v.cam_error;
@@ -594,8 +591,10 @@ function render() {
 
   // 진행 단계
   const running = run.mode === "running";
-  const done = [readyT && !reg.dirty, others.length > 0 || (readyT && run.cups_done + run.trash_passed > 0), running || run.cups_done > 0, !running && run.cups_done > 0];
-  const now = !readyT ? 0 : reg.dirty ? 0 : running ? 3 : (others.length ? 2 : 1);
+  // 사용자는 자기 영화관 컵만 등록하면 된다. 기타 쓰레기는 키트 기본값이 있어 선택 단계로만 둔다 (#176)
+  const ownT = targets.some(t => t.images.length);
+  const done = [ownT && !reg.dirty, others.length > 0, running || run.cups_done > 0, !running && run.cups_done > 0];
+  const now = !ownT || reg.dirty ? 0 : running ? 3 : 2;
   $$("#steps .step").forEach((el, i) => { el.classList.toggle("done", done[i] && i !== now); el.classList.toggle("now", i === now); });
   $("#s1").textContent = targets.length ? `${targets.length}종 등록${reg.dirty ? " · 반영 필요" : ""}` : "분리수거할 컵 디자인";
   $("#s2").textContent = others.length ? `${others.length}종 등록` : "건너뛰어도 됩니다";
@@ -635,7 +634,7 @@ function render() {
     $("#recSub").textContent = v.kind === "target"
       ? `등록한 컵 · ${v.has_lid === true ? "뚜껑 있음" : v.has_lid === false ? "뚜껑 없음" : "뚜껑 확인 중"} · ${c.stable ? "확정" : "확인 중"}`
       : v.kind === "other" ? "기타 쓰레기 · 그대로 통과" : v.kind === "empty" ? "벨트 위에 물체가 없습니다"
-      : !targets.length || reg.applied_rev < 0 ? "1단계에서 타겟 컵을 등록하면 인식을 시작합니다" : "판별 중입니다";
+      : !readyT || reg.applied_rev < 0 ? "1단계에서 타겟 컵을 등록하면 인식을 시작합니다" : "판별 중입니다";
     $("#recConf").textContent = c.confidence && (v.kind === "target" || v.kind === "other") ? Math.round(c.confidence * 100) + "%" : "-";
   }
   if (isArmView) {
@@ -739,7 +738,6 @@ function drawBox(v) {
     const [r0, r1, r2, r3] = v.roi;
     Object.assign(rb.style, {left: ox + r0 * fw * s + "px", top: oy + r1 * fh * s + "px", width: (r2 - r0) * fw * s + "px", height: (r3 - r1) * fh * s + "px"});
     rb.classList.remove("hidden");
-    rb.querySelector("span").textContent = v.roi_source === "default" ? "판별 구역 (기본값)" : "판별 구역";
   } else rb.classList.add("hidden");
   if (!c || !c.bbox || !(v.kind === "target" || v.kind === "other") || !img.naturalWidth) { box.classList.add("hidden"); return; }
   // 박스가 영상 밖으로 나가지 않게 화면 안으로 자름 (#143)
@@ -813,28 +811,6 @@ $("#releaseBtn").onclick = async () => {
 };
 $("#beltSw").onclick = () => act("/api/belt", {on: !S.pi.belt.on}).catch(() => {});
 $$("[data-inject]").forEach(b => b.onclick = () => act("/api/run/inject", {what: b.dataset.inject}).catch(() => {}));
-/* 판별 구역 드래그 */
-let roiMode = false;
-$("#roiBtn").onclick = () => {
-  if (!roiMode && camView !== "cam1") setCamView("cam1");
-  roiMode = !roiMode; const cam = $("#camCard .cam");
-  cam.classList.toggle("drawing", roiMode); $("#roiBtn").textContent = roiMode ? "취소" : "판별 구역 지정";
-  if (roiMode) toast("컵이 멈추는 자리를 넉넉히 감싸도록 드래그하세요");
-};
-(() => {
-  const cam = $("#camCard .cam"); let st = null, box = null;
-  const pt = e => { const img = $("#stream"), r = img.getBoundingClientRect(), [fw, fh] = S.vision.frame;
-    const s = Math.min(r.width / fw, r.height / fh), ox = r.left + (r.width - fw * s) / 2, oy = r.top + (r.height - fh * s) / 2;
-    return {x: Math.min(1, Math.max(0, (e.clientX - ox) / (fw * s))), y: Math.min(1, Math.max(0, (e.clientY - oy) / (fh * s))), cx: e.clientX - cam.getBoundingClientRect().left, cy: e.clientY - cam.getBoundingClientRect().top}; };
-  cam.addEventListener("pointerdown", e => { if (!roiMode || !S || !S.vision.ok) return; e.preventDefault(); cam.setPointerCapture(e.pointerId); st = pt(e); box = document.createElement("div"); box.className = "drag"; cam.appendChild(box); });
-  cam.addEventListener("pointermove", e => { if (!st) return; const p = pt(e); Object.assign(box.style, {left: Math.min(st.cx, p.cx) + "px", top: Math.min(st.cy, p.cy) + "px", width: Math.abs(p.cx - st.cx) + "px", height: Math.abs(p.cy - st.cy) + "px"}); });
-  cam.addEventListener("pointerup", async e => {
-    if (!st) return; const p = pt(e), a = st; st = null; box.remove();
-    roiMode = false; cam.classList.remove("drawing"); $("#roiBtn").textContent = "판별 구역 지정";
-    const roi = [Math.min(a.x, p.x), Math.min(a.y, p.y), Math.max(a.x, p.x), Math.max(a.y, p.y)];
-    act("/api/roi", {roi}).catch(() => {});
-  });
-})();
 $("#camSel").onchange = e => act("/api/camera", {index: +e.target.value}).catch(() => {});
 if ($("#armCamSel")) $("#armCamSel").onchange = e => act("/api/arm-camera", {index: +e.target.value}).then(() => { if (camView === "arm") { const img = $("#stream"); if (img) img.src = "/api/arm-stream?t=" + Date.now(); } }).catch(() => {});
 if ($("#camSwapBtn")) $("#camSwapBtn").onclick = () => setCamView(camView === "cam1" ? "arm" : "cam1");

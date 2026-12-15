@@ -42,7 +42,7 @@ class FakePanel:
 def make_link(panel, fake=False):
     v = VisionLink.__new__(VisionLink)      # 카메라를 열지 않고 필요한 속성만
     v.panel, v.fake, v.camera, v.error = panel, fake, 0, ""
-    v.roi_source, v._roi_cleared = "none", False
+    v.roi_source = "none"
     return v
 
 
@@ -63,7 +63,17 @@ def test_uses_default_when_no_site_file(default_file):
     assert p.saved == []                         # 현장 파일로 저장하지 않는다
 
 
-def test_site_file_wins(default_file):
+def test_kit_default_wins_over_site_file(default_file):
+    """키트 기본값이 있으면 현장 구역 파일보다 우선한다 (#176). 현장 파일은 덮어쓰지 않는다"""
+    p = FakePanel(roi=[0.0, 0.0, 0.3, 0.7])
+    v = make_link(p)
+    v._apply_default_roi()
+    assert p.roi == pytest.approx(tuple(DEFAULT)) and v.roi_source == "default"
+    assert p.saved == []
+
+
+def test_site_file_used_without_kit_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision_link, "CUP_ROI_DEFAULT", tmp_path / "없음.json")
     p = FakePanel(roi=[0.0, 0.0, 0.3, 0.7])
     v = make_link(p)
     v._apply_default_roi()
@@ -85,17 +95,12 @@ def test_fake_camera_skips(default_file):
     assert p.roi is None
 
 
-def test_user_clear_is_kept_until_restart(default_file):
-    """현장에서 구역을 풀면(화면 전체) 카메라를 바꿔도 이번 실행에서는 기본값을 다시 넣지 않는다"""
-    p = FakePanel()
-    v = make_link(p)
-    v._apply_default_roi()
-    v.set_roi(None)
-    assert p.roi is None and v.roi_source == "none"
-    v._apply_default_roi()
-    assert p.roi is None
-    v.set_roi([0.2, 0.2, 0.6, 0.6])
-    assert v.roi_source == "site"
+def test_console_cannot_change_roi():
+    """사용자는 콘솔에서 판별 구역을 바꾸거나 풀 수 없다 (#176)"""
+    assert not hasattr(VisionLink, "set_roi")
+    from main.console import server
+    import inspect
+    assert "/api/roi" not in inspect.getsource(server)
 
 
 def test_deploy_copies_site_roi(tmp_path, monkeypatch):
