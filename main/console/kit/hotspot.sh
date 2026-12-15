@@ -39,7 +39,7 @@ load_env() {
 	. "$ENVF"
 }
 
-install() {
+do_install() {
 	need_root install
 	load_env
 	# 1) 핫스팟 연결 설정 (켜지는 않는다). 2.4GHz·WPA2(AES) — 오래된 휴대폰도 붙게
@@ -141,7 +141,7 @@ status() {
 }
 
 case "${1:-}" in
-	install) install ;;
+	install) do_install ;;
 	on) on "${2:-}" ;;
 	off) off ;;
 	boot-on) boot yes ;;
