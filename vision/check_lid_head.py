@@ -33,7 +33,6 @@ from vision.cup_manifold import (
     pool_vbands,
     scan_vbands_integral,
     shift_stage0,
-    solve_balanced_ridge,
 )
 
 HEAD_FORMAT = "check_lid_manifold_v5"
@@ -285,6 +284,74 @@ def _pool_foveal_gram(
     )
 
 
+def _solve_balanced_krr(
+    X: np.ndarray,
+    y: np.ndarray,
+    k: int,
+    reg: float = 0.01,
+    gamma_scale: float = 1.5,
+    sample_weights: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """클래스 균형 가중 비선형 RBF+Cos² 커널 Ridge 닫힌해(비정규화 절편 포함)를 계산한다.
+
+    선형 Ridge가 고차원(886D, 분산 ~0.02)에서 다중 모드(빨대색·무게 처짐·각도)를
+    단일 평면으로 자르며 과소적합되는 문제를 해소한다. 대역폭 `gamma`는 학습셋 중앙값만으로 산출한다.
+    """
+    Xf = np.asarray(X, dtype=np.float64)
+    yf = np.asarray(y, dtype=np.int32)
+    n = Xf.shape[0]
+    counts = np.bincount(yf, minlength=k).astype(np.float64)
+    w = np.zeros(n, dtype=np.float64)
+    for c in range(k):
+        if counts[c] > 0:
+            w[yf == c] = 1.0 / (float(k) * counts[c])
+    if sample_weights is not None:
+        w *= np.maximum(np.asarray(sample_weights, dtype=np.float64), 1e-6)
+    w /= max(float(w.sum()), 1e-12)
+
+    dots = np.clip(Xf @ Xf.T, -1.0, 1.0)
+    dist2 = np.maximum(0.0, 2.0 - 2.0 * dots)
+    pos_d = dist2[dist2 > 1e-6]
+    med = float(np.median(pos_d)) if pos_d.size > 0 else 1.0
+    gamma = float(gamma_scale) / max(med, 1e-3)
+    K = 0.7 * np.exp(-gamma * dist2) + 0.3 * (np.maximum(0.0, dots) ** 2)
+
+    Y = np.zeros((n, k), dtype=np.float64)
+    Y[np.arange(n), yf] = 1.0
+
+    # min sum_i w_i ||f(x_i) - y_i||^2 + reg * ||f||_H^2,  f(x) = K(x, X) alpha + b
+    M = np.zeros((n + 1, n + 1), dtype=np.float64)
+    M[:n, :n] = K + np.diag(max(float(reg), 1e-6) / np.maximum(w, 1e-12))
+    M[:n, n] = 1.0
+    M[n, :n] = 1.0
+    rhs = np.zeros((n + 1, k), dtype=np.float64)
+    rhs[:n] = Y
+    try:
+        sol = np.linalg.solve(M, rhs)
+    except np.linalg.LinAlgError:
+        sol = np.linalg.lstsq(M, rhs, rcond=None)[0]
+    return (
+        Xf.astype(np.float32),
+        sol[:n].astype(np.float32),
+        sol[n].astype(np.float32),
+        float(gamma),
+    )
+
+
+def _predict_balanced_krr(
+    q: np.ndarray,
+    X_sup: np.ndarray,
+    alpha: np.ndarray,
+    b: np.ndarray,
+    gamma: float,
+) -> np.ndarray:
+    """단일 L2 정규화 특징 벡터 `q` (D,)에 대한 비선형 RBF+Cos² 커널 로짓 (k,)을 계산한다."""
+    dots = np.clip(X_sup @ np.asarray(q, dtype=np.float32), -1.0, 1.0)
+    dist2 = np.maximum(0.0, 2.0 - 2.0 * dots)
+    k_vec = 0.7 * np.exp(-np.float32(gamma) * dist2) + 0.3 * (np.maximum(0.0, dots) ** 2)
+    return (k_vec @ alpha + b).astype(np.float32)
+
+
 class CheckLidHead:
     """보조 `check_lid` 구역 전용 Where+What 분리 Zero-Torch 판별기 (`check_lid_manifold_v5`)."""
 
@@ -298,8 +365,12 @@ class CheckLidHead:
         scan_stride: int = 2,
         stage0: Optional[PureNumpyStage0] = None,
         stage0_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        krr_reg: float = 0.01,
+        krr_gamma_scale: float = 1.5,
     ) -> None:
         self.reg_lambda = float(reg_lambda)
+        self.krr_reg = float(krr_reg)
+        self.krr_gamma_scale = float(krr_gamma_scale)
         self.temperature = float(temperature)
         self.max_samples_per_class = int(max_samples_per_class)
         self.open_safety_margin = float(open_safety_margin)
@@ -316,7 +387,7 @@ class CheckLidHead:
         self._aligned_cache: Dict[str, List[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray]]] = {}
         # 저장/복원 및 증분 학습용 특징 캐시
         self.raw_man_samples: Dict[str, List[np.ndarray]] = {}   # closed/open -> [(5, 140), ...]
-        self.raw_head_samples: Dict[str, List[np.ndarray]] = {}  # closed/open -> [(5, 898), ...]
+        self.raw_head_samples: Dict[str, List[np.ndarray]] = {}  # closed/open -> [(5, 886), ...]
         self.full_bases: Dict[str, List[np.ndarray]] = {}        # empty/closed/open -> [(140,), ...]
         self.empty_map_med: Optional[np.ndarray] = None          # (20, 64, 64) float32
         self.empty_min_resids: List[float] = []
@@ -328,9 +399,13 @@ class CheckLidHead:
         self.ood_resid_thresh: float = 0.30
         self.cup_resid_med: float = 0.05
 
-        # 2단계: What (정렬된 컵 창 기준 closed vs open 2-클래스 닫힌해 Ridge)
+        # 2단계: What (정렬된 컵 창 기준 closed vs open 2-클래스 비선형 RBF+Cos² 커널 Ridge)
         self.active_classes: List[str] = []
         self.cup_classes: List[str] = []
+        self.krr_X: Optional[np.ndarray] = None
+        self.krr_alpha: Optional[np.ndarray] = None
+        self.krr_b: Optional[np.ndarray] = None
+        self.krr_gamma: float = 1.0
         self.mean_vec: Optional[np.ndarray] = None
         self.W: Optional[np.ndarray] = None
         self.b: Optional[np.ndarray] = None
@@ -346,7 +421,7 @@ class CheckLidHead:
     @property
     def is_trained(self) -> bool:
         has_where = self.mu_man is not None and self.Uk is not None
-        if len(self.cup_classes) >= 2 and self.W is not None and has_where:
+        if len(self.cup_classes) >= 2 and self.krr_alpha is not None and has_where:
             return True
         if len(self.cup_classes) == 1 and self._class_count("empty") > 0 and has_where:
             return True
@@ -707,6 +782,9 @@ class CheckLidHead:
         if not self.cup_classes:
             self.mu_man = None
             self.Uk = None
+            self.krr_X = None
+            self.krr_alpha = None
+            self.krr_b = None
             self.mean_vec = None
             self.W = None
             self.b = None
@@ -748,6 +826,9 @@ class CheckLidHead:
         self.ood_resid_thresh = self._calibrate_ood_thresh(cup_resids, self.empty_min_resids)
 
         if len(self.cup_classes) < 2:
+            self.krr_X = None
+            self.krr_alpha = None
+            self.krr_b = None
             self.mean_vec = None
             self.W = None
             self.b = None
@@ -814,9 +895,17 @@ class CheckLidHead:
         else:
             sample_w = None
 
-        self.mean_vec, self.W, self.b = solve_balanced_ridge(
-            X, y, k=len(self.cup_classes), reg=self.reg_lambda, sample_weights=sample_w
+        self.krr_X, self.krr_alpha, self.krr_b, self.krr_gamma = _solve_balanced_krr(
+            X,
+            y,
+            k=len(self.cup_classes),
+            reg=self.krr_reg,
+            gamma_scale=self.krr_gamma_scale,
+            sample_weights=sample_w,
         )
+        self.mean_vec = None
+        self.W = self.krr_alpha
+        self.b = self.krr_b
         self.fit_ms = (time.perf_counter() - t0) * 1000.0
 
     def _compute_logo_cv(
@@ -860,11 +949,12 @@ class CheckLidHead:
                 for mgrp in tr_man
             ]
             ood_f = self._calibrate_ood_thresh(tr_cup_resids, self.empty_min_resids)
-            mu_r, W_f, b_f = solve_balanced_ridge(
+            X_sup_f, alpha_f, b_f, gamma_f = _solve_balanced_krr(
                 np.concatenate(tr_x, axis=0),
                 np.concatenate(tr_y, axis=0),
                 k=num_cup,
-                reg=self.reg_lambda,
+                reg=self.krr_reg,
+                gamma_scale=self.krr_gamma_scale,
             )
 
             for vi in val_indices:
@@ -891,7 +981,7 @@ class CheckLidHead:
                     evaluated += 1
                     continue
 
-                logits = (hgrp[0] - mu_r) @ W_f + b_f
+                logits = _predict_balanced_krr(hgrp[0], X_sup_f, alpha_f, b_f, gamma_f)
                 probs = _softmax(logits, temp=self.temperature)
                 pred_ci = int(np.argmax(probs))
                 if pred_ci == ci:
@@ -1008,7 +1098,7 @@ class CheckLidHead:
                 where_resid=round(best_resid, 4),
             )
 
-        if len(self.cup_classes) == 1 or self.W is None or self.mean_vec is None or self.b is None:
+        if len(self.cup_classes) == 1 or self.krr_X is None or self.krr_alpha is None or self.krr_b is None:
             only_cup = self.cup_classes[0]
             conf_c = float(np.clip(1.0 - best_resid, 0.55, 0.99))
             st_name, is_cup, has_lid = CLASS_TO_STATUS[only_cup]
@@ -1028,10 +1118,10 @@ class CheckLidHead:
                 where_resid=round(best_resid, 4),
             )
 
-        # 2단계: What — 찾아낸 정렬 컵 창 (u0, v0, bw, bh)을 원본 고해상도 RGB에서 직접 크롭해 Foveal Zoom(192->96) + 13영역 + 24x24 Gram Ridge
+        # 2단계: What — 찾아낸 정렬 컵 창 (u0, v0, bw, bh)을 원본 고해상도 RGB에서 직접 크롭해 Foveal Zoom(192->96) + 13영역 + 24x24 Gram RBF+Cos² KRR
         e20_hi, tonic_hi, detail_hi = self._extract_foveal_what_maps(rgb, u0, v0, bw, bh)
         q_head = _pool_foveal_gram(e20_hi, tonic_hi, detail_hi)
-        logits = (q_head - self.mean_vec) @ self.W + self.b
+        logits = _predict_balanced_krr(q_head, self.krr_X, self.krr_alpha, self.krr_b, self.krr_gamma)
         p_cup_arr = _softmax(logits, temp=self.temperature)
 
         p_emp_small = float(np.clip(0.02 + 0.08 * (best_resid / max(self.ood_resid_thresh, 0.10)), 0.01, 0.12))
@@ -1077,6 +1167,8 @@ class CheckLidHead:
         payload: Dict[str, np.ndarray] = {
             "format": np.array([HEAD_FORMAT], dtype=str),
             "reg_lambda": np.array([self.reg_lambda], dtype=np.float32),
+            "krr_reg": np.array([self.krr_reg], dtype=np.float32),
+            "krr_gamma_scale": np.array([self.krr_gamma_scale], dtype=np.float32),
             "temperature": np.array([self.temperature], dtype=np.float32),
             "open_safety_margin": np.array([self.open_safety_margin], dtype=np.float32),
             "k_sub": np.array([self.k_sub], dtype=np.int32),
@@ -1116,6 +1208,10 @@ class CheckLidHead:
                     return False
                 if "reg_lambda" in data.files:
                     self.reg_lambda = float(data["reg_lambda"][0])
+                if "krr_reg" in data.files:
+                    self.krr_reg = float(data["krr_reg"][0])
+                if "krr_gamma_scale" in data.files:
+                    self.krr_gamma_scale = float(data["krr_gamma_scale"][0])
                 if "temperature" in data.files:
                     self.temperature = float(data["temperature"][0])
                 if "open_safety_margin" in data.files:
