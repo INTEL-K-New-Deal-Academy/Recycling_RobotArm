@@ -38,18 +38,29 @@ class Portal:
         self.net = ipaddress.ip_network(f"{host}/24", strict=False)
         self.idle_sec = idle_sec
         self.note = note
-        self._seen: dict[str, float] = {}                  # 콘솔을 쓰고 있는 휴대폰 IP → 마지막 요청 시각
+        self._seen: dict[str, float] = {}
+        self._probes: dict[tuple, float] = {}               # (IP, 이름, 경로) → 마지막으로 남긴 시각                  # 콘솔을 쓰고 있는 휴대폰 IP → 마지막 요청 시각
         self._lock = threading.Lock()
         self._stop = threading.Event()
         threading.Thread(target=self._watch, daemon=True, name="portal-watch").start()
 
     # ── 1·2. 인터넷 확인 요청을 콘솔로 ─────────────────────────────────
-    def redirect_for(self, host_header: str, path: str) -> str | None:
+    def redirect_for(self, host_header: str, path: str, ip: str = "") -> str | None:
         """콘솔로 보내야 하는 요청이면 보낼 주소, 아니면 None"""
         name = (host_header or "").rsplit(":", 1)[0].strip("[]").lower()
         if path in PROBE_PATHS or not self._is_ours(name):
+            self._log_probe(ip, name, path)
             return f"http://{self.host}/"
         return None
+
+    def _log_probe(self, ip: str, name: str, path: str) -> None:
+        """휴대폰이 보낸 인터넷 확인 요청을 남긴다 (기종별로 자동 팝업이 뜨는지 가리려고). 같은 요청은 1분에 한 번만"""
+        key, now = (ip, name, path), time.time()
+        with self._lock:
+            if now - self._probes.get(key, 0) < 60:
+                return
+            self._probes[key] = now
+        self.note(f"인터넷 확인 요청 → 콘솔로: {ip} {name}{path}")
 
     def _is_ours(self, name: str) -> bool:
         if not name or name == "localhost" or name.endswith(".local"):

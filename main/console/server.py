@@ -358,7 +358,7 @@ def make_handler(con: Console):
         def do_GET(self):
             path, _, qs = self.path.partition("?")
             if con.portal:      # 휴대폰의 인터넷 확인 요청 → 콘솔 첫 화면 (네트워크 로그인 창으로 뜬다, #177)
-                loc = con.portal.redirect_for(self.headers.get("Host", ""), path)
+                loc = con.portal.redirect_for(self.headers.get("Host", ""), path, self.client_address[0])
                 if loc:
                     return self._send(302, b"", "text/html; charset=utf-8", {"Location": loc})
             if path in ("/", "/index.html"):
