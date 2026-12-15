@@ -1,0 +1,173 @@
+{
+  "deployed_at": "2026-12-15T12:50:43",
+  "roi": [
+    0.0022,
+    0.0034,
+    0.2852,
+    0.687
+  ],
+  "targets": [
+    {
+      "id": "66160b48",
+      "name": "오리지널 음료컵",
+      "kind": "target",
+      "images": [
+        {
+          "file": "f80950fc0445.jpg",
+          "lid": true
+        },
+        {
+          "file": "073fc9d45bc2.jpg",
+          "lid": true
+        },
+        {
+          "file": "21529b83683b.jpg",
+          "lid": true
+        },
+        {
+          "file": "5b43a2b9fa32.jpg",
+          "lid": true
+        },
+        {
+          "file": "3a812d251722.jpg",
+          "lid": false
+        },
+        {
+          "file": "b43c28364dce.jpg",
+          "lid": false
+        },
+        {
+          "file": "8e0a947ffd16.jpg",
+          "lid": false
+        },
+        {
+          "file": "b02b5911dec4.jpg",
+          "lid": false
+        },
+        {
+          "file": "4ecfb9b81d25.jpg",
+          "lid": true
+        },
+        {
+          "file": "0d24bdf02e11.jpg",
+          "lid": true
+        },
+        {
+          "file": "97456e08ccae.jpg",
+          "lid": false
+        },
+        {
+          "file": "2c7b31244534.jpg",
+          "lid": false
+        }
+      ]
+    },
+    {
+      "id": "4e7c615a",
+      "name": "캔 음료",
+      "kind": "other",
+      "images": [
+        {
+          "file": "15f14aa958ab.jpg",
+          "lid": null
+        },
+        {
+          "file": "e33e88204aea.jpg",
+          "lid": null
+        },
+        {
+          "file": "e1291c9884d4.jpg",
+          "lid": null
+        }
+      ]
+    },
+    {
+      "id": "ed5d4a81",
+      "name": "PET",
+      "kind": "other",
+      "images": [
+        {
+          "file": "dc78b87033a6.jpg",
+          "lid": null
+        },
+        {
+          "file": "bb54512eabd1.jpg",
+          "lid": null
+        },
+        {
+          "file": "1400e4a1e9a9.jpg",
+          "lid": null
+        },
+        {
+          "file": "ca43da20305e.jpg",
+          "lid": null
+        },
+        {
+          "file": "cea8a0d8870c.jpg",
+          "lid": null
+        },
+        {
+          "file": "5d33b5ef2fe7.jpg",
+          "lid": null
+        }
+      ]
+    },
+    {
+      "id": "cc5b92df",
+      "name": "투명컵",
+      "kind": "other",
+      "images": [
+        {
+          "file": "9f81975a0f79.jpg",
+          "lid": null
+        },
+        {
+          "file": "8a9502cda722.jpg",
+          "lid": null
+        },
+        {
+          "file": "00f1de8fd8a1.jpg",
+          "lid": null
+        }
+      ]
+    },
+    {
+      "id": "00d3db71",
+      "name": "종이컵",
+      "kind": "other",
+      "images": [
+        {
+          "file": "db46e89ccb10.jpg",
+          "lid": null
+        },
+        {
+          "file": "8930b21caf37.jpg",
+          "lid": null
+        },
+        {
+          "file": "48b065d7ad71.jpg",
+          "lid": null
+        }
+      ]
+    },
+    {
+      "id": "9b5a4db9",
+      "name": "손",
+      "kind": "other",
+      "images": [
+        {
+          "file": "866582a6f597.jpg",
+          "lid": null
+        },
+        {
+          "file": "b1879ea23cf8.jpg",
+          "lid": null
+        },
+        {
+          "file": "74f6b16a0f5d.jpg",
+          "lid": null
+        }
+      ]
+    }
+  ]
+}

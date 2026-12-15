@@ -3,7 +3,7 @@
     python -m main.console.deploy_roi               # CAM 1 카메라 번호는 vision/config.yaml
     python -m main.console.deploy_roi --camera 2    # 구역을 지정할 때 쓴 카메라 번호를 직접 지정
 
-판별 구역은 콘솔(「판별 구역 지정」)이나 캠 패널에서 정하면 robot_state/roi_cam<N>.json(.gitignore)에만 저장된다.
+판별 구역은 CAM 1 비전 패널(start_cam_panel.bat)에서 정하면 robot_state/roi_cam<N>.json(.gitignore)에만 저장된다.
 그래서 다른 노트북·Pi 에서 콘솔을 처음 켜면 구역이 없어 화면 전체를 보고, 배경(팔·전원장치·벨트)을 컵으로
 잘못 볼 수 있었다 (#142). 팔 자세·동작처럼 판별 구역도 우리가 정한 값을 저장소에 넣어 두고 기본으로 쓴다.
   - robot_state/roi_cam<N>.json  → main/console/cam1_default/cup_roi.json
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     src = ROOT / "robot_state" / f"roi_cam{cam}.json"
     if not src.exists():
         print(f"카메라 {cam}번의 판별 구역 파일이 없습니다: {src}\n"
-              "콘솔 「판별 구역 지정」으로 먼저 정하거나 --camera 로 번호를 맞춰 주세요.")
+              "CAM 1 비전 패널에서 판별 구역을 먼저 정하거나 --camera 로 번호를 맞춰 주세요.")
         return 1
     try:
         from vision.roi import normalize
