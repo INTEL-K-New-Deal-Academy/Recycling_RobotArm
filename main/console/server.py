@@ -44,7 +44,7 @@ HERE = Path(__file__).resolve().parent
 
 # ── 설정값 (CLAUDE.md 4.2) ───────────────────────────────────────────────
 HTTP_PORT = 8080
-REG_KEY = os.environ.get("CONSOLE_KEY", "0000")   # 로봇 키트에 적힌 등록키 (시연용 가상값)
+REG_KEY = os.environ.get("CONSOLE_KEY", "0000")   # 등록키. 키트(Pi)에서는 키트 번호 (robot_state/console.env, #177). 노트북 기본 0000
 DATA_DIR = ROOT / "robot_state" / "console"      # .gitignore — 현장마다 다른 등록 기억
 BANK_FILE = DATA_DIR / "cup_bank.npz"            # 콘솔이 만든 컵 기억 (vision 기본 기억 파일과 따로 둔다)
 SESSION_HOURS = 12
@@ -143,7 +143,7 @@ class Console:
             self.fail["n"] += 1
             if self.fail["n"] >= LOGIN_MAX_FAIL:
                 self.fail = {"n": 0, "until": now + LOGIN_LOCK_SEC}
-            raise PermissionError("등록키가 맞지 않습니다. 로봇 키트 상자에 적힌 4자리 숫자를 확인해 주세요")
+            raise PermissionError("등록키가 맞지 않습니다. 키트 번호(Wi-Fi 이름 「No.」 뒤 4자리)를 확인해 주세요")
         self.fail = {"n": 0, "until": 0.0}
         token = secrets.token_urlsafe(24)
         self.sessions[token] = now + SESSION_HOURS * 3600

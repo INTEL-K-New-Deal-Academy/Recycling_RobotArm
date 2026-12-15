@@ -24,19 +24,35 @@ OWNER=${SUDO_USER:-$(stat -c %U "$REPO")}
 
 need_root() { [ "$(id -u)" = 0 ] || { echo "sudo 로 실행해 주세요: sudo $0 $*" >&2; exit 1; }; }
 
+kit_no() {
+	# 키트 번호 = Pi 고유 일련번호에서 뽑은 숫자 4자리. Wi-Fi 이름(No.)과 콘솔 등록키에 같이 쓴다.
+	# 일련번호 끝 4자리가 숫자면 그대로(예: …1435 → 1435), 영문자가 섞이면 끝 8자리를 10진수로 바꾼 뒤 끝 4자리
+	local serial tail4
+	serial=$(tr -d '\0' </proc/device-tree/serial-number 2>/dev/null || true)
+	tail4=${serial: -4}
+	if [[ $tail4 =~ ^[0-9]{4}$ ]]; then echo "$tail4"
+	elif [[ ${serial: -8} =~ ^[0-9a-fA-F]{8}$ ]]; then printf '%04d\n' $(( 16#${serial: -8} % 10000 ))
+	else tr -dc '0-9' </dev/urandom | head -c 4; echo
+	fi
+}
+
 load_env() {
 	if [ ! -f "$ENVF" ]; then
-		local serial ssid psk
-		serial=$(tr -d '\0' </proc/device-tree/serial-number 2>/dev/null | tail -c 4 || true)
-		ssid="CGB 콘솔 - No. ${serial:-$(tr -dc '0-9' </dev/urandom | head -c 4)}"   # 휴대폰 알림·창 맨 위에 그대로 보인다
+		local kit psk
+		kit=$(kit_no)
 		psk=$(tr -dc 'abcdefghjkmnpqrstuvwxyz23456789' </dev/urandom | head -c 10 || true)
 		mkdir -p "$(dirname "$ENVF")"
-		printf "SSID='%s'\nPSK='%s'\n" "$ssid" "$psk" >"$ENVF"
+		# SSID 는 휴대폰 알림·창 맨 위에 그대로 보인다
+		printf "KIT_NO='%s'\nSSID='%s'\nPSK='%s'\n" "$kit" "CGB 콘솔 - No. $kit" "$psk" >"$ENVF"
 		chown "$OWNER": "$ENVF"; chmod 600 "$ENVF"
 		echo "새 핫스팟 이름·비밀번호를 만들었습니다: $ENVF"
 	fi
 	# shellcheck disable=SC1090
 	. "$ENVF"
+	if [ -z "${KIT_NO:-}" ]; then          # 예전 형식(KIT_NO 없음): Wi-Fi 이름 끝 숫자 4자리를 키트 번호로
+		KIT_NO=$(grep -oE '[0-9]{4}$' <<<"$SSID" || kit_no)
+		printf "KIT_NO='%s'\n" "$KIT_NO" >>"$ENVF"
+	fi
 }
 
 do_install() {
@@ -82,6 +98,9 @@ do_install() {
 		EOF
 		chown "$OWNER": "$CONSOLE_ENV"
 	fi
+	# 콘솔 등록키 = 키트 번호 (Wi-Fi 이름의 No. 뒤 4자리와 같다)
+	sed -i '/^CONSOLE_KEY=/d' "$CONSOLE_ENV"
+	echo "CONSOLE_KEY=$KIT_NO" >>"$CONSOLE_ENV"
 	systemctl daemon-reload
 	systemctl enable --now cgb-captive.service >/dev/null
 	systemctl enable cgb-console.service >/dev/null
@@ -127,6 +146,7 @@ info() {
 	[ -r "$ENVF" ] || { echo "아직 설치 전입니다 (sudo $0 install)" >&2; exit 1; }
 	# shellcheck disable=SC1090
 	. "$ENVF"
+	echo "키트 번호:  ${KIT_NO:-?} (콘솔 등록키)"
 	echo "핫스팟 이름: $SSID"
 	echo "비밀번호:   $PSK"
 	echo "Wi-Fi QR:   WIFI:T:WPA;S:$SSID;P:$PSK;;"

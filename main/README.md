@@ -77,6 +77,7 @@ main/console/kit/hotspot.sh status         # 지금 Wi-Fi·서비스·붙은 기
 ```
 
 - **핫스팟을 켜면 Pi 의 원래 Wi-Fi(교육장)가 끊깁니다.** Wi-Fi 칩이 하나뿐이라 SSH·VS Code·노트북 콘솔 접속도 끊깁니다. 노트북을 핫스팟에 붙이면 `ssh intel@10.42.0.1` 로 들어갈 수 있습니다 (그동안 노트북은 인터넷이 안 됩니다).
+- **키트 번호**는 Pi 고유 일련번호에서 뽑은 숫자 4자리입니다 (끝 4자리가 숫자면 그대로). Wi-Fi 이름(`No.` 뒤)과 **콘솔 등록키**에 같이 씁니다 (`console.env` 의 `CONSOLE_KEY`).
 - 핫스팟 이름·비밀번호는 `robot_state/hotspot.env`, 콘솔 현장 옵션(카메라 번호 등)은 `robot_state/console.env` 에 있습니다. 둘 다 Git 에 올리지 않습니다.
 - 스티커 QR: `python main/console/kit/make_label.py robot_state/hotspot.env` (segno 필요) → `robot_state/kit_label.html`. 비밀번호가 들어 있으니 Git 에 올리지 않습니다.
 - 콘솔 옵션 `--portal 10.42.0.1`(서비스가 `CONSOLE_PORTAL` 로 켬)이 이 모드를 켭니다. 핫스팟이 아닌 Wi-Fi 에서는 IP 로 들어오는 접속을 그대로 두므로 노트북에서 `http://<Pi 주소>:8080` 으로 여는 것은 예전과 같습니다.
