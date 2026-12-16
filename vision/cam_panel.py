@@ -673,6 +673,13 @@ class Panel:
         d_cw = max(1, int(round(cw * scale_d)))
         d_ch = max(1, int(round(ch * scale_d)))
 
+        with self._state_lock:
+            pref = self.pickup_ref
+        if pref is not None:                             # 픽업 기준점 (시안 십자선, 설정된 경우에만 표시)
+            px = int(round(pref.ref_center_norm[0] * w))
+            py = int(round(pref.ref_center_norm[1] * h))
+            cv2.drawMarker(disp, (px, py), (255, 220, 40), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+
         if self.role != "arm_cam":
             if roi is not None:                          # 판별 구역 (노란 테두리)
                 cv2.rectangle(disp, (d_ox, d_oy), (d_ox + d_cw - 1, d_oy + d_ch - 1), (0, 215, 255), 2)
@@ -685,13 +692,6 @@ class Panel:
                 ry0 = max(2, ry1 - rh - rbase - 4)
                 cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
                 cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
-
-            with self._state_lock:
-                pref = self.pickup_ref
-            if pref is not None:                         # 픽업 기준점 (시안 십자선)
-                px = int(round(pref.ref_center_norm[0] * w))
-                py = int(round(pref.ref_center_norm[1] * h))
-                cv2.drawMarker(disp, (px, py), (255, 220, 40), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
 
             items = res if isinstance(res, list) else ([res] if res is not None else [])
             sx, sy = d_cw / 128.0, d_ch / 128.0
@@ -1748,6 +1748,7 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer"><input id="lidRepChk" type="checkbox"> 기존 뚜껑 슬롯 덮어쓰기</label>
 <div id="lidSlotInfo" class="dim msg"></div>
 <div id="lidLearnInfo" class="dim msg"></div></section>
+<details class="card" id="armUnusedWrap" style="display:none;margin-top:0;border-top:0"><summary>⚙ 고급 · 파지 확인 / 픽업 위치 보정 (필요 시 펼치기)</summary><div id="armUnusedBody" style="display:flex;flex-direction:column;gap:12px;margin-top:10px"></div></details>
 </div></main><script>
 function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function row(k,v){return `<div class="row"><span class="dim">${escHtml(k)}</span><span>${escHtml(v)}</span></div>`}
@@ -1798,11 +1799,12 @@ document.getElementById('btnCupOnly').style.display=isArm?'':'none';
 document.getElementById('btnCupOnly').textContent='+ 컵 있음 (파지 O)';
 document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';
 if(isArm&&!armLayoutDone){armLayoutDone=true;
-const side=document.getElementById('sideCol'),lidCard=document.getElementById('lidCard');
+const side=document.getElementById('sideCol'),lidCard=document.getElementById('lidCard'),wrap=document.getElementById('armUnusedWrap'),body=document.getElementById('armUnusedBody');
 document.getElementById('lidTitle').textContent='② 암캠 뚜껑 해제 확인 (LID ROI)';
 side.insertBefore(lidCard,side.firstChild);
-document.getElementById('mainCard').style.display='none';
-document.getElementById('cupCard').style.display='none';}}
+body.appendChild(document.getElementById('mainCard'));
+body.appendChild(document.getElementById('cupCard'));
+wrap.open=false;wrap.style.display='';}}
 document.getElementById('lidCard').style.display='';
 document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(!isArm&&s.roi?' · ROI':'')+(s.lid_roi?' · LID ROI':'');
 if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;}

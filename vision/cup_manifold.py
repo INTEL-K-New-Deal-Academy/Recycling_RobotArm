@@ -21,6 +21,8 @@ import numpy as np
 
 MANIFOLD_N_BANDS = 6
 MANIFOLD_FEAT_DIM = 20 * (MANIFOLD_N_BANDS + 1)  # 140D (VB6 + Global)
+RIM_N_BANDS = 4
+RIM_FEAT_DIM = 20 * (2 * RIM_N_BANDS + 1)  # 180D (컵 상단 림·뚜껑·빨대 전용 4단 mean+max+global)
 _ENROLL_SHIFTS: Tuple[Tuple[int, int], ...] = (
     (0, 0),
     (-2, 0),
@@ -97,6 +99,73 @@ def pool_top_bands(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS, top_k: int = 
     k = min(top_k, n_bands)
     parts = [e[:, ys[r] : max(ys[r] + 1, ys[r + 1]), :].mean(axis=(1, 2)) for r in range(k)]
     return l2_normalize(np.concatenate(parts, axis=0).astype(np.float32))
+
+
+def crop_rim_band(e: np.ndarray, u0: int, v0: int, bw: int, bh: int) -> np.ndarray:
+    """검출된 컵 창 (u0, v0, bw, bh) 기준 상단 림·뚜껑·빨대 구역만 잘라 컵 몸통 로고 간섭을 차단한다."""
+    ty0 = max(0, int(v0) - 8)
+    ty1 = min(int(e.shape[1]), max(ty0 + 8, int(v0) + min(18, max(12, int(bh) // 2))))
+    ux0 = max(0, min(int(e.shape[2]) - 1, int(u0)))
+    ux1 = min(int(e.shape[2]), max(ux0 + 1, ux0 + int(bw)))
+    return e[:, ty0:ty1, ux0:ux1]
+
+
+def _solve_balanced_krr(
+    X: np.ndarray,
+    y: np.ndarray,
+    k: int,
+    reg: float = 0.01,
+    gamma_scale: float = 1.5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """클래스 균형 비선형 RBF+Cos² 커널 Ridge 닫힌해 (Zero-Torch 순수 NumPy)."""
+    Xf = np.asarray(X, dtype=np.float64)
+    yf = np.asarray(y, dtype=np.int32)
+    n = Xf.shape[0]
+    counts = np.bincount(yf, minlength=k).astype(np.float64)
+    w = np.zeros(n, dtype=np.float64)
+    for c in range(k):
+        if counts[c] > 0:
+            w[yf == c] = 1.0 / (float(k) * counts[c])
+    w /= max(float(w.sum()), 1e-12)
+
+    dots = np.clip(Xf @ Xf.T, -1.0, 1.0)
+    dist2 = np.maximum(0.0, 2.0 - 2.0 * dots)
+    pos_d = dist2[dist2 > 1e-6]
+    med = float(np.median(pos_d)) if pos_d.size > 0 else 1.0
+    gamma = float(gamma_scale) / max(med, 1e-3)
+    K = 0.7 * np.exp(-gamma * dist2) + 0.3 * (np.maximum(0.0, dots) ** 2)
+
+    Y = np.zeros((n, k), dtype=np.float64)
+    Y[np.arange(n), yf] = 1.0
+    M = np.zeros((n + 1, n + 1), dtype=np.float64)
+    M[:n, :n] = K + np.diag(max(float(reg), 1e-6) / np.maximum(w, 1e-12))
+    M[:n, n] = 1.0
+    M[n, :n] = 1.0
+    rhs = np.zeros((n + 1, k), dtype=np.float64)
+    rhs[:n] = Y
+    try:
+        sol = np.linalg.solve(M, rhs)
+    except np.linalg.LinAlgError:
+        sol = np.linalg.lstsq(M, rhs, rcond=None)[0]
+    return (
+        Xf.astype(np.float32),
+        sol[:n].astype(np.float32),
+        sol[n].astype(np.float32),
+        float(gamma),
+    )
+
+
+def _predict_balanced_krr(
+    q: np.ndarray,
+    X_sup: np.ndarray,
+    alpha: np.ndarray,
+    b: np.ndarray,
+    gamma: float,
+) -> np.ndarray:
+    dots = np.clip(X_sup @ np.asarray(q, dtype=np.float32), -1.0, 1.0)
+    dist2 = np.maximum(0.0, 2.0 - 2.0 * dots)
+    k_vec = 0.7 * np.exp(-np.float32(gamma) * dist2) + 0.3 * (np.maximum(0.0, dots) ** 2)
+    return (k_vec @ alpha + b).astype(np.float32)
 
 
 def scan_vbands_integral(
@@ -288,8 +357,8 @@ class ManifoldRidgeEngine:
         self.mu_ridge: Optional[np.ndarray] = None
         self.W_ridge: Optional[np.ndarray] = None
         self.b_ridge: Optional[np.ndarray] = None
-        # 동일 cup_type 내 뚜껑 O/X 전용 상단 3단(60D) 닫힌해 Ridge 헤드
-        self.lid_pair_heads: Dict[str, Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]] = {}
+        # 동일 cup_type 내 뚜껑 O/X 전용 상단 림 헤드 (180D rim KRR 또는 구형 60D 선형 호환)
+        self.lid_pair_heads: Dict[str, Tuple[Any, ...]] = {}
         self.neg_all_mat: Optional[np.ndarray] = None
 
     @property
@@ -324,12 +393,16 @@ class ManifoldRidgeEngine:
             v0 = max(0, min(64 - bh, int(round(cy_i - 0.5 * bh))))
             crop = e[:, v0 : v0 + bh, u0 : u0 + bw]
             crop_fh = e[:, 0:64, u0 : u0 + bw]
-            for cf, cfh in ((crop, crop_fh), (hflip_stage0(crop), hflip_stage0(crop_fh))):
+            crop_rim = crop_rim_band(e, u0, v0, bw, bh)
+            for cf, cfh, crim in (
+                (crop, crop_fh, crop_rim),
+                (hflip_stage0(crop), hflip_stage0(crop_fh), hflip_stage0(crop_rim)),
+            ):
                 for dy, dx in _ENROLL_SHIFTS:
                     man_list.append(pool_vbands(shift_stage0(cf, dy, dx), self.n_bands))
                     sfh = shift_stage0(cfh, dy, dx)
                     head_list.append(pool_vbands(sfh, self.n_bands))
-                    top_list.append(pool_top_bands(sfh, self.n_bands, top_k=3))
+                    top_list.append(pool_vbands_mean_max(shift_stage0(crim, dy, dx), n_bands=RIM_N_BANDS))
         return (
             np.stack(man_list, axis=0).astype(np.float32),
             np.stack(head_list, axis=0).astype(np.float32),
@@ -499,7 +572,7 @@ class ManifoldRidgeEngine:
             self.W_ridge = None
             self.b_ridge = None
 
-        # 동일 cup_type 내 뚜껑 O/X 쌍 전용 상단 3단(60D) 닫힌해 Ridge 헤드 (1~2장 로고 교차 보강용)
+        # 동일 cup_type 내 뚜껑 O/X 쌍 전용 상단 림 헤드 (로고 간섭 차단: 180D rim KRR / 구형 60D 호환)
         self.lid_pair_heads = {}
         by_type: Dict[str, List[str]] = {}
         for lbl in self.cup_labels:
@@ -509,10 +582,17 @@ class ManifoldRidgeEngine:
         for ctype, lbls in by_type.items():
             lids = {bool(self.pos_meta[l]["has_lid"]) for l in lbls}
             if len(lbls) >= 2 and len(lids) == 2:
-                xt = np.concatenate([self.pos_top[l] for l in lbls], axis=0)
-                yt = np.concatenate([np.full(len(self.pos_top[l]), i, dtype=np.int32) for i, l in enumerate(lbls)], axis=0)
-                mu_t, W_t, b_t = solve_balanced_ridge(xt, yt, k=len(lbls), reg=self.reg_lambda)
-                self.lid_pair_heads[ctype] = (list(lbls), mu_t, W_t, b_t)
+                dims = {int(self.pos_top[l].shape[1]) for l in lbls if l in self.pos_top and self.pos_top[l].ndim == 2}
+                if dims == {RIM_FEAT_DIM}:
+                    xt = np.concatenate([self.pos_top[l] for l in lbls], axis=0)
+                    yt = np.concatenate([np.full(len(self.pos_top[l]), i, dtype=np.int32) for i, l in enumerate(lbls)], axis=0)
+                    X_sup, alpha, b_k, gamma = _solve_balanced_krr(xt, yt, k=len(lbls), reg=0.01, gamma_scale=1.5)
+                    self.lid_pair_heads[ctype] = ("rim_krr", list(lbls), X_sup, alpha, b_k, gamma)
+                elif len(dims) == 1:
+                    xt = np.concatenate([self.pos_top[l] for l in lbls], axis=0)
+                    yt = np.concatenate([np.full(len(self.pos_top[l]), i, dtype=np.int32) for i, l in enumerate(lbls)], axis=0)
+                    mu_t, W_t, b_t = solve_balanced_ridge(xt, yt, k=len(lbls), reg=self.reg_lambda)
+                    self.lid_pair_heads[ctype] = ("top3_linear", list(lbls), mu_t, W_t, b_t)
 
     def predict(
         self,
@@ -619,13 +699,22 @@ class ManifoldRidgeEngine:
                 margin = float(max(0.0, float(logits[l_ord[0]] - logits[l_ord[1]])))
 
                 ctype = str(self.pos_meta.get(lbl, {}).get("cup_type", ""))
-                if ctype in self.lid_pair_heads and total_raw <= 2:
-                    p_lbls, mu_t, W_t, b_t = self.lid_pair_heads[ctype]
-                    ft = pool_top_bands(strip, self.n_bands, top_k=3)
-                    t_logits = (ft - mu_t) @ W_t + b_t
-                    t_ord = np.argsort(t_logits)[::-1]
-                    lbl = p_lbls[int(t_ord[0])]
-                    margin = float(max(0.0, float(t_logits[t_ord[0]] - t_logits[t_ord[1]])))
+                if ctype in self.lid_pair_heads:
+                    head_entry = self.lid_pair_heads[ctype]
+                    if head_entry[0] == "rim_krr":
+                        _, p_lbls, X_sup, alpha, b_k, gamma = head_entry
+                        q_rim = pool_vbands_mean_max(crop_rim_band(e_side, u0, v0, w, h), n_bands=RIM_N_BANDS)
+                        t_logits = _predict_balanced_krr(q_rim, X_sup, alpha, b_k, gamma)
+                        t_ord = np.argsort(t_logits)[::-1]
+                        lbl = p_lbls[int(t_ord[0])]
+                        margin = float(max(0.0, float(t_logits[t_ord[0]] - t_logits[t_ord[1]])))
+                    elif total_raw <= 2:
+                        _, p_lbls, mu_t, W_t, b_t = head_entry
+                        ft = pool_top_bands(strip, self.n_bands, top_k=3)
+                        t_logits = (ft - mu_t) @ W_t + b_t
+                        t_ord = np.argsort(t_logits)[::-1]
+                        lbl = p_lbls[int(t_ord[0])]
+                        margin = float(max(0.0, float(t_logits[t_ord[0]] - t_logits[t_ord[1]])))
 
             cx = round(0.5 * (box128[0] + box128[2]), 2)
             cy = round(0.5 * (box128[1] + box128[3]), 2)
