@@ -373,6 +373,7 @@ class CheckLidHead:
         self.krr_gamma_scale = float(krr_gamma_scale)
         self.temperature = float(temperature)
         self.max_samples_per_class = int(max_samples_per_class)
+        self._base_open_safety_margin = float(open_safety_margin)
         self.open_safety_margin = float(open_safety_margin)
         self.k_sub = int(k_sub)
         self.scan_stride = int(scan_stride)
@@ -766,6 +767,29 @@ class CheckLidHead:
             return float(np.clip(max(0.25, r_cup_hi + 0.09), 0.25, 0.45))
         return float(np.clip(max(0.20, r_cup_hi + 0.06), 0.20, 0.40))
 
+    @staticmethod
+    def _calibrate_open_safety_margin(
+        closed_oof_diffs: Sequence[float],
+        base_margin: float = 0.06,
+        alpha: float = 0.05,
+        max_margin: float = 0.18,
+    ) -> float:
+        """비대칭 비용 유한표본 Conformal 자동 보정: OOF `closed` 비적합도 `s = P(open) - P(closed)`에서 안전 마진을 계산한다.
+
+        - 닫힌 컵을 열림으로 오탐(False Open)하면 뚜껑이 닫힌 채 붓는 치명적 실패가 발생한다.
+        - 수동 임계값 하드코딩 대신, 유한표본 Conformal 분위수 `k = ceil((1 - alpha) * (n + 1))`
+          (명백한 오라벨 `s >= 0.50` 제외)으로 목표 오탐률 `alpha=5%` 이하를 보장하는 마진을 자동 산출한다.
+        - 클래스 분리가 깨끗한 데이터셋에서는 `base_margin`(0.06)을 유지하고,
+          경계가 까다로운 현장 데이터에서는 자동으로 최대 `max_margin`(0.18)까지 보수화된다.
+        """
+        clean = sorted(float(d) for d in closed_oof_diffs if float(d) < 0.50)
+        n = len(clean)
+        if n < 4:
+            return float(base_margin)
+        k = min(n, max(1, int(np.ceil((1.0 - float(alpha)) * (n + 1)))))
+        q_conf = clean[k - 1]
+        return float(np.clip(max(float(base_margin), q_conf), float(base_margin), float(max_margin)))
+
     def _refit(self) -> None:
         t0 = time.perf_counter()
         self._rebuild_aligned_cup_features_from_maps()
@@ -849,8 +873,12 @@ class CheckLidHead:
 
         X = np.concatenate(xs, axis=0)
         y = np.concatenate(ys, axis=0)
-        self.cv_acc, outliers = self._compute_logo_cv(cup_groups)
+        self.cv_acc, outliers, closed_oof_diffs = self._compute_logo_cv(cup_groups)
         self.suspected_mislabels = outliers
+        self.open_safety_margin = self._calibrate_open_safety_margin(
+            closed_oof_diffs,
+            base_margin=self._base_open_safety_margin,
+        )
 
         # 1-step 강건 방어:
         # (a) Stage-1 매니폴드 오염 차단: 클래스당 4장 이상일 때 빈 구역으로 판명된 오라벨(`predicted == "empty"`)은
@@ -911,14 +939,18 @@ class CheckLidHead:
     def _compute_logo_cv(
         self,
         cup_groups: List[Tuple[int, int, np.ndarray, np.ndarray, Optional[np.ndarray]]],
-    ) -> Tuple[Optional[float], List[dict]]:
+    ) -> Tuple[Optional[float], List[dict], List[float]]:
         """누수 없는 End-to-End LOGO 교차검증 (Stage-1 Where+OOD와 Stage-2 What을 모두 fold 내부에서 적합)."""
         num_cup = len(self.cup_classes)
         counts = [0] * num_cup
         for ci, _, _, _, _ in cup_groups:
             counts[ci] += 1
         if any(cnt < 2 for cnt in counts):
-            return None, []
+            return None, [], []
+
+        closed_ci = self.cup_classes.index("closed") if "closed" in self.cup_classes else -1
+        open_ci = self.cup_classes.index("open") if "open" in self.cup_classes else -1
+        closed_oof_diffs: List[float] = []
 
         bw, bh = self.win_wh
         total = len(cup_groups)
@@ -983,6 +1015,8 @@ class CheckLidHead:
 
                 logits = _predict_balanced_krr(hgrp[0], X_sup_f, alpha_f, b_f, gamma_f)
                 probs = _softmax(logits, temp=self.temperature)
+                if ci == closed_ci and closed_ci >= 0 and open_ci >= 0:
+                    closed_oof_diffs.append(float(probs[open_ci] - probs[closed_ci]))
                 pred_ci = int(np.argmax(probs))
                 if pred_ci == ci:
                     correct += 1
@@ -1016,8 +1050,8 @@ class CheckLidHead:
             evaluated += 1
 
         if evaluated == 0:
-            return None, []
-        return round(float(correct) / float(evaluated), 4), outliers
+            return None, [], closed_oof_diffs
+        return round(float(correct) / float(evaluated), 4), outliers, closed_oof_diffs
 
     def predict(self, rgb: np.ndarray) -> CheckLidPrediction:
         """보조 구역 RGB 프레임 1장을 Where+OOD → 정렬 What Ridge 2단계로 판별한다."""
@@ -1215,7 +1249,9 @@ class CheckLidHead:
                 if "temperature" in data.files:
                     self.temperature = float(data["temperature"][0])
                 if "open_safety_margin" in data.files:
-                    self.open_safety_margin = float(data["open_safety_margin"][0])
+                    saved_margin = float(data["open_safety_margin"][0])
+                    self._base_open_safety_margin = min(self._base_open_safety_margin, saved_margin)
+                    self.open_safety_margin = saved_margin
                 if "k_sub" in data.files:
                     self.k_sub = int(data["k_sub"][0])
                 if "scan_stride" in data.files:
