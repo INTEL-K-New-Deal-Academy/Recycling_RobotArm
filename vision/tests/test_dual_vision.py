@@ -934,13 +934,84 @@ class TestDualVisionIntegration(unittest.TestCase):
         self.assertTrue(head.predict(_make_cup("closed", (205, 38, 34), dx=-6, seed=92)).has_lid is True)
         self.assertTrue(head.predict(_make_cup("open", dx=6, seed=93)).lid_removed)
 
-        # 저장소에 배포된 기존 v5 실기 암캠 뱅크가 파일 변경 없이 즉시 로드되고 CV >= 0.90 달성
+        # 저장소에 배포된 기존 v5 실기 암캠 뱅크가 파일 변경 없이 즉시 로드되고 CV >= 0.90 및 Conformal 보정 활성
         repo_arm_bank = Path(__file__).resolve().parents[2] / "main" / "console" / "lid_default" / "arm_check_lid_bank.npz"
         if repo_arm_bank.exists():
             real_head = CheckLidHead()
             self.assertTrue(real_head.load(repo_arm_bank))
             self.assertIsNotNone(real_head.cv_acc)
             self.assertGreaterEqual(float(real_head.cv_acc), 0.90)
+            self.assertGreaterEqual(float(real_head.open_safety_margin), 0.14)
+            self.assertLessEqual(float(real_head.open_safety_margin), 0.165)
+
+    def test_conformal_open_margin_and_motion_gate_no_oscillation(self) -> None:
+        """OOF 비대칭 안전 마진 자동 보정 + 5틱 연속 이동 모션 게이트 발진 차단 + base 마진 보존 검증."""
+        import numpy as np
+        from vision.cam_panel import Panel
+
+        # 1) 깔끔한 OOF closed 분포 -> base_margin(0.06) 유지
+        self.assertAlmostEqual(
+            CheckLidHead._calibrate_open_safety_margin([-0.4, -0.3, -0.2, -0.1, -0.05], base_margin=0.06),
+            0.06,
+            places=5,
+        )
+        # 2) 까다로운 경계 OOF closed 분포 -> 자동 상승(<= max_margin 0.165), 명백한 오라벨(>=0.50) 제외
+        m_hard = CheckLidHead._calibrate_open_safety_margin([-0.3, -0.2, -0.1, 0.14, 0.85], base_margin=0.06)
+        self.assertAlmostEqual(m_hard, 0.14, places=4)
+        m_cap = CheckLidHead._calibrate_open_safety_margin([-0.3, -0.2, -0.1, 0.29], base_margin=0.06)
+        self.assertAlmostEqual(m_cap, 0.165, places=4)
+
+        # 3) 5틱 연속 이동 프레임 입력 시 1틱 발진 없이 전 틱 moving=True & predict 0회 호출
+        with tempfile.TemporaryDirectory() as td:
+            p = Panel(0, True, 320, 240, Path(td) / "cup.npz", lid_bank=Path(td) / "lid.npz", role="arm_cam")
+            roi = (0.1, 0.1, 0.9, 0.9)
+            p.lid_roi = roi
+            calls = {"n": 0}
+            p.lid_head.is_ready  # ensure initialized
+            orig_predict = p.lid_head.predict
+            def _spy(rgb):
+                calls["n"] += 1
+                return orig_predict(rgb)
+            p.lid_head.predict = _spy  # type: ignore[method-assign]
+            p._prev_lid_small = None
+            for step in range(5):
+                frame = np.full((120, 120, 3), 30 + step * 45, dtype=np.uint8)
+                res = p._process_check_lid_frame(frame, roi=roi)
+                self.assertIsNone(res)
+                st = p.check_lid_state()
+                self.assertTrue(st["moving"], f"tick {step} leaked past motion gate!")
+                self.assertEqual(st["status"], "MOVING")
+            self.assertEqual(calls["n"], 0)
+
+    def test_cup_manifold_legacy_60d_compat_and_multitarget_rim_krr_isolation(self) -> None:
+        """구형 60D pos_top 증분 등록 크래시 방지 + 다중 타깃(t_aaa/t_bbb) rim_krr 격리 검증."""
+        import numpy as np
+        from vision.cup_manifold import ManifoldRidgeEngine, RIM_FEAT_DIM
+
+        man = ManifoldRidgeEngine()
+        rng = np.random.default_rng(7)
+        e_a = rng.uniform(0.0, 0.4, size=(20, 64, 64)).astype(np.float32)
+        e_a[:, 10:54, 16:48] += 0.5
+        e_b = rng.uniform(0.0, 0.4, size=(20, 64, 64)).astype(np.float32)
+        e_b[:, 12:56, 18:50] += 0.3
+        e_b[10:, 12:56, 18:50] += 0.6
+
+        # 다중 타깃 등록(동일 cup_type="paper_cup") 시 lid_pair_heads가 타깃 ID별로 분리돼야 함
+        man.enroll_slot("t_aaa_lid", [e_a], cup_type="paper_cup", has_lid=True, replace=True)
+        man.enroll_slot("t_aaa_nolid", [e_a * 0.9], cup_type="paper_cup", has_lid=False, replace=True)
+        man.enroll_slot("t_bbb_lid", [e_b], cup_type="paper_cup", has_lid=True, replace=True)
+        man.enroll_slot("t_bbb_nolid", [e_b * 0.9], cup_type="paper_cup", has_lid=False, replace=True)
+        self.assertIn("t_aaa", man.lid_pair_heads)
+        self.assertIn("t_bbb", man.lid_pair_heads)
+        self.assertEqual(man.lid_pair_heads["t_aaa"][0], "rim_krr")
+        self.assertEqual(man.lid_pair_heads["t_aaa"][1], ["t_aaa_lid", "t_aaa_nolid"])
+        self.assertEqual(man.lid_pair_heads["t_bbb"][1], ["t_bbb_lid", "t_bbb_nolid"])
+
+        # 구형 60D pos_top이 들어있는 상태에 180D 증분 추가(replace=False)해도 ValueError 없이 동작
+        man.pos_top["t_aaa_lid"] = np.zeros((14, 60), dtype=np.float32)
+        man._session_raw_maps.clear()
+        man.enroll_slot("t_aaa_lid", [e_a], cup_type="paper_cup", has_lid=True, replace=False)
+        self.assertEqual(man.pos_top["t_aaa_lid"].shape[1], RIM_FEAT_DIM)
 
 
 if __name__ == "__main__":

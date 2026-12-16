@@ -314,13 +314,29 @@ class Panel:
         self.clf = clf
         from vision.check_lid_head import CheckLidHead
 
-        # ONNX Stage-0 세션이 있으면 보조 뚜껑 구역도 공유해 추론을 ~4배 가속 (Pi 5 대응)
-        # CAM 1과 arm_cam 모두 독립적인 보조 뚜껑 확인 뱅크(check_lid_bank / arm_check_lid_bank)를 지원한다.
-        lid_stage0_fn = (
-            (lambda rgb128, _c=clf: _c._run_stage0_pair(rgb128, None)[0])
-            if clf.ort_session is not None
-            else None
-        )
+        # ONNX Stage-0 세션이 있으면 보조 뚜껑 구역도 공유해 추론을 ~4배 가속 (Pi 5 대응).
+        # _clf_lock 보호 + self.clf 동적 조회 + last_stage0_e 미오염으로 /retina.jpg 깜빡임·경합·누수 차단.
+        def _lid_stage0_fn(rgb128: np.ndarray) -> np.ndarray:
+            with self._clf_lock:
+                c = self.clf
+                sess = c.ort_session if c is not None else None
+                if sess is not None:
+                    arr = np.transpose(rgb128.astype(np.float32), (2, 0, 1))[None]
+                    _, _, _, e_side = sess.run(
+                        None,
+                        {
+                            "agentview_f32": arr,
+                            "eye_in_hand_f32": arr,
+                            "trace_av_in": c._zero_trace,
+                            "trace_eih_in": c._zero_trace,
+                            "alpha_scale": c._zero_alpha,
+                        },
+                    )
+                    return e_side[0].astype(np.float32)
+                np_s0 = c.np_stage0 if c is not None else clf.np_stage0
+            return np_s0.extract(rgb128).astype(np.float32)
+
+        lid_stage0_fn = _lid_stage0_fn if clf.ort_session is not None else None
         lid_head = CheckLidHead(stage0=clf.np_stage0, stage0_fn=lid_stage0_fn)
         if (not fake) and self.lid_bank.exists():
             loaded_lid = False
@@ -888,13 +904,17 @@ class Panel:
         return {"roi": saved}
 
     def _detect_lid_motion(self, lid_rgb: np.ndarray) -> tuple[bool, float]:
-        """보조 `check_lid` ROI 내부 프레임 변화량으로 팔 왕복(이동 중)을 감지한다."""
+        """보조 `check_lid` ROI 내부 프레임 변화량으로 팔 왕복(이동 중)을 감지한다.
+
+        리셋 직후 첫 프레임(`prev is None`)은 정지 여부가 미확인 상태이므로 기준 프레임만 저장하고
+        `moving=True`로 보류해 반동·블러 첫 프레임이 `no_cup` 등 오투표로 들어가는 사고를 차단한다.
+        """
         small = cv2.resize(lid_rgb, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
         with self._state_lock:
             prev = self._prev_lid_small
             self._prev_lid_small = small
         if prev is None:
-            return False, 0.0
+            return True, 0.0
         motion = float(np.abs(small - prev).mean())
         return (motion > self._lid_motion_thresh), motion
 
@@ -905,11 +925,17 @@ class Panel:
         using_dedicated_bank: bool = False,
         trained_head: bool = False,
         cv_acc: Optional[float] = None,
+        clear_prev: bool = False,
     ) -> None:
-        """보조 `check_lid` 구역에 팔 움직임이 감지되면 투표를 비우고 MOVING(미확정)으로 표시한다."""
+        """보조 `check_lid` 구역에 팔 움직임이 감지되면 투표를 비우고 MOVING(미확정)으로 표시한다.
+
+        연속 이동 중에는 `_prev_lid_small`을 유지(`clear_prev=False`)해야 매 2번째 틱마다
+        모션 게이트가 풀리는 1틱 발진 버그를 막을 수 있다.
+        """
         with self._state_lock:
             self.lid_voter.reset()
-            self._prev_lid_small = None
+            if clear_prev:
+                self._prev_lid_small = None
             self.check_lid = {
                 "has_roi": roi is not None,
                 "roi": list(roi) if roi is not None else None,
@@ -1028,13 +1054,20 @@ class Panel:
             c = dict(self.check_lid)
             ts = self._lid_ts
             seq = self._lid_seq
-        dedicated = bool(self.lid_head is not None and self.lid_head.is_ready)
-        trained = bool(self.lid_head is not None and self.lid_head.is_trained)
-        cv_acc = self.lid_head.cv_acc if self.lid_head is not None else None
+        with self._lid_lock:
+            dedicated = bool(self.lid_head is not None and self.lid_head.is_ready)
+            trained = bool(self.lid_head is not None and self.lid_head.is_trained)
+            cv_acc = self.lid_head.cv_acc if self.lid_head is not None else None
+            open_margin = (
+                round(float(self.lid_head.open_safety_margin), 4)
+                if self.lid_head is not None
+                else None
+            )
         if cur_roi is None:
             out = _unknown_check_lid(has_roi=False, roi=None, seq=seq, using_dedicated_bank=dedicated)
             out["trained_head"] = trained
             out["cv_acc"] = cv_acc
+            out["open_safety_margin"] = open_margin
             out["age_sec"] = 0.0
             return out
         age = max(0.0, now - ts)
@@ -1045,6 +1078,7 @@ class Panel:
         c["using_dedicated_bank"] = dedicated
         c["trained_head"] = trained
         c["cv_acc"] = cv_acc
+        c["open_safety_margin"] = open_margin
         c["age_sec"] = round(age, 2)
         return c
 
@@ -1402,10 +1436,16 @@ class Panel:
                 if has_keys
                 else {}
             )
+            bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
+        with self._lid_lock:
             lid_slot_counts = self.lid_head.slot_counts() if self.lid_head is not None else {}
             lid_cv_acc = self.lid_head.cv_acc if self.lid_head is not None else None
             lid_trained = bool(self.lid_head is not None and self.lid_head.is_trained)
-            bg_modes = len(self.clf.bg_modes_side) if self.clf else 0
+            lid_open_margin = (
+                round(float(self.lid_head.open_safety_margin), 4)
+                if self.lid_head is not None
+                else None
+            )
         return {
             "fps": round(self.fps, 1),
             "role": self.role,
@@ -1420,6 +1460,7 @@ class Panel:
             "lid_slot_counts": lid_slot_counts,
             "lid_cv_acc": lid_cv_acc,
             "lid_trained": lid_trained,
+            "lid_open_safety_margin": lid_open_margin,
             "cam_index": cam_index,
             "cam_error": cam_error,
             "recording": recording,
@@ -1597,6 +1638,9 @@ class Panel:
         reset: bool = False,
     ) -> dict:
         """Pi 제어기·암캠의 파지 성공/실패 결과를 받아 온라인 RLS를 갱신하거나 다음 재시도 탐색각을 제안한다."""
+        auto_off = None
+        if (not reset) and (offset_norm is None):
+            auto_off = self.offset_state().get("offset_norm")
         with self._state_lock:
             if reset:
                 self.pickup_rls.reset()
@@ -1605,10 +1649,9 @@ class Panel:
                 return {"ok": True, "reset": True, "n_updates": 0}
 
             if offset_norm is None:
-                off = self.offset_state().get("offset_norm")
-                if off is None:
+                if auto_off is None:
                     raise ValueError("offset_norm 이 없고 현재 감지된 컵 기준 오차도 없습니다.")
-                off_xy = (float(off[0]), float(off[1]))
+                off_xy = (float(auto_off[0]), float(auto_off[1]))
             else:
                 if not isinstance(offset_norm, (list, tuple)) or len(offset_norm) != 2:
                     raise ValueError("offset_norm 은 [dx, dy] 2개 숫자여야 합니다.")
@@ -1770,11 +1813,11 @@ async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
 const d=await res.json();
 el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A)':'✓ 하이브리드(Option B)'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
-async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const isLid=zone==='check_lid';const el=document.getElementById(isLid?'lidLearnInfo':'learnInfo');const rep=!!document.getElementById('repChk').checked||(isLid&&!!document.getElementById('lidRepChk')?.checked);
+async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const isLid=zone==='check_lid';const el=document.getElementById(isLid?'lidLearnInfo':'learnInfo');const chkEl=document.getElementById(isLid?'lidRepChk':'repChk');const rep=!!(chkEl&&chkEl.checked);
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep,zone:zone||'main'})});
 const d=await res.json();
-if(res.ok){el.className='oktxt';if(isLid){const cv=d.cv_acc!=null?`, 분리도 ${Math.round(d.cv_acc*100)}%`:'';const ft=d.trained_head?` · ${Number(d.fit_ms||0).toFixed(1)}ms 헤드 자동 보정${cv}`:' (다른 상태도 등록하면 자동 보정)';const warns=[];if(d.duplicate_warn)warns.push('동일 화면 중복');if(d.stale_cup_warn)warns.push('닫힘·해제됨도 덮어쓰기 권장');const mis=d.suspected_mislabels||[];if(mis.length)warns.push(`오라벨 의심 ${mis.length}장`);const wtxt=warns.length?` · ⚠ ${warns.join(' / ')}`:'';el.textContent=`✓ 저장됨 (누적 ${d.num_samples}장)${ft}${wtxt}`;}else{const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}}
+if(res.ok){if(rep&&chkEl)chkEl.checked=false;el.className='oktxt';if(isLid){const cv=d.cv_acc!=null?`, 분리도 ${Math.round(d.cv_acc*100)}%`:'';const ft=d.trained_head?` · ${Number(d.fit_ms||0).toFixed(1)}ms 헤드 자동 보정${cv}`:' (다른 상태도 등록하면 자동 보정)';const warns=[];if(d.duplicate_warn)warns.push('동일 화면 중복');if(d.stale_cup_warn)warns.push('닫힘·해제됨도 덮어쓰기 권장');const mis=d.suspected_mislabels||[];if(mis.length)warns.push(`오라벨 의심 ${mis.length}장`);const wtxt=warns.length?` · ⚠ ${warns.join(' / ')}`:'';el.textContent=`✓ 저장됨 (누적 ${d.num_samples}장)${ft}${wtxt}`;}else{const sk=d.skipped_encroaching?`, 침범 차단 ${d.skipped_encroaching}개`:'';el.textContent=`✓ ${d.label} 저장됨 (누적 ${d.num_samples}개, 유사도 ${d.self_sim.toFixed(2)}${sk})`;}}
 else{el.className='err';el.textContent=d.error||'학습 실패';}}catch(e){el.className='err';el.textContent='학습 요청 실패';}finally{enrollBusy=false;}}
 function enrollLid(slot){return enrollLive(slot,'check_lid');}
 async function switchCam(idx){const el=document.getElementById('camErr');el.textContent='카메라 #'+idx+' 전환 중...';
