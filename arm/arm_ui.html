@@ -137,7 +137,7 @@ label.chk{display:inline-flex;gap:5px;align-items:center;padding:6px 10px;border
 </section>
 <section class="wide" id="posec"><h2>5. 컵 위치 보정 (IK) <span class="pill" id="post"></span></h2>
 <p class="hint"><b id="polook">approach_grip</b> 에 도착하면 팔캠이 컵을 <b>기준 사진과 같은 자리</b>에 보도록 손끝을 수평으로 옮기고(높이·기울기 그대로), grip_cup·lift_cup 도 그만큼 옮깁니다 (#167). ±2 cm 자세 티칭(1-1, 티칭 보간)은 필요 없고, 두 방식은 하나만 켭니다.
-처음 한 번: ① 컵을 티칭한 자리에 두고 <b>기준 사진</b> → ② 컵을 그대로 두고 <b>축 맞추기</b> (손끝을 X·Y 로 1 cm씩 옮겨 봄) → ③ 컵을 1~2 cm 옮겨 놓고 <b>보정 시험</b>. 세 버튼 모두 pick 순서대로 천천히 가서 그 자리에서 멈춥니다.</p>
+처음 한 번: ① 컵을 티칭한 자리에 두고 <b>기준 사진</b> → ② 컵을 그대로 두고 <b>축 맞추기</b> (손끝을 X·Y 로 조금씩 옮겨 벨트 방향을 찾음, 팔캠 화면 좌우만 씀) → ③ 컵을 1~2 cm 옮겨 놓고 <b>보정 시험</b>. 세 버튼 모두 pick 순서대로 천천히 가서 그 자리에서 멈춥니다.</p>
 <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
 <label><input type="checkbox" id="poon" onchange="api('pick_offset_set',{enabled:this.checked})"> 컵 잡기(pick) 때 보정</label>
 <span>팔캠</span><input id="pourl" style="width:220px" placeholder="http://노트북IP:8766">
@@ -254,15 +254,15 @@ function wcDraw(){
 function poDraw(){
   const P=S.pick_offset_ik; if(!P){$('posec').style.display='none';return}
   const both=P.enabled&&S.pick_offset&&S.pick_offset.enabled;
-  const st=!P.enabled?['꺼짐','']:both?['티칭 보간도 켜짐 — 하나만','bad']:!P.J?['축 맞추기 필요','warn']:!P.in_pick?[`pick 순서에 ${P.look_pose} 없음`,'bad']:['켜짐','on'];
+  const st=!P.enabled?['꺼짐','']:both?['티칭 보간도 켜짐 — 하나만','bad']:!P.g?['축 맞추기 필요','warn']:!P.in_pick?[`pick 순서에 ${P.look_pose} 없음`,'bad']:['켜짐','on'];
   $('post').textContent=st[0]; $('post').className='pill '+st[1];
   $('polook').textContent=P.look_pose;
   $('poon').checked=P.enabled;
   if(document.activeElement.id!=='pourl')$('pourl').value=P.url||'';
-  const off=!!S.busy||!S.connected; $('poref').disabled=$('pocal').disabled=off; $('potest').disabled=off||!P.J;
+  const off=!!S.busy||!S.connected; $('poref').disabled=$('pocal').disabled=off; $('potest').disabled=off||!P.g;
   const f=v=>(v>=0?'+':'')+Number(v).toFixed(2), L=P.last;
   $('polast').innerHTML=L?`마지막 보정 (${L.time}): 손끝 <b>(${f(L.shift_cm[0])}, ${f(L.shift_cm[1])}) cm</b> 이동, 남은 차이 <b>${L.err_cm.toFixed(2)} cm</b> · 팔캠 차이 ${L.history.map(h=>`(${f(h.dx_cm)}, ${f(h.dy_cm)})`).join(' → ')}`:'아직 보정한 컵 없음';
-  $('poinfo').textContent=P.J?`축 맞추기 ${P.J_time||''}: 손끝 1 cm 당 팔캠 차이 X→(${P.J[0][0]}, ${P.J[1][0]}), Y→(${P.J[0][1]}, ${P.J[1][1]}) cm · 허용 ${P.tol_cm} cm · 같이 옮기는 자세 ${P.apply_poses.join('·')}`:'축 맞추기를 아직 안 했습니다';
+  $('poinfo').textContent=P.g?(()=>{const k=Math.hypot(P.g[0],P.g[1]);return `축 맞추기 ${P.g_time||''}: 벨트 방향 (X ${(P.g[0]/k).toFixed(2)}, Y ${(P.g[1]/k).toFixed(2)}), 손끝 1 cm 당 화면 ${k.toFixed(2)} cm · 미리 당기기 ${P.pre_shift_cam_cm} · 허용 ${P.tol_cm} cm · 같이 옮기는 자세 ${P.apply_poses.join('·')}`})():'축 맞추기를 아직 안 했습니다';
 }
 async function poll(){try{S=await getState(true);draw()}catch(e){$('busy').textContent='연결 끊김';$('busy').className='pill bad'}}
 poll(); setInterval(poll,700);

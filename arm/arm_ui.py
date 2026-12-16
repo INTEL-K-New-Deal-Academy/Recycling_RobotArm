@@ -1918,13 +1918,14 @@ def _pick_offset_ik_cmd(ui, name: str, body: dict) -> str:
                 nm, target = _po_go_look(arm, po)
             po.calibrate(arm, nm, target, arm.speed_carry)
         ui._start(f"컵 위치 축 맞추기 ({look})", work, ["pick"], slow=True)
-        return f"{look} 에서 손끝을 X·Y 로 {po.calib_step_cm:g} cm 씩 옮겨 봅니다"
+        return f"{look} 에서 손끝을 X·Y 로 ±{po.calib_step_cm:g} cm 씩 옮겨 벨트 방향을 찾습니다"
 
     def work(arm):                               # pick_offset_test
         with po.override(True):
             _po_go_look(arm, po)
         L = po.last or {}
-        ui.note(f"컵 위치 보정 시험: 손끝 {L.get('shift_cm')} cm, 남은 차이 {L.get('err_cm')} cm ({L.get('iters')}번 옮김)")
+        ui.note(f"컵 위치 보정 시험: 손끝 벨트 방향 {L.get('belt_cm')} cm (X·Y {L.get('shift_cm')}), "
+                f"남은 차이 {L.get('err_cm')} cm ({L.get('iters')}번 옮김)")
     ui._start(f"컵 위치 보정 시험 ({look})", work, ["pick"], slow=True)
     return f"{look} 로 가서 보정해 봅니다 (잡지는 않음)"
 

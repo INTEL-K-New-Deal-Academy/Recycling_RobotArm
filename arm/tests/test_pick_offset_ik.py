@@ -1,7 +1,8 @@
 """컵 도착 위치 보정 IK 방식 (pick_offset_ik.py, #167) 시험 — 가상 팔 + 가짜 팔캠으로 손끝 이동·닫힌 루프·축 맞추기를 확인한다.
 
-가짜 팔캠: 컵이 기준 자리에서 cup_cm 만큼 벗어나 있고, 손끝이 기준 자세(approach_grip)에서 s 만큼 옮겨 가 있으면
-화면 속 차이는 J_TRUE · (cup_cm - s) 로 보인다 (손목 카메라라 축이 돌아가 있고 축척도 다르다고 가정).
+가짜 팔캠 (12/16 실기 모습): 컵은 벨트 방향 BELT(베이스 X·Y 단위 벡터)로만 cup 만큼(진행 반대쪽이 −) 어긋난다.
+손끝이 approach_grip 에서 s 만큼 옮겨 가 있으면 화면 좌우 차이는 dx = −K · BELT·(cup·BELT − s).
+깊이 쪽(BELT 에 수직)으로 손끝이 LOSE_CM 넘게 가면 컵을 못 알아보고, |dx| > 3 이면 패널이 「허용 범위 초과」로 준다 (dx 는 줌).
 
     cd arm && python -m pytest tests -q
 """
@@ -35,8 +36,10 @@ Q = {
     "grip_cup": [0.0, -15.0, 25.0, 60.0, 0.0],
     "lift_cup": [0.0, -25.0, 25.0, 60.0, 0.0],
 }
-J_TRUE = np.array([[0.0, -1.3], [1.1, 0.2]])      # 컵 1 cm → 팔캠 차이 (cm). 축이 돌아가 있음
-J_ARM = -J_TRUE                                    # 손끝 1 cm → 팔캠 차이. 축 맞추기가 재는 값 (손끝을 옮기면 반대로 보임)
+BELT = np.array([0.6, 0.8])                        # 벨트 방향 (베이스 X·Y). 베이스 축과 어긋나 있음
+K = 3.0                                            # 손끝·컵 1 cm → 팔캠 화면 좌우 (패널 cm, 24 px = 1)
+G_TRUE = K * BELT                                  # 축 맞추기가 재는 값
+LOSE_CM = 0.6                                      # 깊이 쪽으로 이만큼 넘게 가면 컵을 놓침 (12/16 Y+1 cm 에서 놓침)
 
 
 def tip_xy(arm, name=None):
@@ -53,7 +56,7 @@ def cfg(tmp_path):
     c["weight_comp"] = {**c["weight_comp"], "enabled": False}
     c["poses"]["approach_grip"] = "approach_grip"
     c["pick_offset"] = {**c["pick_offset"], "enabled": False}      # 티칭 보간(#162)은 끔
-    c["pick_offset_ik"] = {**c["pick_offset_ik"], "enabled": True, "settle_sec": 0, "read_timeout_sec": 0.3,
+    c["pick_offset_ik"] = {**c["pick_offset_ik"], "enabled": True, "settle_sec": 0.05, "read_timeout_sec": 0.3,   # 0.5° 안 작은 이동은 도착으로 바로 나와서, 서보가 따라갈 짬을 둠
                         "state_file": str(tmp_path / "pick_offset.json")}
     return c
 
@@ -73,14 +76,20 @@ def arm(cfg, tmp_path, monkeypatch):
     pick_offset_ik._SHARED.clear()
 
 
-def fake_cam(arm, cup_cm, ok=True):
+def fake_cam(arm, cup, ok=True, limit=3.0):
     ref = tip_xy(arm, "approach_grip")
 
     def read():
         if not ok:
             return {"ok": False, "reason": "컵 미감지", "dx_cm": None, "dy_cm": None}
-        o = J_TRUE @ (np.asarray(cup_cm, float) - (tip_xy(arm) - ref))
-        return {"ok": True, "dx_cm": round(float(o[0]), 2), "dy_cm": round(float(o[1]), 2), "age_sec": 0.0}
+        s = tip_xy(arm) - ref
+        perp = s - BELT * float(BELT @ s)
+        if np.linalg.norm(perp) > LOSE_CM:
+            return {"ok": False, "reason": "컵 미감지", "dx_cm": None, "dy_cm": None}
+        dx = -K * (float(cup) - float(BELT @ s))
+        inside = abs(dx) <= limit
+        return {"ok": inside, "dx_cm": round(dx, 2), "dy_cm": 0.37, "in_range_cm": inside, "age_sec": 0.0,
+                "reason": "" if inside else f"허용 범위 초과 (±{limit:.1f} cm 밖: dx={dx:+.2f}, dy=+0.37)"}
     arm.offset.reader = read
     return ref
 
@@ -107,11 +116,18 @@ def test_shift_pose_moves_tip_flat():
     assert shift_pose(target, (0.0002, 0.0)) == target
 
 
-def test_pick_corrects_and_shifts_grip(arm):
-    """컵이 벗어나 있으면 approach_grip 에서 맞추고, grip_cup·lift_cup 도 같은 만큼 옮겨 간다"""
-    arm.offset.J = J_ARM * 0.85                      # 축 맞추기 값이 조금 틀려도 수렴
-    cup = np.array([1.5, -1.0])
+def rot(v, deg):
+    c, s_ = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    return np.array([[c, -s_], [s_, c]]) @ v
+
+
+@pytest.mark.parametrize("cup", [-2.0, -1.0, -0.3])
+def test_pick_corrects_and_shifts_grip(arm, cup):
+    """컵이 진행 반대쪽으로 어긋나 있으면 approach_grip 에서 미리 당긴 뒤 맞추고, grip_cup·lift_cup 도 같은 만큼 옮겨 간다"""
+    arm.offset.g = rot(G_TRUE * 0.85, 8)              # 축 맞추기 값이 조금 틀려도 수렴
+    arm.offset.pre_shift_cam_cm = 3.0
     fake_cam(arm, cup)
+    want = cup * BELT
     grip_ref = tip_xy(arm, "grip_cup")
     lift_ref = tip_xy(arm, "lift_cup")
     seen = {}
@@ -124,57 +140,93 @@ def test_pick_corrects_and_shifts_grip(arm):
     run_pick(arm)
     L = arm.offset.last
     assert L["err_cm"] <= arm.offset.tol_cm
-    assert np.asarray(L["shift_cm"]) == pytest.approx(cup, abs=0.4)
-    assert seen["grip_cup"] - grip_ref == pytest.approx(cup, abs=0.4)
-    assert seen["lift_cup"] - lift_ref == pytest.approx(cup, abs=0.4)
+    assert np.asarray(L["shift_cm"]) == pytest.approx(want, abs=0.3)
+    assert seen["grip_cup"] - grip_ref == pytest.approx(want, abs=0.3)
+    assert seen["lift_cup"] - lift_ref == pytest.approx(want, abs=0.3)
     arm.grip("open")                                 # 컵을 놓으면 이동량은 지운다
     assert not np.any(arm.offset.shift_cm)
 
 
 def test_cup_in_place_moves_nothing(arm):
-    arm.offset.J = J_ARM
-    fake_cam(arm, [0.05, 0.0])
+    """미리 당기지 않으면(0) 컵이 제자리일 때 한 번 보고 그대로 잡는다"""
+    arm.offset.g = G_TRUE
+    arm.offset.pre_shift_cam_cm = 0.0
+    fake_cam(arm, -0.03)
     run_pick(arm)
     assert arm.offset.last["iters"] == 0
     assert arm.offset.target_for("grip_cup", arm.bot.poses()["grip_cup"]["angles"]) is None
 
 
-def test_calibrate_finds_axes(arm):
-    """컵을 그대로 두고 손끝을 X·Y 로 옮겨 보면 J 를 잰다 (손끝을 옮기면 화면 속 차이는 반대로 바뀜)"""
-    fake_cam(arm, [0.3, 0.2])
+def test_cup_in_place_with_pre_shift_comes_back(arm):
+    """미리 당겨 봤는데 컵이 제자리면 다시 티칭 자리 근처로 돌아와 잡는다"""
+    arm.offset.g = G_TRUE
+    arm.offset.pre_shift_cam_cm = 3.0
+    fake_cam(arm, 0.0)
+    run_pick(arm)
+    assert np.linalg.norm(arm.offset.shift_cm) <= 0.15, arm.offset.last["history"]
+
+
+def test_uses_dx_even_when_panel_says_too_far(arm):
+    """안 당기고 −2 cm 컵을 보면 화면 차이 +6 이라 패널은 ok=false(허용 범위 초과)지만, dx 로 옮겨 다시 보며 맞춘다"""
+    arm.offset.g = G_TRUE
+    arm.offset.pre_shift_cam_cm = 0.0
+    fake_cam(arm, -2.0)
+    run_pick(arm)
+    assert arm.offset.last["history"][0]["dx_cm"] == pytest.approx(6.0, abs=0.1)
+    assert np.asarray(arm.offset.last["shift_cm"]) == pytest.approx(-2.0 * BELT, abs=0.3)
+
+
+def test_calibrate_finds_belt_direction(arm):
+    """컵을 그대로 두고 손끝을 X·Y 로 ±0.4 cm 옮겨 보면 벨트 방향과 크기를 잰다. 깊이 쪽으로 많이 안 가서 컵을 안 놓친다"""
+    fake_cam(arm, -0.1)
     with arm.offset.override(False):
         for k in PICK[:2]:                           # approach_grip 까지만 (패널 「축 맞추기」와 같게)
             arm.go(k)
     target = arm.bot.poses()["approach_grip"]["angles"]
-    J = arm.offset.calibrate(arm, "approach_grip", target, 4000)
-    assert J == pytest.approx(J_ARM, abs=0.15)
+    g = arm.offset.calibrate(arm, "approach_grip", target, 4000)
+    assert g == pytest.approx(G_TRUE, abs=0.25)
     assert tip_xy(arm) == pytest.approx(tip_xy(arm, "approach_grip"), abs=0.15)   # 티칭 자세로 돌아옴
     again = PickOffsetIK(arm.cfg["pick_offset_ik"])       # 파일에 남아 재시작해도 그대로
-    assert again.J == pytest.approx(J, abs=1e-3)
+    assert again.g == pytest.approx(g, abs=1e-3)
+
+
+def test_calibrate_with_big_step_loses_cup(arm):
+    """12/16 처럼 1 cm 씩 옮기면 깊이 쪽에서 컵을 놓쳐 멈춘다 (그래서 기본값이 작음)"""
+    arm.offset.calib_step_cm = 1.0
+    fake_cam(arm, 0.0)
+    target = arm.bot.poses()["approach_grip"]["angles"]
+    with pytest.raises(RobotError, match="컵 미감지"):
+        arm.offset.calibrate(arm, "approach_grip", target, 4000)
+
+
+def test_old_2x2_file_needs_new_calibration(arm, tmp_path):
+    import json
+    arm.offset.state_path.write_text(json.dumps({"enabled": True, "J": [[1, 0], [0, 1]]}), encoding="utf-8")
+    assert PickOffsetIK(arm.cfg["pick_offset_ik"]).g is None
 
 
 def test_needs_calibration_first(arm):
-    fake_cam(arm, [1.0, 0.0])
+    fake_cam(arm, -1.0)
     with pytest.raises(RobotError, match="축 맞추기"):
         run_pick(arm)
 
 
 def test_stops_when_camera_cannot_see(arm):
-    arm.offset.J = J_ARM
-    fake_cam(arm, [1.0, 0.0], ok=False)
+    arm.offset.g = G_TRUE
+    fake_cam(arm, -1.0, ok=False)
     with pytest.raises(RobotError, match="컵 미감지"):
         run_pick(arm)
 
 
 def test_stops_when_too_far(arm):
-    arm.offset.J = J_ARM
-    fake_cam(arm, [4.0, 0.0])
+    arm.offset.g = G_TRUE
+    fake_cam(arm, -5.0)
     with pytest.raises(RobotError, match="한도"):
         run_pick(arm)
 
 
 def test_disabled_keeps_teaching(arm):
-    arm.offset.J = J_ARM
+    arm.offset.g = G_TRUE
     arm.offset.enabled = False
     calls = []
     arm.offset.reader = lambda: calls.append(1) or {}
@@ -184,8 +236,8 @@ def test_disabled_keeps_teaching(arm):
 
 def test_stops_when_both_methods_on(arm):
     """티칭 보간(pick_offset, #162)과 IK 를 함께 켜면 컵을 잡으러 가지 않는다"""
-    arm.offset.J = J_ARM
-    fake_cam(arm, [1.0, 0.0])
+    arm.offset.g = G_TRUE
+    fake_cam(arm, -1.0)
     arm.pick_off.enabled = True
     with pytest.raises(RobotError, match="두 방식"):
         run_pick(arm)
