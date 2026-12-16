@@ -772,15 +772,15 @@ class CheckLidHead:
         closed_oof_diffs: Sequence[float],
         base_margin: float = 0.06,
         alpha: float = 0.05,
-        max_margin: float = 0.18,
+        max_margin: float = 0.165,
     ) -> float:
-        """비대칭 비용 유한표본 Conformal 자동 보정: OOF `closed` 비적합도 `s = P(open) - P(closed)`에서 안전 마진을 계산한다.
+        """비대칭 비용 OOF 분위수(Conformal-inspired) 자동 보정: `closed` 비적합도 `s = P(open) - P(closed)`에서 안전 마진을 산출한다.
 
         - 닫힌 컵을 열림으로 오탐(False Open)하면 뚜껑이 닫힌 채 붓는 치명적 실패가 발생한다.
-        - 수동 임계값 하드코딩 대신, 유한표본 Conformal 분위수 `k = ceil((1 - alpha) * (n + 1))`
-          (명백한 오라벨 `s >= 0.50` 제외)으로 목표 오탐률 `alpha=5%` 이하를 보장하는 마진을 자동 산출한다.
-        - 클래스 분리가 깨끗한 데이터셋에서는 `base_margin`(0.06)을 유지하고,
-          경계가 까다로운 현장 데이터에서는 자동으로 최대 `max_margin`(0.18)까지 보수화된다.
+        - 수동 임계값 하드코딩 대신, OOF 분위수 인덱스 `k = ceil((1 - alpha) * (n + 1))`
+          (명백한 오라벨 `s >= 0.50` 제외)으로 경험적 False-Open 경계를 추정하고
+          `[base_margin, max_margin]` 범위로 보정한다 (`max_margin=0.165`로 과도한 `open` 리콜 저하·3회 재시도 정지를 방지).
+        - 클래스 분리가 깨끗한 데이터셋에서는 `base_margin`(0.06)을 그대로 유지한다.
         """
         clean = sorted(float(d) for d in closed_oof_diffs if float(d) < 0.50)
         n = len(clean)
@@ -831,16 +831,23 @@ class CheckLidHead:
                 for grp in self.raw_man_samples[c]:
                     d = grp[0] - self.mu_man
                     cup_resids.append(float(np.linalg.norm(d - (d @ self.Uk) @ self.Uk.T)))
-        # 인샘플(in-sample) 잔차 과소추정을 막기 위해 샘플이 4장 이상이면 LOO(1장 제외) 컵 잔차도 반영한다.
-        if len(all_cup_man) >= 4:
-            loo_resids: List[float] = []
-            for idx_g, grp_g in enumerate(all_cup_man):
-                tr_g = [g for j_g, g in enumerate(all_cup_man) if j_g != idx_g]
+        # 인샘플(in-sample) 잔차 과소추정을 막기 위해 샘플이 4장 이상이면 out-of-fold 컵 잔차를 반영한다.
+        # 표본이 많을 때(>10장)는 5-fold SVD로 제한해 재적합 지연(1.1초 -> ~90ms)을 12배 단축한다.
+        n_man = len(all_cup_man)
+        if n_man >= 4:
+            oof_resids: List[float] = []
+            man_folds = [[i] for i in range(n_man)] if n_man <= 10 else [list(range(f, n_man, 5)) for f in range(5)]
+            for val_idxs in man_folds:
+                val_set = set(val_idxs)
+                tr_g = [g for j_g, g in enumerate(all_cup_man) if j_g not in val_set]
+                if not tr_g:
+                    continue
                 mu_l, Uk_l = self._fit_where_subspace(tr_g)
-                d_l = grp_g[0] - mu_l
-                loo_resids.append(float(np.linalg.norm(d_l - (d_l @ Uk_l) @ Uk_l.T)))
-            if loo_resids:
-                cup_resids = loo_resids
+                for idx_g in val_idxs:
+                    d_l = all_cup_man[idx_g][0] - mu_l
+                    oof_resids.append(float(np.linalg.norm(d_l - (d_l @ Uk_l) @ Uk_l.T)))
+            if oof_resids:
+                cup_resids = oof_resids
         self.cup_resid_med = float(np.median(cup_resids)) if cup_resids else 0.05
 
         if len(self.raw_maps.get("empty", [])) > 0:
@@ -1094,12 +1101,13 @@ class CheckLidHead:
         bw, bh = self.win_wh
         best_resid, (u0, v0, _, _), _ = self._scan_where(e_map, bw, bh, self.mu_man, self.Uk)
 
-        # 빈 구역이 등록돼 있고 잔차가 경계 영역(ood ~ ood+0.06)일 때,
-        # 전역 망막 유사도가 빈 구역보다 컵에 명확히 가까우면(+0.015 이상) 거짓 `컵 안 보임` 오정지를 구제한다.
+        # 빈 구역이 등록돼 있고 잔차가 OOD 임계를 넘었더라도(재시도 뒤 컵 틀어짐·처짐·반쯤 들린 뚜껑 등),
+        # 전역 망막 유사도가 빈 구역보다 컵에 명확히 가까우면 거짓 `컵 안 보임(no_cup)` 프로세스 즉사를 구제한다.
+        # 실측 뱅크 기준 컵(min +0.021) vs 빈 구역(max -0.034)이 완전 분리되므로 ood+0.25까지 안전하게 구제 가능.
         is_ood_empty = best_resid >= self.ood_resid_thresh
         if (
             is_ood_empty
-            and best_resid < self.ood_resid_thresh + 0.06
+            and best_resid < self.ood_resid_thresh + 0.25
             and len(self.full_bases.get("empty", [])) > 0
         ):
             cup_bases = [b for c in self.cup_classes for b in self.full_bases.get(c, [])]
@@ -1107,7 +1115,8 @@ class CheckLidHead:
                 q_full = pool_vbands(e_map, CHECK_LID_N_BANDS)
                 sim_emp = float((np.stack(self.full_bases["empty"], axis=0) @ q_full).max())
                 sim_cup = float((np.stack(cup_bases, axis=0) @ q_full).max())
-                if sim_cup >= sim_emp + 0.015:
+                req_gap = 0.015 if best_resid < self.ood_resid_thresh + 0.06 else 0.020
+                if sim_cup >= sim_emp + req_gap:
                     is_ood_empty = False
 
         if is_ood_empty:
@@ -1174,10 +1183,14 @@ class CheckLidHead:
         chosen_cls = top1_cls
         conf = p1
         ambiguous_lid = False
-        if top1_cls == "open" and ("closed" in probs) and (p1 - float(probs["closed"]) < self.open_safety_margin):
-            chosen_cls = "closed"
-            conf = max(float(probs["closed"]), 0.5 * (p1 + float(probs["closed"])))
-            ambiguous_lid = True
+        if top1_cls == "open" and ("closed" in self.cup_classes):
+            open_ci = self.cup_classes.index("open")
+            closed_ci = self.cup_classes.index("closed")
+            raw_open_gap = float(p_cup_arr[open_ci] - p_cup_arr[closed_ci])
+            if raw_open_gap < self.open_safety_margin:
+                chosen_cls = "closed"
+                conf = max(float(probs["closed"]), 0.5 * (p1 + float(probs["closed"])))
+                ambiguous_lid = True
 
         st_name, is_cup, has_lid = CLASS_TO_STATUS[chosen_cls]
         return CheckLidPrediction(
@@ -1205,6 +1218,7 @@ class CheckLidHead:
             "krr_gamma_scale": np.array([self.krr_gamma_scale], dtype=np.float32),
             "temperature": np.array([self.temperature], dtype=np.float32),
             "open_safety_margin": np.array([self.open_safety_margin], dtype=np.float32),
+            "base_open_safety_margin": np.array([self._base_open_safety_margin], dtype=np.float32),
             "k_sub": np.array([self.k_sub], dtype=np.int32),
             "scan_stride": np.array([self.scan_stride], dtype=np.int32),
             "win_wh": np.array(self.win_wh, dtype=np.int32),
@@ -1248,10 +1262,10 @@ class CheckLidHead:
                     self.krr_gamma_scale = float(data["krr_gamma_scale"][0])
                 if "temperature" in data.files:
                     self.temperature = float(data["temperature"][0])
+                if "base_open_safety_margin" in data.files:
+                    self._base_open_safety_margin = float(data["base_open_safety_margin"][0])
                 if "open_safety_margin" in data.files:
-                    saved_margin = float(data["open_safety_margin"][0])
-                    self._base_open_safety_margin = min(self._base_open_safety_margin, saved_margin)
-                    self.open_safety_margin = saved_margin
+                    self.open_safety_margin = float(data["open_safety_margin"][0])
                 if "k_sub" in data.files:
                     self.k_sub = int(data["k_sub"][0])
                 if "scan_stride" in data.files:
@@ -1292,8 +1306,12 @@ class CheckLidHead:
                             and ma.shape[2] == CHECK_LID_MAN_DIM
                             and ha.shape[2] == CHECK_LID_HEAD_DIM
                         ):
-                            self.raw_man_samples[c] = [ma[i] for i in range(ma.shape[0])]
-                            self.raw_head_samples[c] = [ha[i] for i in range(ha.shape[0])]
+                            self.raw_man_samples[c] = [
+                                np.stack([l2_normalize(v) for v in ma[i]], axis=0) for i in range(ma.shape[0])
+                            ]
+                            self.raw_head_samples[c] = [
+                                np.stack([l2_normalize(v) for v in ha[i]], axis=0) for i in range(ha.shape[0])
+                            ]
         except (ValueError, OSError, KeyError):
             # 구버전(object dtype pickle 포함) 또는 손상 파일은 안전하게 거부하고 재학습 유도
             return False

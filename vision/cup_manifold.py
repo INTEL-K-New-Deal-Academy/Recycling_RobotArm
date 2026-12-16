@@ -102,12 +102,36 @@ def pool_top_bands(e: np.ndarray, n_bands: int = MANIFOLD_N_BANDS, top_k: int = 
 
 
 def crop_rim_band(e: np.ndarray, u0: int, v0: int, bw: int, bh: int) -> np.ndarray:
-    """검출된 컵 창 (u0, v0, bw, bh) 기준 상단 림·뚜껑·빨대 구역만 잘라 컵 몸통 로고 간섭을 차단한다."""
-    ty0 = max(0, int(v0) - 8)
-    ty1 = min(int(e.shape[1]), max(ty0 + 8, int(v0) + min(18, max(12, int(bh) // 2))))
+    """검출된 컵 창 (u0, v0, bw, bh) 기준 상단 림·뚜껑·빨대 구역만 잘라 컵 몸통 로고 간섭을 차단한다.
+
+    빨대가 길어 `v0 < 8`에 닿을 때도 상단을 edge-padding으로 보충해 4단 수직 밴드 정렬을 일정하게 유지한다.
+    """
+    h_tot = int(e.shape[1])
+    raw_ty0 = int(v0) - 8
+    pad_top = max(0, -raw_ty0)
+    ty0 = max(0, raw_ty0)
+    target_h = 8 + min(18, max(12, int(bh) // 2))
+    ty1 = min(h_tot, max(ty0 + 8, int(v0) + (target_h - 8)))
     ux0 = max(0, min(int(e.shape[2]) - 1, int(u0)))
     ux1 = min(int(e.shape[2]), max(ux0 + 1, ux0 + int(bw)))
-    return e[:, ty0:ty1, ux0:ux1]
+    patch = e[:, ty0:ty1, ux0:ux1]
+    if pad_top > 0 and patch.shape[1] > 0:
+        patch = np.pad(patch, ((0, 0), (pad_top, 0), (0, 0)), mode="edge")
+    return patch
+
+
+def _lid_pair_group_key(label: str, meta: Dict[str, Any]) -> str:
+    """뚜껑 O/X 쌍 전용 림 헤드의 격리 키를 반환한다.
+
+    콘솔 슬롯(`t_<id>_lid` / `t_<id>_nolid`)은 타깃 ID별로 격리해 다중 타깃 등록 시
+    서로 다른 컵의 ID가 덮어써지는 충돌을 원천 차단하고, 일반 슬롯은 `cup_type`으로 묶는다.
+    """
+    s = str(label or "")
+    if s.startswith("t_"):
+        parts = s.split("_")
+        if len(parts) >= 3 and parts[-1] in ("lid", "nolid"):
+            return "_".join(parts[:-1])
+    return str(meta.get("cup_type", "paper_cup"))
 
 
 def _solve_balanced_krr(
@@ -486,7 +510,9 @@ class ManifoldRidgeEngine:
         if (not replace) and (label in self.pos_man):
             m_arr = np.concatenate([self.pos_man[label], m_arr], axis=0)
             h_arr = np.concatenate([self.pos_head[label], h_arr], axis=0)
-            t_arr = np.concatenate([self.pos_top[label], t_arr], axis=0)
+            prev_t = self.pos_top.get(label)
+            if prev_t is not None and prev_t.ndim == 2 and prev_t.shape[1] == t_arr.shape[1]:
+                t_arr = np.concatenate([prev_t, t_arr], axis=0)
             wh_list = list(self.pos_boxes.get(label, [])) + wh_list
             raw_cnt = int(self.pos_raw_counts.get(label, 0)) + raw_cnt
 
@@ -572,14 +598,14 @@ class ManifoldRidgeEngine:
             self.W_ridge = None
             self.b_ridge = None
 
-        # 동일 cup_type 내 뚜껑 O/X 쌍 전용 상단 림 헤드 (로고 간섭 차단: 180D rim KRR / 구형 60D 호환)
+        # 동일 타깃(또는 cup_type) 내 뚜껑 O/X 쌍 전용 상단 림 헤드 (로고 간섭 차단: 180D rim KRR / 구형 60D 호환)
         self.lid_pair_heads = {}
-        by_type: Dict[str, List[str]] = {}
+        by_group: Dict[str, List[str]] = {}
         for lbl in self.cup_labels:
             meta = self.pos_meta.get(lbl, {})
             if meta.get("has_lid") is not None:
-                by_type.setdefault(str(meta.get("cup_type", "paper_cup")), []).append(lbl)
-        for ctype, lbls in by_type.items():
+                by_group.setdefault(_lid_pair_group_key(lbl, meta), []).append(lbl)
+        for gkey, lbls in by_group.items():
             lids = {bool(self.pos_meta[l]["has_lid"]) for l in lbls}
             if len(lbls) >= 2 and len(lids) == 2:
                 dims = {int(self.pos_top[l].shape[1]) for l in lbls if l in self.pos_top and self.pos_top[l].ndim == 2}
@@ -587,12 +613,12 @@ class ManifoldRidgeEngine:
                     xt = np.concatenate([self.pos_top[l] for l in lbls], axis=0)
                     yt = np.concatenate([np.full(len(self.pos_top[l]), i, dtype=np.int32) for i, l in enumerate(lbls)], axis=0)
                     X_sup, alpha, b_k, gamma = _solve_balanced_krr(xt, yt, k=len(lbls), reg=0.01, gamma_scale=1.5)
-                    self.lid_pair_heads[ctype] = ("rim_krr", list(lbls), X_sup, alpha, b_k, gamma)
+                    self.lid_pair_heads[gkey] = ("rim_krr", list(lbls), X_sup, alpha, b_k, gamma)
                 elif len(dims) == 1:
                     xt = np.concatenate([self.pos_top[l] for l in lbls], axis=0)
                     yt = np.concatenate([np.full(len(self.pos_top[l]), i, dtype=np.int32) for i, l in enumerate(lbls)], axis=0)
                     mu_t, W_t, b_t = solve_balanced_ridge(xt, yt, k=len(lbls), reg=self.reg_lambda)
-                    self.lid_pair_heads[ctype] = ("top3_linear", list(lbls), mu_t, W_t, b_t)
+                    self.lid_pair_heads[gkey] = ("top3_linear", list(lbls), mu_t, W_t, b_t)
 
     def predict(
         self,
@@ -698,9 +724,10 @@ class ManifoldRidgeEngine:
                 lbl = self.cup_labels[cls_idx]
                 margin = float(max(0.0, float(logits[l_ord[0]] - logits[l_ord[1]])))
 
-                ctype = str(self.pos_meta.get(lbl, {}).get("cup_type", ""))
-                if ctype in self.lid_pair_heads:
-                    head_entry = self.lid_pair_heads[ctype]
+                gkey = _lid_pair_group_key(lbl, self.pos_meta.get(lbl, {}))
+                if gkey in self.lid_pair_heads:
+                    head_entry = self.lid_pair_heads[gkey]
+                    dbg["lid_head_mode"] = head_entry[0]
                     if head_entry[0] == "rim_krr":
                         _, p_lbls, X_sup, alpha, b_k, gamma = head_entry
                         q_rim = pool_vbands_mean_max(crop_rim_band(e_side, u0, v0, w, h), n_bands=RIM_N_BANDS)
