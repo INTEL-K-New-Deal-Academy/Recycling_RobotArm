@@ -201,3 +201,17 @@ def test_panel_state_and_both_on_guard(arm, monkeypatch):
     ui.cfg = {**arm.cfg, "pick_offset": {**arm.cfg["pick_offset"], "enabled": True}}
     with pytest.raises(RobotError, match="티칭 보간"):
         ui.cmd("pick_offset_set", {"enabled": True})
+
+
+def test_http_error_shows_panel_reason(monkeypatch):
+    """팔캠 패널이 400 으로 거절하면 본문의 이유를 그대로 보여 준다 (12/16 실기: 컵 미등록)"""
+    import io
+    import urllib.error
+    import pick_offset_ik
+
+    def fake_urlopen(req, timeout=0):
+        body = io.BytesIO('{"ok": false, "error": "먼저 컵을 등록하세요"}'.encode())
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
+    monkeypatch.setattr(pick_offset_ik.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RobotError, match="먼저 컵을 등록하세요"):
+        pick_offset_ik._http_json("http://127.0.0.1:9/pickup-ref", {})

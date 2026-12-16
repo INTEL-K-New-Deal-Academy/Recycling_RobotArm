@@ -24,6 +24,7 @@ import json
 import logging
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -48,8 +49,16 @@ _LOCK = threading.Lock()
 def _http_json(url: str, body: Optional[dict] = None, timeout: float = 1.5) -> dict:
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:      # 팔캠 패널이 거절한 이유(본문 error·msg)를 그대로 보여 준다
+        try:
+            d = json.loads(e.read() or b"{}")
+            why = d.get("error") or d.get("msg") or d.get("reason") or ""
+        except (ValueError, OSError):
+            why = ""
+        raise RobotError(f"팔캠이 거절했습니다 (HTTP {e.code}): {why or e.reason}") from None
 
 
 def shift_pose(target: dict, shift_m, max_jump_deg: float = MAX_JOINT_STEP_DEG) -> dict:
