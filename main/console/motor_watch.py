@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import threading
+
 from main.console.pi_link import GRIPPER_ID
 
 # ── 기준값 (CLAUDE.md 4.2). 12/16 실측: 쉴 때 32~34℃, 300 g 컵을 들고 멈췄을 때 부하 최대 324 ──────
@@ -21,22 +23,34 @@ DANGER, WARN = "danger", "warn"
 class MotorWatch:
     def __init__(self, note=lambda _msg: None):
         self.note = note
+        self._lock = threading.Lock()          # Pi 읽기 스레드(update)와 화면 요청 스레드(alerts)가 함께 쓴다
         self._seen: dict[tuple, int] = {}      # 이상이 연달아 보인 횟수
         self._ok: dict[tuple, int] = {}        # 경고가 뜬 뒤 연달아 정상인 횟수
         self._alerts: dict[tuple, dict] = {}   # 지금 떠 있는 경고
 
     def alerts(self) -> list[dict]:
         """화면에 보낼 경고. 위험한 것부터"""
-        return sorted(list(self._alerts.values()), key=lambda a: a["level"] != DANGER)
+        with self._lock:
+            now = list(self._alerts.values())
+        return sorted(now, key=lambda a: a["level"] != DANGER)
 
     def reset(self) -> None:
         """팔 시험 패널과 연결이 끊겨 모터 상태를 모를 때 (연결 끊김은 콘솔이 따로 알린다)"""
-        self._seen, self._ok, self._alerts = {}, {}, {}
+        with self._lock:
+            self._seen, self._ok, self._alerts = {}, {}, {}
 
     def update(self, arm: dict, running: bool) -> None:
         """arm: pi_link._norm() 의 "arm". running: 자동 운전·복귀 중인지"""
         if not arm.get("connected"):
             return self.reset()
+        with self._lock:
+            notes = self._update(arm, running)
+        for msg in notes:      # 알림은 잠금을 푼 뒤에 남긴다 (터미널 출력이 막혀도 화면 요청은 멈추지 않게)
+            self.note(msg)
+
+    def _update(self, arm: dict, running: bool) -> list[str]:
+        """경고를 새로 고치고 남길 알림을 돌려준다. self._lock 을 잡고 부른다"""
+        notes: list[str] = []
         found = self._find(arm.get("joints") or [], running)
         for key in set(self._seen) - set(found):
             del self._seen[key]
@@ -47,13 +61,14 @@ class MotorWatch:
             if old is None and self._seen[key] < ON_COUNT[key[0]]:
                 continue
             if old is None or old["level"] != alert["level"]:
-                self.note(f"모터 경고: {alert['title']} — {alert['hint']}")
+                notes.append(f"모터 경고: {alert['title']} — {alert['hint']}")
             self._alerts[key] = alert
         for key in set(self._alerts) - set(found):
             self._ok[key] = self._ok.get(key, 0) + 1
             if self._ok[key] >= OFF_COUNT:
-                self.note(f"모터 경고 해제: {self._alerts.pop(key)['name']}")
+                notes.append(f"모터 경고 해제: {self._alerts.pop(key)['name']}")
                 del self._ok[key]
+        return notes
 
     def _find(self, joints: list[dict], running: bool) -> dict[tuple, dict]:
         found: dict[tuple, dict] = {}

@@ -77,3 +77,18 @@ def test_fake_arm_reports_temp_and_load():
     f.ensure_connected()
     f.temps[6] = 62
     assert feed(MotorWatch(), f.status()["arm"], 2, running=False)[0]["level"] == "danger"
+
+
+def test_note_runs_outside_lock():
+    """알림을 남기는 중에도 화면 요청(alerts)이 기다리지 않는다"""
+    free = []
+
+    def note(_msg):
+        free.append(w._lock.acquire(timeout=1))
+        if free[-1]:
+            w._lock.release()
+
+    w = MotorWatch(note)
+    feed(w, arm(j1={"temp": 65}), 2)
+    feed(w, arm(), 3)
+    assert free == [True, True]                                      # 경고, 해제
