@@ -673,55 +673,56 @@ class Panel:
         d_cw = max(1, int(round(cw * scale_d)))
         d_ch = max(1, int(round(ch * scale_d)))
 
-        if roi is not None:                              # 판별 구역 (노란 테두리)
-            cv2.rectangle(disp, (d_ox, d_oy), (d_ox + d_cw - 1, d_oy + d_ch - 1), (0, 215, 255), 2)
-            # "ROI" 배지는 우측 하단 안쪽에 배치해 상단 컵 라벨과 절대 겹치지 않게 분리
-            roi_lbl = "ROI"
-            (rw, rh), rbase = cv2.getTextSize(roi_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            rx1 = min(w - 2, d_ox + d_cw - 3)
-            ry1 = min(h - 2, d_oy + d_ch - 3)
-            rx0 = max(2, rx1 - rw - 8)
-            ry0 = max(2, ry1 - rh - rbase - 4)
-            cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
-            cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
+        if self.role != "arm_cam":
+            if roi is not None:                          # 판별 구역 (노란 테두리)
+                cv2.rectangle(disp, (d_ox, d_oy), (d_ox + d_cw - 1, d_oy + d_ch - 1), (0, 215, 255), 2)
+                # "ROI" 배지는 우측 하단 안쪽에 배치해 상단 컵 라벨과 절대 겹치지 않게 분리
+                roi_lbl = "ROI"
+                (rw, rh), rbase = cv2.getTextSize(roi_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                rx1 = min(w - 2, d_ox + d_cw - 3)
+                ry1 = min(h - 2, d_oy + d_ch - 3)
+                rx0 = max(2, rx1 - rw - 8)
+                ry0 = max(2, ry1 - rh - rbase - 4)
+                cv2.rectangle(disp, (rx0, ry0), (rx1, ry1), (0, 175, 220), -1)
+                cv2.putText(disp, roi_lbl, (rx0 + 4, ry1 - rbase - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
 
-        with self._state_lock:
-            pref = self.pickup_ref
-        if pref is not None:                             # 픽업 기준점 (시안 십자선)
-            px = int(round(pref.ref_center_norm[0] * w))
-            py = int(round(pref.ref_center_norm[1] * h))
-            cv2.drawMarker(disp, (px, py), (255, 220, 40), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+            with self._state_lock:
+                pref = self.pickup_ref
+            if pref is not None:                         # 픽업 기준점 (시안 십자선)
+                px = int(round(pref.ref_center_norm[0] * w))
+                py = int(round(pref.ref_center_norm[1] * h))
+                cv2.drawMarker(disp, (px, py), (255, 220, 40), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
 
-        items = res if isinstance(res, list) else ([res] if res is not None else [])
-        sx, sy = d_cw / 128.0, d_ch / 128.0
-        for item in items:
-            # 화면 오버레이(어노테이션)는 등록 컵(is_cup=True)만 깔끔하게 표시하고,
-            # 비컵/오답(OTHER_TRASH)은 박스 없이 우측 상태창·GET /cup·.jsonl 로그에만 기록한다.
-            if item is None or (not item.is_cup) or not any(item.bbox):
-                continue
-            u0, v0, u1, v1 = item.bbox
-            p0 = (d_ox + int(u0 * sx), d_oy + int(v0 * sy))
-            p1 = (d_ox + int(u1 * sx), d_oy + int(v1 * sy))
-            color = (60, 210, 80)
-            cv2.rectangle(disp, p0, p1, color, 2)
+            items = res if isinstance(res, list) else ([res] if res is not None else [])
+            sx, sy = d_cw / 128.0, d_ch / 128.0
+            for item in items:
+                # 화면 오버레이(어노테이션)는 등록 컵(is_cup=True)만 깔끔하게 표시하고,
+                # 비컵/오답(OTHER_TRASH)은 박스 없이 우측 상태창·GET /cup·.jsonl 로그에만 기록한다.
+                if item is None or (not item.is_cup) or not any(item.bbox):
+                    continue
+                u0, v0, u1, v1 = item.bbox
+                p0 = (d_ox + int(u0 * sx), d_oy + int(v0 * sy))
+                p1 = (d_ox + int(u1 * sx), d_oy + int(v1 * sy))
+                color = (60, 210, 80)
+                cv2.rectangle(disp, p0, p1, color, 2)
 
-            lbl = f"{item.status} {item.confidence:.2f}"
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            fscale = 0.58
-            (tw, th), tbase = cv2.getTextSize(lbl, font, fscale, 2)
-            pad_x, pad_y = 6, 4
-            pill_w = tw + 2 * pad_x
-            pill_h = th + tbase + 2 * pad_y
-            # 박스 바로 위 여백이 충분하면 바깥 위쪽에, 화면 상단에 딱 붙었으면 박스 안쪽 상단(테두리 아래 4px)에 배치
-            lx0 = max(2, min(p0[0], w - pill_w - 2))
-            if p0[1] - pill_h - 4 >= 2:
-                ly1 = p0[1] - 4
-                ly0 = ly1 - pill_h
-            else:
-                ly0 = min(h - pill_h - 2, p0[1] + 4)
-                ly1 = ly0 + pill_h
-            cv2.rectangle(disp, (lx0, ly0), (lx0 + pill_w, ly1), (22, 130, 52), -1)
-            cv2.putText(disp, lbl, (lx0 + pad_x, ly1 - pad_y - tbase + 1), font, fscale, (255, 255, 255), 2, cv2.LINE_AA)
+                lbl = f"{item.status} {item.confidence:.2f}"
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                fscale = 0.58
+                (tw, th), tbase = cv2.getTextSize(lbl, font, fscale, 2)
+                pad_x, pad_y = 6, 4
+                pill_w = tw + 2 * pad_x
+                pill_h = th + tbase + 2 * pad_y
+                # 박스 바로 위 여백이 충분하면 바깥 위쪽에, 화면 상단에 딱 붙었으면 박스 안쪽 상단(테두리 아래 4px)에 배치
+                lx0 = max(2, min(p0[0], w - pill_w - 2))
+                if p0[1] - pill_h - 4 >= 2:
+                    ly1 = p0[1] - 4
+                    ly0 = ly1 - pill_h
+                else:
+                    ly0 = min(h - pill_h - 2, p0[1] + 4)
+                    ly1 = ly0 + pill_h
+                cv2.rectangle(disp, (lx0, ly0), (lx0 + pill_w, ly1), (22, 130, 52), -1)
+                cv2.putText(disp, lbl, (lx0 + pad_x, ly1 - pad_y - tbase + 1), font, fscale, (255, 255, 255), 2, cv2.LINE_AA)
 
         # 보조 뚜껑 확인 구역 (`check_lid`, 시안 테두리 + 우측 하단 LID ROI 배지)
         if lid_roi is not None and lid_box is not None:
@@ -1698,8 +1699,8 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <span style="font-size:13px;font-weight:600">👁 AI 인공 망막 시점 (Stage 0 · 20ch)</span>
 <span class="dim">DoG 4 · V1 Gabor 8 · 색대립 4 · 광택/투명 4</span></div>
 <img id="retImg" alt="AI 인공 망막 20채널 실시간 뷰" style="max-width:420px;margin:0 auto;border:1px solid #262c35"></div></section>
-<div class="side">
-<section class="card">
+<div class="side" id="sideCol">
+<section class="card" id="mainCard">
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
 <h2 style="margin:0">② 인식 · 실시간 학습</h2><span id="cupBadge"></span></div>
 <div class="big" id="label">-</div>
@@ -1727,14 +1728,14 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button onclick="calScale2cm()">📏 +2cm 스케일 보정</button>
 <button onclick="resetPickupRls()">보정 RLS 초기화</button></div>
 <div class="dim" id="bgInfo" style="margin-top:4px"></div></details></section>
-<section class="card">
+<section class="card" id="cupCard">
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
 <h2 style="margin:0">③ 메인 전달값 (GET /cup)</h2><a class="link" href="/cup" target="_blank">/cup 열기 ↗</a></div>
 <div id="cupRows"></div>
 <details><summary>원본 JSON 보기</summary><pre class="json" id="cupJson">{}</pre></details></section>
 <section class="card" id="lidCard">
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-<h2 style="margin:0">④ 뚜껑 해제 확인 (보조 ROI)</h2><span id="lidBadge"></span></div>
+<h2 style="margin:0" id="lidTitle">④ 뚜껑 해제 확인 (보조 ROI)</h2><span id="lidBadge"></span></div>
 <div class="bar" style="margin-top:0">
 <button onclick="startLidRoi()">뚜껑 확인 구역 지정</button>
 <button onclick="setLidRoi(null)">구역 해제</button>
@@ -1744,12 +1745,13 @@ a.link{color:#6eb5ff;text-decoration:none;font-size:12px}
 <button class="btn-lid" onclick="enrollLid('paper_cup_with_lid')">+ 뚜껑 닫힘</button>
 <button class="btn-nolid" onclick="enrollLid('paper_cup_no_lid')">+ 뚜껑 해제됨</button>
 <button class="btn-neg" onclick="enrollLid('not_cup')">✕ 빈 구역</button></div>
+<label class="dim" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer"><input id="lidRepChk" type="checkbox"> 기존 뚜껑 슬롯 덮어쓰기</label>
 <div id="lidSlotInfo" class="dim msg"></div>
 <div id="lidLearnInfo" class="dim msg"></div></section>
 </div></main><script>
 function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function row(k,v){return `<div class="row"><span class="dim">${escHtml(k)}</span><span>${escHtml(v)}</span></div>`}
-let lastCamIdx=null,isRec=false,isBgFree=false,enrollBusy=false;
+let lastCamIdx=null,isRec=false,isBgFree=false,enrollBusy=false,armLayoutDone=false;
 let showRetina=false,retTimer=null,retLoading=false;
 function refreshRetina(){if(!showRetina||retLoading)return;retLoading=true;
 const img=document.getElementById('retImg'),tmp=new Image();
@@ -1767,7 +1769,7 @@ async function toggleBgFree(){const el=document.getElementById('bgInfo');
 try{const res=await fetch('/bg-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bg_free:!isBgFree})});
 const d=await res.json();
 el.textContent=res.ok?(d.bg_free?'✓ 배경 무관 공명(Option A)':'✓ 하이브리드(Option B)'):(d.error||'모드 전환 실패');}catch(e){el.textContent='모드 전환 요청 실패';}}
-async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const isLid=zone==='check_lid';const el=document.getElementById(isLid?'lidLearnInfo':'learnInfo');const rep=!!document.getElementById('repChk').checked;
+async function enrollLive(slot,zone){if(enrollBusy)return;enrollBusy=true;const isLid=zone==='check_lid';const el=document.getElementById(isLid?'lidLearnInfo':'learnInfo');const rep=!!document.getElementById('repChk').checked||(isLid&&!!document.getElementById('lidRepChk')?.checked);
 el.className='dim';el.textContent='학습 중... (물체를 가만히 두세요)';
 try{const res=await fetch('/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,replace:rep,zone:zone||'main'})});
 const d=await res.json();
@@ -1794,9 +1796,15 @@ document.getElementById('btnLid').style.display=isArm?'none':'';
 document.getElementById('btnNoLid').style.display=isArm?'none':'';
 document.getElementById('btnCupOnly').style.display=isArm?'':'none';
 document.getElementById('btnCupOnly').textContent='+ 컵 있음 (파지 O)';
-document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';}
+document.getElementById('btnNeg').textContent=isArm?'✕ 컵 없음 (빈손)':'✕ 컵 아님';
+if(isArm&&!armLayoutDone){armLayoutDone=true;
+const side=document.getElementById('sideCol'),lidCard=document.getElementById('lidCard');
+document.getElementById('lidTitle').textContent='② 암캠 뚜껑 해제 확인 (LID ROI)';
+side.insertBefore(lidCard,side.firstChild);
+document.getElementById('mainCard').style.display='none';
+document.getElementById('cupCard').style.display='none';}}
 document.getElementById('lidCard').style.display='';
-document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(s.roi?' · ROI':'')+(s.lid_roi?' · LID ROI':'');
+document.getElementById('cam').textContent=`${s.role?'['+s.role+'] ':''}${s.camera} · ${s.fps} fps`+(!isArm&&s.roi?' · ROI':'')+(s.lid_roi?' · LID ROI':'');
 if(s.cam_index!=null&&s.cam_index!==lastCamIdx){lastCamIdx=s.cam_index;document.getElementById('camNum').value=s.cam_index;}
 if(s.cam_error)document.getElementById('camErr').textContent=s.cam_error;
 isRec=!!s.recording;isBgFree=!!s.bg_free;
