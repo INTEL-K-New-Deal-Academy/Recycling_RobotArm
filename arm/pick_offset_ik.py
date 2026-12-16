@@ -230,9 +230,13 @@ class PickOffsetIK:
             arm._go_goal(f"{name} ({label})", shift_pose(target, shift / 100), speed)
         else:
             arm._go_goal(f"{name} ({label})", target, speed)
-        settled = time.time()
         time.sleep(self.settle_sec)
-        return self.read(after=settled + self.settle_sec)
+        # 목표 = 지금 위치로 다시 잡아 고정한다. 12/16 실기: 목표 근처에서 서보가 미세하게 떨어(팔캠 「이동 중」)
+        # 컵을 확정하지 못하다가, 오류로 멈춰 bot.stop() 이 불리자 바로 인식됐다
+        arm.bot.stop()
+        held = time.time()
+        time.sleep(self.settle_sec)
+        return self.read(after=held + self.settle_sec)
 
     def correct(self, arm, name: str, target: dict, speed: int) -> dict:
         """look_pose(approach_grip) 에 티칭값 그대로 도착한 직후: 벨트 방향으로 미리 당긴 뒤,
@@ -251,7 +255,10 @@ class PickOffsetIK:
                                  "컵 위치를 확인하세요")
             if i == 0 and abs(t) < 0.05:
                 time.sleep(self.settle_sec)
-                o = self.read(after=time.time())
+                arm.bot.stop()
+                held = time.time()
+                time.sleep(self.settle_sec)
+                o = self.read(after=held + self.settle_sec)
             else:
                 o = self._look(arm, name, target, speed, t * u, "위치 보정")
             history.append({"dx_cm": round(o, 2), "shift_cm": round(t, 2)})
