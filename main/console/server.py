@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from main.console.motor_watch import MotorWatch  # noqa: E402
 from main.console.pi_link import PiError, make_arm  # noqa: E402
 from main.console.portal import Portal  # noqa: E402
 from main.console.runner import Runner  # noqa: E402
@@ -81,6 +82,7 @@ class Console:
         self.pi_status: dict = {}
         self.pi_error = ""
         self.runner = Runner(self.pi, self.vision, self.store, self.note)
+        self.motors = MotorWatch(self.note)            # 모터 과열·과부하·응답 없음 경고 (알림만, 운전은 멈추지 않음)
         self.sessions: dict[str, float] = {}
         self.fail = {"n": 0, "until": 0.0}
         self.dev = bool(args.fake or args.arm == "fake")
@@ -166,6 +168,14 @@ class Console:
                     self.note(f"팔 시험 패널 연결 안 됨: {e}")
                 self.pi_error = str(e)
                 self.pi_status = {}
+            try:
+                if self.pi_error:
+                    self.motors.reset()
+                else:
+                    self.motors.update(self.pi_status.get("arm", {}),
+                                       self.runner.snapshot()["mode"] in ("running", "recovering"))
+            except Exception as e:  # noqa: BLE001 — 경고를 못 만들어도 상태 읽기는 계속한다
+                self.dev_log(f"모터 상태 확인 실패: {e}")
             self._stop.wait(PI_POLL_SEC)
 
     # ── 로그인 ──────────────────────────────────────────────────────────
@@ -205,7 +215,7 @@ class Console:
                    "arm_connected": bool(st.get("arm", {}).get("connected")), "panel": st.get("panel"),
                    "teach": st.get("teach", {}),
                    "joints_online": sum(1 for j in joints if j.get("online")), "joints": len(joints),
-                   "torque_on": _torque_state(joints)},
+                   "torque_on": _torque_state(joints), "alerts": self.motors.alerts()},
             "run": self.runner.snapshot(),
             "last_apply": self.last_apply,
             "log": list(self.log)[:40],

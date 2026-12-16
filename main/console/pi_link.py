@@ -52,7 +52,8 @@ def _norm(st: dict) -> dict:
     """팔 시험 패널 /api/state → 콘솔이 쓰는 모양"""
     ok = bool(st.get("ok"))
     joints = [{"id": j.get("id"), "name": j.get("name"), "online": ok and j.get("deg") is not None,
-               "torque_enabled": j.get("torque") if ok else None} for j in st.get("joints") or []]
+               "torque_enabled": j.get("torque") if ok else None,
+               "temp": j.get("temp"), "load": j.get("load")} for j in st.get("joints") or []]
     step_poses = st.get("step_poses") or {}
     auto = st.get("auto") or {}
     return {
@@ -153,6 +154,8 @@ class FakeArm:
         self.last_run: dict | None = None
         self.log: list[str] = []
         self._cancel = threading.Event()
+        self.temps = {i: 33 for i in range(1, 7)}    # 가상 모터 온도(℃)·부하. 모터 경고 시험 때 바꿔 쓴다
+        self.loads = {i: 0 for i in range(1, 7)}
 
     def _note(self, msg: str) -> str:
         self.log = (self.log + [time.strftime("%H:%M:%S ") + msg])[-200:]
@@ -161,6 +164,7 @@ class FakeArm:
     def status(self) -> dict:
         return _norm({"ok": self.connected, "connected": self.connected, "busy": self.busy, "belt_on": self.belt,
                       "joints": [{"id": i, "name": str(i), "deg": 0.0,
+                                  "temp": self.temps[i], "load": self.loads[i],
                                   "torque": self.grip_on if i == GRIPPER_ID else self.torque_on} for i in range(1, 7)],
                       "step_poses": self.STEP_POSES, "last_run": self.last_run, "log": self.log, "panel": False,
                       "speed_pct": None, "pose_speeds": {"approach_cup": 30, "hook_ready": 10},
