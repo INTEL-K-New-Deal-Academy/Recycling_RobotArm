@@ -900,6 +900,48 @@ class TestDualVisionIntegration(unittest.TestCase):
             self.assertTrue(reloaded.load(bank_path))
             self.assertGreaterEqual(reloaded.ood_resid_thresh, 0.25)
 
+    def test_check_lid_v5_nonlinear_krr_multimode_straws_and_legacy_bank_compat(self) -> None:
+        """비선형 RBF+Cos² 커널 Ridge: 다중 모드(검은/빨간 빨대 닫힘 vs 열림) 분리 및 기존 v5 실기 뱅크 무변경 호환 검증."""
+        import cv2
+        import numpy as np
+
+        def _make_cup(kind: str, straw_rgb=(25, 25, 28), dx: int = 0, seed: int = 0) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            img = np.full((180, 180, 3), (145, 145, 148), dtype=np.uint8)
+            cx, cy = 90 + dx, 92
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, 140, 230, (245, 246, 248), 14)
+            cv2.ellipse(img, (cx, cy + 12), (56, 42), 0, -50, 40, (245, 246, 248), 14)
+            cv2.ellipse(img, (cx, cy + 20), (38, 28), 0, 0, 360, (185, 42, 34), -1)
+            cv2.ellipse(img, (cx, cy - 6), (40, 26), 0, 0, 360, (240, 240, 242), -1)
+            if kind == "open":
+                cv2.ellipse(img, (cx, cy - 6), (34, 21), 0, 0, 360, (48, 42, 40), -1)
+            else:
+                cv2.ellipse(img, (cx, cy - 6), (37, 24), 0, 0, 360, (226, 228, 232), -1)
+                cv2.line(img, (cx, cy - 6), (cx + 4, cy - 42), straw_rgb, 6)
+            return np.clip(img.astype(np.float32) + rng.normal(0.0, 2.5, img.shape), 0, 255).astype(np.uint8)
+
+        head = CheckLidHead()
+        # 닫힘: 검은 빨대 3장 + 빨간 빨대 3장 (다중 모드)
+        closed_frames = (
+            [_make_cup("closed", (25, 25, 28), dx=(i - 1) * 4, seed=10 + i) for i in range(3)]
+            + [_make_cup("closed", (205, 38, 34), dx=(i - 1) * 4, seed=20 + i) for i in range(3)]
+        )
+        open_frames = [_make_cup("open", dx=(i - 2) * 3, seed=30 + i) for i in range(6)]
+        head.enroll("closed", closed_frames, replace=True)
+        info = head.enroll("open", open_frames, replace=True)
+        self.assertGreaterEqual(float(info["cv_acc"]), 0.99)
+        self.assertTrue(head.predict(_make_cup("closed", (25, 25, 28), dx=6, seed=91)).has_lid is True)
+        self.assertTrue(head.predict(_make_cup("closed", (205, 38, 34), dx=-6, seed=92)).has_lid is True)
+        self.assertTrue(head.predict(_make_cup("open", dx=6, seed=93)).lid_removed)
+
+        # 저장소에 배포된 기존 v5 실기 암캠 뱅크가 파일 변경 없이 즉시 로드되고 CV >= 0.90 달성
+        repo_arm_bank = Path(__file__).resolve().parents[2] / "main" / "console" / "lid_default" / "arm_check_lid_bank.npz"
+        if repo_arm_bank.exists():
+            real_head = CheckLidHead()
+            self.assertTrue(real_head.load(repo_arm_bank))
+            self.assertIsNotNone(real_head.cv_acc)
+            self.assertGreaterEqual(float(real_head.cv_acc), 0.90)
+
 
 if __name__ == "__main__":
     unittest.main()
