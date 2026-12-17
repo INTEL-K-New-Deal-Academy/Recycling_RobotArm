@@ -39,7 +39,7 @@ from main.console.pi_link import PiError, make_arm  # noqa: E402
 from main.console.portal import Portal  # noqa: E402
 from main.console.runner import Runner  # noqa: E402
 from main.console.store import DefaultSet, Store, StoreError, has_cup  # noqa: E402
-from main.console.vision_link import VisionLink  # noqa: E402
+from main.console.vision_link import ARM_FPS, VisionLink  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -70,7 +70,7 @@ class Console:
             arm_cam = None
         self.vision = VisionLink(cam, args.fake or args.cam == "fake", int(cfg.get("width", 640)),
                                  int(cfg.get("height", 480)), BANK_FILE, fps=int(cfg.get("fps", 15)),
-                                 arm_camera=arm_cam)
+                                 arm_camera=arm_cam, arm_fps=getattr(args, "arm_fps", ARM_FPS))
         if self.vision.error:
             self.note(self.vision.error)
         if getattr(self.vision, "arm_error", ""):
@@ -501,6 +501,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cam", default="real", choices=["real", "fake"], help="CAM 1 만 가상으로")
     ap.add_argument("--camera", type=int, default=None, help="CAM 1 카메라 번호 (기본 vision/config.yaml)")
     ap.add_argument("--arm-camera", type=int, default=None, help="암캠 카메라 번호 (기본 vision/config.yaml, -1=암캠 끄기)")
+    ap.add_argument("--arm-fps", type=int, default=int(os.environ.get("CONSOLE_ARM_FPS", ARM_FPS)),
+                    help="암캠 fps (기본 30. Windows 에서 15 로 열면 화면이 깨짐, #195)")
     ap.add_argument("--arm", "--pi", default="", help="팔 시험 패널 주소 host[:port] 또는 fake (기본 interfaces 주소 :8001)")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 같은 와이파이의 다른 기기에서도 열기")
     ap.add_argument("--port", type=int, default=HTTP_PORT)
