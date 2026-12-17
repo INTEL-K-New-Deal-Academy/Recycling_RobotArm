@@ -1017,6 +1017,63 @@ class TestStage0CupClassifier(unittest.TestCase):
         dets_touch = [d for d in clf.predict_bg_free(_draw_cup(_draw_cup(bg.copy(), 42), 84)) if d.is_cup]
         self.assertEqual(len(dets_touch), 2, msg=f"touching 2 cups expected 2 boxes, got: {dets_touch}")
 
+    def test_multi_target_independent_manifolds_and_negative_ior(self) -> None:
+        """이질적 다중 타깃(빨간 컵 + 투명/파란 페트병) 동시 등록 시 타깃별 독립 매니폴드·Negative-IOR로 기타쓰레기 오탐을 차단한다."""
+        bg = np.full((128, 128, 3), (178, 180, 184), dtype=np.uint8)
+        bg[92:128, :] = (38, 74, 60)
+
+        def _red_cup(has_lid: bool, dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 42 + dx, 84 + dx
+            im[44:112, u0:u1] = (205, 28, 32)
+            if has_lid:
+                im[30:44, u0 - 2 : u1 + 2] = (240, 242, 244)
+                mid = (u0 + u1) // 2
+                im[8:30, mid - 2 : mid + 2] = (22, 22, 26)
+            return im
+
+        def _blue_bottle(dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 46 + dx, 80 + dx
+            im[34:114, u0:u1] = (220, 232, 240)
+            im[56:88, u0:u1] = (46, 138, 215)
+            im[20:34, u0 + 8 : u1 - 8] = (242, 244, 248)
+            return im
+
+        def _silver_can(dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 46 + dx, 82 + dx
+            im[52:114, u0:u1] = (158, 162, 168)
+            im[64:84, u0 + 6 : u1 - 6] = (62, 148, 86)
+            return im
+
+        def _beige_box(dx: int = 0) -> np.ndarray:
+            im = bg.copy()
+            u0, u1 = 36 + dx, 92 + dx
+            im[42:114, u0:u1] = (182, 152, 114)
+            return im
+
+        clf = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+        clf.enroll_class("t_cgv001_lid", [_red_cup(True, d) for d in (-4, 0, 4)], is_cup=True, has_lid=True)
+        clf.enroll_class("t_cgv001_nolid", [_red_cup(False, d) for d in (-4, 0, 4)], is_cup=True, has_lid=False)
+        clf.enroll_class("t_tor001_lid", [_blue_bottle(d) for d in (-4, 0, 4)], is_cup=True, has_lid=True)
+        clf.enroll_class("not_cup_can01", [_silver_can(d) for d in (-4, 0, 4)], is_cup=False)
+
+        self.assertEqual(set(clf.manifold.group_manifolds.keys()), {"t_cgv001", "t_tor001"})
+
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "multi_target.npz"
+            clf.save_bank(bp)
+            clf2 = Stage0CupClassifier(cfg=CupClassifierConfig(detect_other_trash=False), stage0_onnx_path=None)
+            clf2.load_bank(bp)
+
+            self.assertEqual(clf2.predict_bg_free(_red_cup(True, 2))[0].status, "t_cgv001_lid")
+            self.assertEqual(clf2.predict_bg_free(_red_cup(False, -2))[0].status, "t_cgv001_nolid")
+            self.assertEqual(clf2.predict_bg_free(_blue_bottle(2))[0].status, "t_tor001_lid")
+            # 등록된 오답(캔)과 미등록 이질 쓰레기(베이지 상자) 모두 토레타/컵으로 오탐되지 않아야 함
+            self.assertFalse(clf2.predict_bg_free(_silver_can(2))[0].is_cup, msg=f"can FP: {clf2.last_debug}")
+            self.assertFalse(clf2.predict_bg_free(_beige_box(0))[0].is_cup, msg=f"unseen box FP: {clf2.last_debug}")
+
 
 if __name__ == "__main__":
     unittest.main()
