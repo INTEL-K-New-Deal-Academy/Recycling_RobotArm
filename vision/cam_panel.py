@@ -44,7 +44,8 @@ STREAM_IDLE_SEC = 2.0     # /stream 이 이 시간 동안 화면을 안 가져�
 STREAM_DRAW_SEC = 0.05    # 보는 사람이 있을 때 그리기·인코딩 최소 간격 (/stream 은 0.06초마다 가져간다)
 CHECK_LID_MIN_CONF = 0.55      # 닫힌해 Ridge 헤드 소프트맥스 확률 최소 확신도 (자동 보정 확률 공간)
 CHECK_LID_BURST_FRAMES = 1     # 보조 구역 1클릭당 1장 저장 (내부 ±4px 5방향 이동 증강은 자동 적용)
-CHECK_LID_MOTION_THRESH = 4.0  # 보조 구역 내 팔 왕복(왔다갔다) 감지 64x64 평균 픽셀 변화 임계값
+CHECK_LID_MOTION_THRESH = 4.0  # CAM 1 고정 구역 팔 왕복 감지 64x64 평균 픽셀 변화 임계값
+ARM_CHECK_LID_MOTION_THRESH = 10.0  # 손목 부착 암캠은 300g 미세 진동·자동노출로 2.4초 타임아웃(CAM 1 이탈) 방지
 
 SKILL_KO = {"pick": "컵 집기", "lid": "뚜껑 벗기기", "pour": "음료 붓기", "drop": "컵 버리기", "home": "대기 자세로", "babble": "옹알이 (스스로 학습 중)", "test": "학습 시험 (그냥 vs 보정)"}
 STATUS_KO = {
@@ -255,7 +256,9 @@ class Panel:
         self._lid_active_obj: bool = False
         self._lid_last_status: str = "UNKNOWN"
         self._prev_lid_small: Optional[np.ndarray] = None
-        self._lid_motion_thresh: float = CHECK_LID_MOTION_THRESH
+        self._lid_motion_thresh: float = (
+            ARM_CHECK_LID_MOTION_THRESH if self.role == "arm_cam" else CHECK_LID_MOTION_THRESH
+        )
         default_lid_bank = ARM_CHECK_LID_BANK if self.role == "arm_cam" else CHECK_LID_BANK
         self.lid_bank = Path(lid_bank) if lid_bank is not None else default_lid_bank
         self.lid_head = None

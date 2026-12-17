@@ -1181,7 +1181,7 @@ class CheckLidHead:
         margin = max(0.0, p1 - p2)
 
         chosen_cls = top1_cls
-        conf = p1
+        conf = float(p_cup_arr[int(order[0])])
         ambiguous_lid = False
         if top1_cls == "open" and ("closed" in self.cup_classes):
             open_ci = self.cup_classes.index("open")
@@ -1189,8 +1189,12 @@ class CheckLidHead:
             raw_open_gap = float(p_cup_arr[open_ci] - p_cup_arr[closed_ci])
             if raw_open_gap < self.open_safety_margin:
                 chosen_cls = "closed"
-                conf = max(float(probs["closed"]), 0.5 * (p1 + float(probs["closed"])))
                 ambiguous_lid = True
+        if chosen_cls == "closed":
+            # Stage-1이 컵 존재를 이미 확인한 상태의 보수적 '닫힘(재시도)' 판정이
+            # cam_panel의 CHECK_LID_MIN_CONF(0.55) 컷에 잘려 unknown -> CAM 1 백업으로 이탈하지 않도록 하한 보장
+            closed_ci = self.cup_classes.index("closed")
+            conf = max(float(p_cup_arr[closed_ci]), 0.60)
 
         st_name, is_cup, has_lid = CLASS_TO_STATUS[chosen_cls]
         return CheckLidPrediction(
