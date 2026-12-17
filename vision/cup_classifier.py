@@ -1594,7 +1594,32 @@ class Stage0CupClassifier:
 
         # 오답(is_cup=False) 입장 심사 (No-Encroachment Admission Guard):
         # 이미 등록된 진짜 컵 프로토타입과 지나치게 가까운(손 오염·실수 클릭 등) 샷은 컵 영역 침범을 막기 위해 자동 차단한다.
+        # 단, 140D 매니폴드 모드에서는 이질적 투명/무채색 물체(예: 토레타 PET vs 투명컵)가 구형 308D 0.90 기준에
+        # 걸려 140D 오답 슬롯 등록까지 통째로 누락되는 사고를 막기 위해 140D 타깃 그룹 매니폴드 충돌을 우선 검증한다.
         skipped_encroaching = 0
+        manifold_neg_ok = False
+        if (not is_cup) and self.cfg.enable_manifold_bg_free and self.manifold.is_ready and manifold_es:
+            kept_m_es: List[np.ndarray] = []
+            kept_m_bx: List[Optional[Tuple[int, int, int, int]]] = []
+            max_m_sim = 0.0
+            for e_cur, bx_cur in zip(manifold_es, manifold_boxes64):
+                r_min, s_pos_140 = self.manifold.min_group_residual_and_sim(e_cur)
+                if r_min <= 0.06 and s_pos_140 >= 0.992:
+                    skipped_encroaching += 1
+                    if s_pos_140 > max_m_sim:
+                        max_m_sim = s_pos_140
+                else:
+                    kept_m_es.append(e_cur)
+                    kept_m_bx.append(bx_cur)
+            if not kept_m_es:
+                raise RuntimeError(
+                    f"현재 물체가 등록된 컵과 너무 유사해(140D 유사도 {max_m_sim:.3f}) "
+                    "오답 등록이 차단되었습니다 (컵 영역 침범 보호)."
+                )
+            manifold_es = kept_m_es
+            manifold_boxes64 = kept_m_bx
+            manifold_neg_ok = True
+
         if (not is_cup) and self.cfg.neg_encroachment_ceiling < 1.0:
             pos_vqs = [
                 self.val_queries[i]
@@ -1616,16 +1641,17 @@ class Stage0CupClassifier:
                     else:
                         kept_vecs.append(v_c)
                         kept_rects.append(r_c)
-                if not kept_vecs:
+                if kept_vecs:
+                    vecs = kept_vecs
+                    rects = kept_rects
+                    kept_orig = [v_o for v_o in vecs_orig if float((pos_mat @ v_o).max()) < ceil]
+                    if kept_orig:
+                        vecs_orig = kept_orig
+                elif not manifold_neg_ok:
                     raise RuntimeError(
                         f"현재 물체가 등록된 컵과 너무 유사해(유사도 {max_blocked_sim:.2f} >= {ceil:.2f}) "
                         "오답 등록이 차단되었습니다 (컵 영역 침범 보호)."
                     )
-                vecs = kept_vecs
-                rects = kept_rects
-                kept_orig = [v_o for v_o in vecs_orig if float((pos_mat @ v_o).max()) < ceil]
-                if kept_orig:
-                    vecs_orig = kept_orig
 
         q_orig = np.stack(vecs_orig, axis=0).astype(np.float32)
         q_arr = np.stack(vecs, axis=0).astype(np.float32)
@@ -3264,6 +3290,12 @@ class Stage0CupClassifier:
             self.rect_queries = [_l2_normalize_np(vq[:, :260], axis=-1) for vq in self.val_queries]
         self.manifold = ManifoldRidgeEngine(ood_resid_thresh=self.cfg.manifold_ood_resid_thresh)
         self.manifold.load_npz_dict(data)
+        if "vb_pos_top" in data and getattr(data["vb_pos_top"], "ndim", 0) == 2 and int(data["vb_pos_top"].shape[1]) != 180:
+            log.warning(
+                "구형 %dD 뚜껑 특징 뱅크(%s)가 로드되었습니다. 180D Rim-KRR 적용을 위해 콘솔에서 '비전에 반영'을 다시 눌러 주세요.",
+                int(data["vb_pos_top"].shape[1]),
+                path,
+            )
 
 
 def render_retina_quad(e_side: np.ndarray, tile_size: int = 180) -> np.ndarray:

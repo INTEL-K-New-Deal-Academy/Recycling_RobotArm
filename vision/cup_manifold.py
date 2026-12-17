@@ -120,18 +120,29 @@ def crop_rim_band(e: np.ndarray, u0: int, v0: int, bw: int, bh: int) -> np.ndarr
     return patch
 
 
-def _lid_pair_group_key(label: str, meta: Dict[str, Any]) -> str:
-    """뚜껑 O/X 쌍 전용 림 헤드의 격리 키를 반환한다.
+def _target_group_key(label: str, meta: Dict[str, Any]) -> str:
+    """타깃별 독립 PCA 매니폴드 격리 키를 반환한다.
 
-    콘솔 슬롯(`t_<id>_lid` / `t_<id>_nolid`)은 타깃 ID별로 격리해 다중 타깃 등록 시
-    서로 다른 컵의 ID가 덮어써지는 충돌을 원천 차단하고, 일반 슬롯은 `cup_type`으로 묶는다.
+    - 콘솔 슬롯(`t_<id>_lid` / `t_<id>_nolid` / `t_<id>_cup`)은 타깃 ID(`t_<id>`)별로 격리
+    - 일반 슬롯(`paper_cup_with_lid` / `paper_cup_no_lid` 등)은 뚜껑 O/X 쌍만 같은 그룹으로 묶고
+      서로 다른 타깃(예: CGV 컵 vs 토레타 PET)은 독립 매니폴드로 분리한다.
     """
     s = str(label or "")
     if s.startswith("t_"):
         parts = s.split("_")
-        if len(parts) >= 3 and parts[-1] in ("lid", "nolid"):
+        if len(parts) >= 3 and parts[-1] in ("lid", "nolid", "cup"):
             return "_".join(parts[:-1])
-    return str(meta.get("cup_type", "paper_cup"))
+    for suffix in ("_with_lid", "_no_lid"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            return s[: -len(suffix)]
+    if meta.get("has_lid") is not None:
+        return str(meta.get("cup_type", s))
+    return s
+
+
+def _lid_pair_group_key(label: str, meta: Dict[str, Any]) -> str:
+    """뚜껑 O/X 쌍 전용 림 헤드의 격리 키를 반환한다."""
+    return _target_group_key(label, meta)
 
 
 def _solve_balanced_krr(
@@ -371,7 +382,7 @@ class ManifoldRidgeEngine:
         self.pos_raw_counts: Dict[str, int] = {}      # label -> 원본 등록 프레임 수 (소표본 자유도 보정용)
         self.neg_slots: Dict[str, np.ndarray] = {}    # neg_label -> (M, 140)
 
-        # 적합된 매니폴드·헤드 파라미터
+        # 적합된 매니폴드·헤드 파라미터 (타깃 그룹별 독립 PCA 매니폴드 + 단일 매니폴드 호환 필드)
         self.cup_labels: List[str] = []
         self.win_wh: Tuple[int, int] = (36, 52)
         self.mu_man: Optional[np.ndarray] = None
@@ -381,23 +392,54 @@ class ManifoldRidgeEngine:
         self.mu_ridge: Optional[np.ndarray] = None
         self.W_ridge: Optional[np.ndarray] = None
         self.b_ridge: Optional[np.ndarray] = None
-        # 동일 cup_type 내 뚜껑 O/X 전용 상단 림 헤드 (180D rim KRR 또는 구형 60D 선형 호환)
+        self.group_manifolds: Dict[str, Dict[str, Any]] = {}
+        # 동일 타깃 내 뚜껑 O/X 전용 상단 림 헤드 (180D rim KRR 또는 구형 60D 선형 호환)
         self.lid_pair_heads: Dict[str, Tuple[Any, ...]] = {}
         self.neg_all_mat: Optional[np.ndarray] = None
 
     @property
     def is_ready(self) -> bool:
-        return self.mu_man is not None and self.Uk is not None and len(self.cup_labels) > 0
+        return (
+            self.mu_man is not None
+            and self.Uk is not None
+            and len(self.cup_labels) > 0
+            and len(self.group_manifolds) > 0
+        )
 
     def _scan_windows(self, e_side: np.ndarray, w: int, h: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         return scan_vbands_integral(e_side, w, h, n_bands=self.n_bands, scan_stride=self.scan_stride)
 
+    @staticmethod
+    def _pca_residuals_subspace(Z: np.ndarray, mu: np.ndarray, Uk: np.ndarray) -> np.ndarray:
+        d = Z - mu
+        coeff = d @ Uk
+        resid_sq = np.sum((d - coeff @ Uk.T) ** 2, axis=1)
+        return np.sqrt(np.maximum(resid_sq, 0.0)).astype(np.float32)
+
     def _pca_residuals(self, Z: np.ndarray) -> np.ndarray:
         assert self.mu_man is not None and self.Uk is not None
-        d = Z - self.mu_man
-        coeff = d @ self.Uk
-        resid_sq = np.sum((d - coeff @ self.Uk.T) ** 2, axis=1)
-        return np.sqrt(np.maximum(resid_sq, 0.0)).astype(np.float32)
+        return self._pca_residuals_subspace(Z, self.mu_man, self.Uk)
+
+    def min_group_residual_and_sim(self, e_side: np.ndarray) -> Tuple[float, float]:
+        """등록된 모든 타깃 그룹 매니폴드 중 최소 잔차와 그 위치에서의 최대 타깃 유사도를 반환한다."""
+        if not self.group_manifolds:
+            return 1.0, 0.0
+        scan_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        best_r = 1.0
+        best_sim = 0.0
+        for gm in self.group_manifolds.values():
+            wh = gm["win_wh"]
+            if wh not in scan_cache:
+                scan_cache[wh] = self._scan_windows(e_side, wh[0], wh[1])
+            feats, _, _ = scan_cache[wh]
+            resids = self._pca_residuals_subspace(feats, gm["mu_man"], gm["Uk"])
+            bi = int(np.argmin(resids))
+            r_val = float(resids[bi])
+            s_val = float((gm["pos_mat"] @ feats[bi]).max())
+            if r_val < best_r:
+                best_r = r_val
+                best_sim = s_val
+        return best_r, best_sim
 
     def _extract_slot_arrays(
         self,
@@ -449,18 +491,39 @@ class ManifoldRidgeEngine:
 
         if not is_cup:
             neg_vecs: List[np.ndarray] = []
+
+            def _is_exact_target_copy(vec: np.ndarray) -> bool:
+                """등록된 타깃과 사실상 동일한 복제 샷(오염·중복)만 벡터 단위로 건너뛴다."""
+                for gm in self.group_manifolds.values():
+                    s_pos = float((gm["pos_mat"] @ vec).max())
+                    if s_pos >= 0.992:
+                        r_pos = float(self._pca_residuals_subspace(vec[None, :], gm["mu_man"], gm["Uk"])[0])
+                        if r_pos <= 0.06:
+                            return True
+                return False
+
             for idx, e in enumerate(e_maps):
-                # 1) 현재 컵 매니폴드에서 오탐(최소 잔차)하는 창을 직접 수확 (Hard-Negative)
-                if self.is_ready:
-                    w_c, h_c = self.win_wh
-                    feats, xs, ys = self._scan_windows(e, w_c, h_c)
-                    resids = self._pca_residuals(feats)
-                    bi = int(np.argmin(resids))
-                    neg_vecs.append(feats[bi])
-                    gy, gx = divmod(bi, len(xs))
-                    u0, v0 = int(xs[gx]), int(ys[gy])
-                    crop_hn = e[:, v0 : v0 + h_c, u0 : u0 + w_c]
-                    neg_vecs.append(pool_vbands(hflip_stage0(crop_hn), self.n_bands))
+                # 1) 등록된 모든 타깃 그룹 매니폴드에서 오탐(최소 잔차)하는 창을 직접 수확 (Hard-Negative + 미세 이동)
+                if self.group_manifolds:
+                    scan_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+                    for gm in self.group_manifolds.values():
+                        w_c, h_c = gm["win_wh"]
+                        if (w_c, h_c) not in scan_cache:
+                            scan_cache[(w_c, h_c)] = self._scan_windows(e, w_c, h_c)
+                        feats, xs, ys = scan_cache[(w_c, h_c)]
+                        resids = self._pca_residuals_subspace(feats, gm["mu_man"], gm["Uk"])
+                        bi = int(np.argmin(resids))
+                        cand_v = feats[bi]
+                        if not _is_exact_target_copy(cand_v):
+                            neg_vecs.append(cand_v)
+                            gy, gx = divmod(bi, len(xs))
+                            u0, v0 = int(xs[gx]), int(ys[gy])
+                            crop_hn = e[:, v0 : v0 + h_c, u0 : u0 + w_c]
+                            for cf_hn in (crop_hn, hflip_stage0(crop_hn)):
+                                for dx_hn in (0, -2, 2):
+                                    vn = pool_vbands(shift_stage0(cf_hn, 0, dx_hn), self.n_bands)
+                                    if not _is_exact_target_copy(vn):
+                                        neg_vecs.append(vn)
                 # 2) 검출된 물체 박스 자체의 140D 특징도 함께 저장
                 bx = None if (boxes64 is None or idx >= len(boxes64)) else boxes64[idx]
                 if bx is not None:
@@ -469,8 +532,12 @@ class ManifoldRidgeEngine:
                     h_b = max(8, v1 - v0 + 1)
                     crop_b = e[:, v0 : min(64, v0 + h_b), u0 : min(64, u0 + w_b)]
                     if crop_b.shape[1] >= 4 and crop_b.shape[2] >= 4:
-                        neg_vecs.append(pool_vbands(crop_b, self.n_bands))
-                        neg_vecs.append(pool_vbands(hflip_stage0(crop_b), self.n_bands))
+                        for vb in (
+                            pool_vbands(crop_b, self.n_bands),
+                            pool_vbands(hflip_stage0(crop_b), self.n_bands),
+                        ):
+                            if not _is_exact_target_copy(vb):
+                                neg_vecs.append(vb)
             if not neg_vecs:
                 return
             arr = np.stack(neg_vecs, axis=0).astype(np.float32)
@@ -547,32 +614,92 @@ class ManifoldRidgeEngine:
             self.mu_ridge = None
             self.W_ridge = None
             self.b_ridge = None
+            self.group_manifolds = {}
             self.lid_pair_heads = {}
             return
 
-        # 대표 스캔 창 크기 (등록된 모든 긍정 컵 박스의 중앙값)
+        # 타깃 그룹별로 분리 (예: 기본 CGV 컵 vs 추가 등록 토레타 PET를 서로 다른 독립 매니폴드로 유지)
+        groups: Dict[str, List[str]] = {}
+        for lbl in self.cup_labels:
+            gkey = _target_group_key(lbl, self.pos_meta.get(lbl, {}))
+            groups.setdefault(gkey, []).append(lbl)
+
+        # 대표 스캔 창 크기 (전체 중앙값, 단일 그룹 호환용)
         all_wh = [wh for lbl in self.cup_labels for wh in self.pos_boxes.get(lbl, [])]
         if all_wh:
             med_w = int(np.clip(round(float(np.median([x[0] for x in all_wh]))), 16, 56))
             med_h = int(np.clip(round(float(np.median([x[1] for x in all_wh]))), 20, 62))
             self.win_wh = (med_w, med_h)
 
-        # 세션 내 모든 긍정 슬롯의 원시 맵이 있으면, 학습 창과 추론 스캔 창(win_wh)을 100% 일치시켜 재크롭!
-        # (no_lid와 with_lid가 서로 다른 높이로 크롭되어 생기는 Cross-BG 리콜 손실 방지)
-        if all(lbl in self._session_raw_maps and len(self._session_raw_maps[lbl]) > 0 for lbl in self.cup_labels):
-            bw_u, bh_u = self.win_wh
-            for lbl in self.cup_labels:
-                m_u, h_u, t_u = self._extract_slot_arrays(
-                    self._session_raw_maps[lbl],
-                    self._session_raw_boxes[lbl],
-                    bw_u,
-                    bh_u,
-                )
-                self.pos_man[lbl] = m_u
-                self.pos_head[lbl] = h_u
-                self.pos_top[lbl] = t_u
+        # 타깃 그룹별 독립 창 크기(g_wh) 및 독립 PCA 부분공간(mu_g, Uk_g) 적합
+        # -> 이질적 타깃을 추가해도 두 타깃 사이의 빈 공간이 하나의 PCA로 뚫려 OOD가 누출되지 않는다.
+        self.group_manifolds = {}
+        for gkey, glbls in groups.items():
+            g_wh_list = [wh for lbl in glbls for wh in self.pos_boxes.get(lbl, [])]
+            if g_wh_list:
+                gw = int(np.clip(round(float(np.median([x[0] for x in g_wh_list]))), 16, 56))
+                gh = int(np.clip(round(float(np.median([x[1] for x in g_wh_list]))), 20, 62))
+                g_wh = (gw, gh)
+            else:
+                g_wh = self.win_wh
 
-        # Principle 1: 단일 컵 매니폴드 SVD 부분공간 적합
+            # 세션 내 원시 맵이 있으면 그룹 내 모든 슬롯(lid/nolid)을 해당 그룹의 g_wh로 통일 재크롭
+            if all(lbl in self._session_raw_maps and len(self._session_raw_maps[lbl]) > 0 for lbl in glbls):
+                for lbl in glbls:
+                    m_u, h_u, t_u = self._extract_slot_arrays(
+                        self._session_raw_maps[lbl],
+                        self._session_raw_boxes[lbl],
+                        g_wh[0],
+                        g_wh[1],
+                    )
+                    self.pos_man[lbl] = m_u
+                    self.pos_head[lbl] = h_u
+                    self.pos_top[lbl] = t_u
+
+            Xm_g = np.concatenate([self.pos_man[lbl] for lbl in glbls], axis=0)
+            Xh_g = np.concatenate([self.pos_head[lbl] for lbl in glbls], axis=0)
+            y_g = np.concatenate([np.full(len(self.pos_man[lbl]), i, dtype=np.int32) for i, lbl in enumerate(glbls)], axis=0)
+            mu_g = Xm_g.mean(axis=0).astype(np.float32)
+            _, s_g, vt_g = np.linalg.svd(Xm_g - mu_g, full_matrices=False)
+            k_g = min(self.k_sub, len(s_g))
+            Uk_g = vt_g[:k_g].T.astype(np.float32)
+
+            raw_cnt_g = sum(int(self.pos_raw_counts.get(l, 1)) for l in glbls)
+            # 부드러운 소표본 자유도 보정 (1장:+0.12, 2장:+0.08, 3장:+0.04, 4장+:+0.00)
+            dof_margin_g = 0.12 * max(0.0, float(4 - raw_cnt_g) / 3.0)
+            eff_thresh_g = self.ood_resid_thresh + dof_margin_g
+            # 오답 슬롯(neg_all_mat)이 함께 등록된 현장 환경에서는 그룹 자체 분산(pos_r98)과
+            # 오답 잔차 하한(neg_p10)을 이용해 투명/무채색 신규 타깃(예: 토레타 PET)의 OOD 상한을 자동 보정한다.
+            if self.neg_all_mat is not None and len(self.neg_all_mat) > 0:
+                pos_r98 = float(np.percentile(self._pca_residuals_subspace(Xm_g, mu_g, Uk_g), 98))
+                neg_sims_g = (self.neg_all_mat @ Xm_g.T).max(axis=1)
+                clean_neg = self.neg_all_mat[neg_sims_g < 0.990]
+                if len(clean_neg) > 0:
+                    neg_r = self._pca_residuals_subspace(clean_neg, mu_g, Uk_g)
+                    neg_p10 = float(np.percentile(neg_r, 10))
+                    # 회전·조명 변동 여유(+0.10, 최소 0.16)를 보장하되, 오답과 겹치지 않게 상한을 조임
+                    safe_pos_ceil = max(0.16, pos_r98 + 0.10)
+                    eff_thresh_g = min(self.ood_resid_thresh, max(safe_pos_ceil, 0.5 * (pos_r98 + neg_p10)))
+
+            if len(glbls) >= 2:
+                mu_rg, W_rg, b_rg = solve_balanced_ridge(Xh_g, y_g, k=len(glbls), reg=self.reg_lambda)
+            else:
+                mu_rg, W_rg, b_rg = None, None, None
+
+            self.group_manifolds[gkey] = {
+                "labels": list(glbls),
+                "win_wh": g_wh,
+                "pos_mat": Xm_g,
+                "mu_man": mu_g,
+                "Uk": Uk_g,
+                "raw_cnt": raw_cnt_g,
+                "eff_thresh": eff_thresh_g,
+                "mu_ridge": mu_rg,
+                "W_ridge": W_rg,
+                "b_ridge": b_rg,
+            }
+
+        # 하위 호환용 전역 필드 (단일 그룹이면 group_manifolds[g]와 100% 동일)
         xm_list = [self.pos_man[lbl] for lbl in self.cup_labels]
         xh_list = [self.pos_head[lbl] for lbl in self.cup_labels]
         y_list = [np.full(len(self.pos_man[lbl]), ci, dtype=np.int32) for ci, lbl in enumerate(self.cup_labels)]
@@ -582,13 +709,19 @@ class ManifoldRidgeEngine:
         y = np.concatenate(y_list, axis=0)
 
         self.pos_all_mat = Xm
-        self.mu_man = Xm.mean(axis=0).astype(np.float32)
         self.class_centroids = np.stack([l2_normalize(self.pos_man[lbl].mean(axis=0)) for lbl in self.cup_labels], axis=0)
-        _, s, vt = np.linalg.svd(Xm - self.mu_man, full_matrices=False)
-        k = min(self.k_sub, len(s))
-        self.Uk = vt[:k].T.astype(np.float32)
+        if len(self.group_manifolds) == 1:
+            only_gm = next(iter(self.group_manifolds.values()))
+            self.win_wh = only_gm["win_wh"]
+            self.mu_man = only_gm["mu_man"]
+            self.Uk = only_gm["Uk"]
+        else:
+            self.mu_man = Xm.mean(axis=0).astype(np.float32)
+            _, s, vt = np.linalg.svd(Xm - self.mu_man, full_matrices=False)
+            k = min(self.k_sub, len(s))
+            self.Uk = vt[:k].T.astype(np.float32)
 
-        # Principle 2: 전체 긍정 컵 닫힌해 균형 Ridge 헤드
+        # Principle 2: 전체 긍정 컵 닫힌해 균형 Ridge 헤드 (하위 호환 + 동일 위치 동률 그룹 판별용)
         if len(self.cup_labels) >= 2:
             self.mu_ridge, self.W_ridge, self.b_ridge = solve_balanced_ridge(
                 Xh, y, k=len(self.cup_labels), reg=self.reg_lambda
@@ -598,7 +731,7 @@ class ManifoldRidgeEngine:
             self.W_ridge = None
             self.b_ridge = None
 
-        # 동일 타깃(또는 cup_type) 내 뚜껑 O/X 쌍 전용 상단 림 헤드 (로고 간섭 차단: 180D rim KRR / 구형 60D 호환)
+        # 동일 타깃 내 뚜껑 O/X 쌍 전용 상단 림 헤드 (로고 간섭 차단: 180D rim KRR / 구형 60D 호환)
         self.lid_pair_heads = {}
         by_group: Dict[str, List[str]] = {}
         for lbl in self.cup_labels:
@@ -627,41 +760,68 @@ class ManifoldRidgeEngine:
         max_objects: int = 5,
         ior_iou_thresh: float = 0.35,
     ) -> Tuple[List[ManifoldHit], Dict[str, Any]]:
-        """단일 Stage-0 맵 위에서 O(1) 매니폴드 스캔 + 닫힌해 Ridge 분류를 수행한다."""
+        """타깃 그룹별 독립 O(1) 매니폴드 스캔 + Negative-IOR + 그룹 내 닫힌해/Rim-KRR 분류를 수행한다."""
         if not self.is_ready:
             return [], {"mode": "manifold_ridge_unready"}
 
-        w, h = self.win_wh
-        feats, xs, ys = self._scan_windows(e_side, w, h)
-        resids = self._pca_residuals(feats)
-        ny = len(ys)
-        nx = len(xs)
-        resids_2d = resids.reshape(ny, nx)
+        scan_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        group_scans: Dict[str, Dict[str, Any]] = {}
+        all_cands: List[Tuple[float, str, int]] = []
+        best_resid = 1.0
+        best_thresh = self.ood_resid_thresh
+        best_wh = self.win_wh
 
-        order = np.argsort(resids)
-        best_resid = float(resids[order[0]])
-        total_raw = sum(int(self.pos_raw_counts.get(l, 1)) for l in self.cup_labels)
-        # 부드러운 소표본 자유도 보정 (1장:+0.12, 2장:+0.08, 3장:+0.04, 4장+:+0.00 — 계단 절벽 제거)
-        dof_margin = 0.12 * max(0.0, float(4 - total_raw) / 3.0)
-        eff_thresh = self.ood_resid_thresh + dof_margin
+        for gkey, gm in self.group_manifolds.items():
+            wh = gm["win_wh"]
+            if wh not in scan_cache:
+                scan_cache[wh] = self._scan_windows(e_side, wh[0], wh[1])
+            feats, xs, ys = scan_cache[wh]
+            ny, nx = len(ys), len(xs)
+            resids = self._pca_residuals_subspace(feats, gm["mu_man"], gm["Uk"])
+            resids_2d = resids.reshape(ny, nx)
+            g_min_idx = int(np.argmin(resids))
+            g_min = float(resids[g_min_idx])
+            if g_min < best_resid:
+                best_resid = g_min
+                best_thresh = float(gm["eff_thresh"])
+                best_wh = wh
+            group_scans[gkey] = {
+                "gm": gm,
+                "feats": feats,
+                "xs": xs,
+                "ys": ys,
+                "nx": nx,
+                "ny": ny,
+                "resids_2d": resids_2d,
+            }
+            passing = np.flatnonzero(resids < float(gm["eff_thresh"]))
+            for idx_flat in passing:
+                all_cands.append((float(resids[int(idx_flat)]), gkey, int(idx_flat)))
+
+        all_cands.sort(key=lambda item: item[0])
         dbg: Dict[str, Any] = {
             "mode": "manifold_vb6_ridge",
-            "win_wh": [w, h],
+            "win_wh": [best_wh[0], best_wh[1]],
+            "num_groups": len(self.group_manifolds),
             "best_resid": round(best_resid, 4),
-            "ood_thresh": round(eff_thresh, 4),
+            "ood_thresh": round(best_thresh, 4),
         }
 
         kept: List[ManifoldHit] = []
-        kept_grid: List[Tuple[int, int]] = []
+        kept_grid: List[Tuple[str, int, int]] = []
+        neg_rejected_boxes: List[Tuple[Tuple[int, int, int, int], float, float, float, float]] = []
         ridge_prominence = 0.03
         # 동일 크기 슬라이딩 창(w x h)은 중심이 0.45w만 어긋나도 IoU≈0.34로 0.35를 통과하므로
         # 물리적으로 불가능한 동일 컵 중첩(IoU>=0.15 또는 중심거리 <0.75w & <0.75h)을 함께 차단한다.
         eff_iou_thresh = min(float(ior_iou_thresh), 0.15)
-        for idx_flat in order:
-            r_val = float(resids[idx_flat])
-            if r_val >= eff_thresh:
-                break
-            gy, gx = divmod(int(idx_flat), nx)
+        for r_val, gkey, idx_flat in all_cands:
+            gs = group_scans[gkey]
+            gm = gs["gm"]
+            w, h = gm["win_wh"]
+            nx, ny = gs["nx"], gs["ny"]
+            xs, ys = gs["xs"], gs["ys"]
+            resids_2d = gs["resids_2d"]
+            gy, gx = divmod(idx_flat, nx)
             u0, v0 = int(xs[gx]), int(ys[gy])
             box128 = (u0 * 2, v0 * 2, min(127, (u0 + w - 1) * 2 + 1), min(127, (v0 + h - 1) * 2 + 1))
             cx_c = 0.5 * (box128[0] + box128[2])
@@ -669,10 +829,23 @@ class ManifoldRidgeEngine:
             bw128 = max(1.0, float(box128[2] - box128[0]))
             bh128 = max(1.0, float(box128[3] - box128[1]))
 
+            # Negative-IOR: 이미 오답(not_cup_*)으로 기각된 물체와 겹치는 인접 2px 슬라이딩 창이
+            # 빈틈으로 뚫고 나오는 오탐을 즉시 억제한다.
+            if neg_rejected_boxes:
+                if any(
+                    _bbox_iou(box128, nb) >= 0.20
+                    or (abs(cx_c - ncx) < 0.65 * max(bw128, nbw) and abs(cy_c - ncy) < 0.65 * max(bh128, nbh))
+                    for nb, ncx, ncy, nbw, nbh in neg_rejected_boxes
+                ):
+                    continue
+
             if kept:
                 if any(
                     _bbox_iou(box128, k.bbox128) >= eff_iou_thresh
-                    or (abs(cx_c - k.center_xy[0]) < 0.75 * bw128 and abs(cy_c - k.center_xy[1]) < 0.75 * bh128)
+                    or (
+                        abs(cx_c - k.center_xy[0]) < 0.75 * max(bw128, float(k.bbox128[2] - k.bbox128[0]))
+                        and abs(cy_c - k.center_xy[1]) < 0.75 * max(bh128, float(k.bbox128[3] - k.bbox128[1]))
+                    )
                     for k in kept
                 ):
                     continue
@@ -681,10 +854,11 @@ class ManifoldRidgeEngine:
                 patch = resids_2d[max(0, gy - 1) : min(ny, gy + 2), max(0, gx - 1) : min(nx, gx + 2)]
                 if r_val > float(patch.min()) + 1e-6:
                     continue
-                # 분수령 능선(watershed ridge) 검증: 이미 채택된 컵과 직선 경로 사이에
-                # 뚜렷한 잔차 능선(>= r_val + 0.03)이 없으면 같은 컵 계곡 내부 잔물결로 간주.
+                # 분수령 능선(watershed ridge) 검증 (동일 그룹 매니폴드 지형 내)
                 same_basin = False
-                for k_gx, k_gy in kept_grid:
+                for k_gkey, k_gx, k_gy in kept_grid:
+                    if k_gkey != gkey:
+                        continue
                     steps = max(abs(gx - k_gx), abs(gy - k_gy))
                     if steps <= 1:
                         same_basin = True
@@ -698,33 +872,32 @@ class ManifoldRidgeEngine:
                 if same_basin:
                     continue
 
-            feat_win = feats[idx_flat]
-            # 선택적 오답 슬롯(not_cup_*) 1-NN 경쟁 차단
-            if self.neg_all_mat is not None and self.pos_all_mat is not None:
+            feat_win = gs["feats"][idx_flat]
+            # 선택적 오답 슬롯(not_cup_*) 1-NN 경쟁 차단 (해당 타깃 그룹의 긍정 벡터와만 대결)
+            if self.neg_all_mat is not None:
                 neg_sim = float((self.neg_all_mat @ feat_win).max())
-                pos_sim = float((self.pos_all_mat @ feat_win).max())
+                pos_sim = float((gm["pos_mat"] @ feat_win).max())
                 if (neg_sim >= pos_sim + 0.005) or (neg_sim >= 0.94 and neg_sim >= pos_sim):
+                    neg_rejected_boxes.append((box128, cx_c, cy_c, bw128, bh128))
                     if not kept:
                         dbg["neg_rejected"] = True
                         dbg["neg_sim"] = round(neg_sim, 4)
                         dbg["pos_sim"] = round(pos_sim, 4)
                     continue
 
-            # Fine-grained 분류 (닫힌해 Ridge)
-            if len(self.cup_labels) == 1:
-                lbl = self.cup_labels[0]
+            # 그룹 내부 Fine-grained 분류 (다른 타깃 그룹의 선형 초평면에 의해 오분류되지 않도록 격리)
+            glbls = gm["labels"]
+            if len(glbls) == 1:
+                lbl = glbls[0]
                 margin = 1.0
             else:
                 strip = e_side[:, 0:64, u0 : u0 + w]
                 fh = pool_vbands(strip, self.n_bands)
-                assert self.mu_ridge is not None and self.W_ridge is not None and self.b_ridge is not None
-                logits = (fh - self.mu_ridge) @ self.W_ridge + self.b_ridge
+                logits = (fh - gm["mu_ridge"]) @ gm["W_ridge"] + gm["b_ridge"]
                 l_ord = np.argsort(logits)[::-1]
-                cls_idx = int(l_ord[0])
-                lbl = self.cup_labels[cls_idx]
+                lbl = glbls[int(l_ord[0])]
                 margin = float(max(0.0, float(logits[l_ord[0]] - logits[l_ord[1]])))
 
-                gkey = _lid_pair_group_key(lbl, self.pos_meta.get(lbl, {}))
                 if gkey in self.lid_pair_heads:
                     head_entry = self.lid_pair_heads[gkey]
                     dbg["lid_head_mode"] = head_entry[0]
@@ -735,7 +908,7 @@ class ManifoldRidgeEngine:
                         t_ord = np.argsort(t_logits)[::-1]
                         lbl = p_lbls[int(t_ord[0])]
                         margin = float(max(0.0, float(t_logits[t_ord[0]] - t_logits[t_ord[1]])))
-                    elif total_raw <= 2:
+                    elif int(gm["raw_cnt"]) <= 2:
                         _, p_lbls, mu_t, W_t, b_t = head_entry
                         ft = pool_top_bands(strip, self.n_bands, top_k=3)
                         t_logits = (ft - mu_t) @ W_t + b_t
@@ -757,7 +930,7 @@ class ManifoldRidgeEngine:
                     center_xy=(cx, cy),
                 )
             )
-            kept_grid.append((gx, gy))
+            kept_grid.append((gkey, gx, gy))
             if len(kept) >= max_objects:
                 break
 

@@ -239,6 +239,7 @@ class Panel:
         self._active_obj: bool = False
         self._active_is_cup: bool = False
         self._active_center_norm: Optional[tuple[float, float]] = None
+        self._entry_hold_frames: int = 0
         self.cup: dict = _unknown_cup(seq=0)
         self._cup_ts: float = time.time()
         self.fake = fake
@@ -361,6 +362,7 @@ class Panel:
 
     def _invalidate_cup_locked(self, clear_active: bool = False) -> None:
         self.voter.reset()
+        self._entry_hold_frames = 0
         if clear_active:
             self._active_obj = False
             self._active_is_cup = False
@@ -608,6 +610,7 @@ class Panel:
                         center128=res.center_xy,
                         frame_wh=(w_f, h_f),
                         roi_box=(ox, oy, rgb.shape[1], rgb.shape[0]),
+                        margin=float(res.margin),
                     )
                     with self._state_lock:
                         self.recog = {
@@ -803,6 +806,7 @@ class Panel:
         frame_wh=(640, 480),
         roi_box=None,
         geom: Optional[dict] = None,
+        margin: Optional[float] = None,
     ) -> None:
         """메인 프로그램용 평탄 12키 결과. 저신뢰(<min_conf)는 투표 전 OTHER_TRASH로 일관 강등한다."""
         from vision.dtra_see import map_detection_geometry
@@ -839,10 +843,31 @@ class Panel:
                 dy = (cn_xy[1] - self._active_center_norm[1]) / roi_h
                 if math.hypot(dx, dy) >= 0.30:
                     jumped = True
-            # 두 컵이 번갈아 잡힐 때 seq가 폭주하지 않도록, 큰 위치 점프가 생기면 투표기도 1프레임 초기화하지 않고
-            # 3연속 새 위치가 확정된 시점에만 seq를 올린다.
-            stable_label = self.voter.feed(eff_status, conf_f)
-            is_stable = stable_label is not None
+            # ROI 좌/우 진입 경계에 반쯤 걸린 채 뚜껑 O/X 마진이 낮을 때는 최대 3프레임(0.3초) 투표를 보류해
+            # 진입 순간 1회성 뚜껑 오탐이 그대로 확정되는 사고를 막는다 (정지/안정 상태 교착 방지 상한 3프레임).
+            edge_clipped = (
+                bbox128 is not None
+                and len(bbox128) == 4
+                and any(bbox128)
+                and (int(bbox128[0]) <= 2 or int(bbox128[2]) >= 125)
+            )
+            if (
+                eff_is_cup
+                and eff_has_lid is not None
+                and edge_clipped
+                and margin is not None
+                and float(margin) < 0.22
+                and self._entry_hold_frames < 3
+            ):
+                self._entry_hold_frames += 1
+                self.voter.reset()
+                is_stable = False
+            else:
+                self._entry_hold_frames = 0
+                # 두 컵이 번갈아 잡힐 때 seq가 폭주하지 않도록, 큰 위치 점프가 생기면 투표기도 1프레임 초기화하지 않고
+                # 3연속 새 위치가 확정된 시점에만 seq를 올린다.
+                stable_label = self.voter.feed(eff_status, conf_f)
+                is_stable = stable_label is not None
 
             if is_stable:
                 if eff_status == "EMPTY":
