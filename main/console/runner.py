@@ -5,6 +5,9 @@
 벨트 순서는 팔 시험 패널의 「비전 자동 실행」과 같다:
   - 등록 컵 확정 → 벨트를 조금 더 돌린 뒤(팔 시험 패널 자동 실행의 delay 값) 끄기 → 팔 실행
   - 컵을 집으면(pick 끝) 벨트를 다시 켜고, 팔이 처리하는 동안 다음 컵이 오면 벨트를 끄고 기다리게 한다
+뚜껑 유무 다시 확인 (#192):
+  - 컵이 확정되는 순간은 벨트가 움직이는 중이라 뚜껑 판정이 틀릴 수 있다. 벨트가 멈춘 뒤 CAM 1 판정을 새로 읽어
+    그 값으로 뚜껑 단계를 할지 건너뛸지 정한다. 새 판정이 안정되지 않으면 처음 값을 그대로 쓴다.
 뚜껑 열림 확인·재시도 (#134):
   - 뚜껑 단계(lid)의 마지막 자세 hook_clear 에 도착한 직후에만 CAM 1 보조 구역 판정을 묻는다.
     그 전에 나온 열림·닫힘 판정은 버린다 (vision_link.lid_verdict 가 투표를 비우고 새 판정만 본다).
@@ -32,6 +35,10 @@ STATUS_FAIL_MAX = 3           # 팔이 움직이는 동안 상태 조회가 이�
 LID_CHECK_POSE = "hook_clear"   # 이 자세에 도착한 직후에만 뚜껑 판정을 쓴다 (뚜껑 단계의 마지막 자세여야 함)
 LID_RETRY_MAX = 3              # 뚜껑이 안 열렸을 때 다시 하는 최대 횟수 (CLAUDE.md 1절)
 LID_CHECK_SEC = 3.0            # hook_clear 도착 뒤 안정 판정(암캠 300g 반동 안정 포함)을 기다리는 최대 시간
+ARRIVAL_SETTLE_SEC = 0.5       # 벨트를 끈 뒤 컵이 완전히 설 때까지 뚜껑 유무 판정을 버리는 시간  # TODO: 실기 확인 필요
+ARRIVAL_LID_FRAMES = 3         # 컵이 선 뒤 서로 다른 판정이 연속 이만큼 같아야 뚜껑 유무로 인정
+ARRIVAL_LID_SEC = 2.5          # 뚜껑 유무를 다시 확인하는 최대 시간. 넘으면 처음 값을 쓴다  # TODO: 실기 확인 필요
+HAS_LID_KO = {True: "뚜껑 있음", False: "뚜껑 없음", None: "뚜껑 모름"}
 LID_RESULT_KO = {"open": "열림", "closed": "닫힘", "no_cup": "컵 안 보임", "unknown": "판정 못 함"}
 
 
@@ -56,6 +63,7 @@ class Runner:
         self.phases = [STEP_KO["pick"], STEP_KO["lid"], STEP_KO["pour"], STEP_KO["drop"], "마무리"]
         self.last_seq = None
         self.belt = False
+        self._belt_off_at = 0.0                # 벨트를 마지막으로 끈 시각 (time.monotonic)
         self.belt_delay = BELT_DELAY_DEFAULT   # 팔 시험 패널 자동 실행 delay (시작·컵 처리 때 받은 상태에서 갱신)
         self._watch_stops = 0                  # 팔 시험 패널이 연락이 끊겨 벨트를 스스로 끈 횟수 (#165), 마지막으로 본 값
 
@@ -202,6 +210,8 @@ class Runner:
             return
         (self.arm.belt_on if on else self.arm.belt_off)()
         self.belt = on
+        if not on:
+            self._belt_off_at = time.monotonic()
         self.note(f"벨트 {'출발' if on else '정지'} — {why}")
 
     def _update_belt_delay(self, st: dict) -> None:
@@ -300,13 +310,40 @@ class Runner:
             return {"kind": "other", "label": rec["label"], "seq": cup.get("seq")}
         return None
 
+    def _recheck_has_lid(self, ev: dict) -> bool | None:
+        """벨트가 멈춘 뒤의 새 판정으로 뚜껑 유무를 다시 정한다. 안정되지 않으면 도착할 때 값을 그대로 쓴다"""
+        first = ev.get("has_lid")
+        if ev.get("seq") is None:                  # 가상 컵(--fake 버튼)은 카메라에 보이지 않는다
+            return first
+        self._set(message=f"'{ev['label']}' 뚜껑이 있는지 확인 중")
+        self._wait(max(0.0, self._belt_off_at + ARRIVAL_SETTLE_SEC - time.monotonic()))
+        started = last_ts = time.monotonic()       # 이 뒤에 나온 판정만 센다
+        names = self.store.names()
+        value, count = None, 0
+        while time.monotonic() - started < ARRIVAL_LID_SEC:
+            rec = self.vision.recognition(names)
+            cup = rec.get("cup") or {}
+            ts = time.monotonic() - float(cup.get("age_sec") or 0.0)
+            if ts - last_ts > 0.03:                # 같은 판정을 두 번 세지 않는다 (age_sec 는 0.01초 단위로 반올림)
+                last_ts = ts
+                lid = rec.get("has_lid") if rec.get("kind") == "target" and cup.get("is_cup") else None
+                count = 0 if lid is None else count + 1 if lid == value else 1
+                value = lid
+                if count >= ARRIVAL_LID_FRAMES:
+                    self.note(f"뚜껑 유무: 도착할 때 {HAS_LID_KO[first]} → 멈춘 뒤 {HAS_LID_KO[value]}"
+                              + ("" if value == first else " (바뀜, 멈춘 뒤 값을 씀)"))
+                    return value
+            self._wait(WAIT_POLL_SEC)
+        self.note(f"뚜껑 유무를 다시 확인하지 못함 — 도착할 때 값({HAS_LID_KO[first]})을 씀")
+        return first
+
     def _handle_cup(self, ev: dict) -> dict | None:
         """컵 하나 처리. 처리하는 동안 다음 등록 컵이 오면 그 이벤트를 돌려준다 (벨트는 꺼 둔 채)"""
         st = self.arm.status()
         self._update_belt_delay(st)
         steps = st["steps"]
-        # 등록할 때 '뚜껑 없음'으로 정한 컵은 뚜껑 열기·확인을 건너뛴다 (#146). 모르면(None) 여는 쪽으로
-        if ev.get("has_lid") is False and "lid" in steps:
+        # '뚜껑 없음'으로 판별한 컵은 뚜껑 열기·확인을 건너뛴다 (#146). 모르면(None) 여는 쪽으로
+        if self._recheck_has_lid(ev) is False and "lid" in steps:
             steps = [s for s in steps if s != "lid"]
             self.note(f"뚜껑 없는 컵: {ev['label']} — 뚜껑 열기 단계 건너뜀")
         plan = [(STEP_KO.get(s, s), k) for s in steps for k in st["step_poses"].get(s, [])] + [("마무리", "home")]
