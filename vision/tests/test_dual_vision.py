@@ -838,7 +838,9 @@ class TestDualVisionIntegration(unittest.TestCase):
                     self.assertTrue(ac_cl["moving"])
                     self.assertFalse(ac_cl["stable"])
                     self.assertEqual(ac_cl["status"], "MOVING")
-                    # 이동 종료 후 정상 재개 확인 (정지 프레임 1~2틱 내 moving=False 복귀)
+                    # 이동 종료 후 정지 화면에서 정상 재개 확인 (FakeCameraSource는 매 틱 ±16px 텔레포트하므로 정지 프레임 고정)
+                    steady_frame = render_synthetic_frame("cup_with_lid", width=320, height=240, shift_xy=(0, 0), seed=42)
+                    p_ac.cam.read = lambda _f=steady_frame: (True, _f.copy())  # type: ignore[method-assign]
                     moving_flag["moving"] = False
                     resumed = False
                     for _ in range(10):
@@ -1012,6 +1014,52 @@ class TestDualVisionIntegration(unittest.TestCase):
         man._session_raw_maps.clear()
         man.enroll_slot("t_aaa_lid", [e_a], cup_type="paper_cup", has_lid=True, replace=False)
         self.assertEqual(man.pos_top["t_aaa_lid"].shape[1], RIM_FEAT_DIM)
+
+    def test_ambiguous_closed_survives_min_conf_and_never_falls_back_to_unknown(self) -> None:
+        """보수적 닫힘(ambiguous_lid=True) 및 저마진 closed가 CHECK_LID_MIN_CONF(0.55) 컷에 잘려 unknown이 되지 않는지 검증."""
+        from main.console.vision_link import lid_result
+        from vision.cam_panel import Panel
+        import numpy as np
+
+        head = CheckLidHead(open_safety_margin=0.165)
+        head.cup_classes = ["closed", "open"]
+        head.active_classes = ["empty", "closed", "open"]
+        head.full_bases = {"closed": [np.zeros(140, dtype=np.float32)], "open": [np.zeros(140, dtype=np.float32)]}
+        head.class_centroids = {"closed": np.zeros(140, dtype=np.float32), "open": np.zeros(140, dtype=np.float32)}
+        head.win_wh = (40, 40)
+        head.mu_man = np.zeros(140, dtype=np.float32)
+        head.Uk = np.zeros((140, 2), dtype=np.float32)
+        head.ood_resid_thresh = 0.50
+        head.krr_X = np.zeros((2, 886), dtype=np.float32)
+        head.krr_alpha = np.zeros((2, 2), dtype=np.float32)
+        head.krr_b = np.array([0.0, 0.05], dtype=np.float32)  # raw open gap ~0.11 < 0.165 -> ambiguous_lid=True
+        head.krr_gamma = 1.0
+        head._scan_where = lambda *a, **k: (0.10, (10, 10, 40, 40), None)  # type: ignore[method-assign]
+        head._extract_foveal_what_maps = lambda *a, **k: (
+            np.zeros((20, 96, 96), dtype=np.float32),
+            np.zeros((2, 96, 96), dtype=np.float32),
+            np.zeros((2, 96, 96), dtype=np.float32),
+        )  # type: ignore[method-assign]
+
+        pred = head.predict(np.zeros((120, 120, 3), dtype=np.uint8))
+        self.assertTrue(pred.ambiguous_lid)
+        self.assertEqual(pred.status, "paper_cup_with_lid")
+        self.assertGreaterEqual(pred.confidence, 0.60)
+        self.assertGreater(pred.confidence, CHECK_LID_MIN_CONF)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Panel(0, True, 320, 240, Path(td) / "cup.npz", lid_bank=Path(td) / "lid.npz", role="arm_cam")
+            roi = (0.1, 0.1, 0.9, 0.9)
+            p.lid_roi = roi
+            for _ in range(3):
+                p._update_check_lid(
+                    pred.status, pred.has_lid, pred.confidence, pred.is_cup,
+                    roi=roi, using_dedicated_bank=True, trained_head=True, probs=pred.probs,
+                )
+            st = p.check_lid_state()
+            self.assertTrue(st["stable"])
+            self.assertEqual(st["status"], "paper_cup_with_lid")
+            self.assertEqual(lid_result(st), "closed")
 
 
 if __name__ == "__main__":
