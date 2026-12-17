@@ -64,6 +64,7 @@ home → 컵 잡기(open → approach_cup → approach_grip → grip_cup → hol
 | `weight_comp.py` | 컵 무게 보정 (#131): `lift_cup` 에서 무게만 재고, 무거운 컵이면 `hook_ready` 도착 뒤 처진 관절만 맞춤 (12/9). 무게 측정·학습은 `vision/adaptive_hook.py` (D) |
 | `check_arm.py` | 연결 점검: 모터 6개 응답·각도·전압·온도 읽기, `--move` 로 관절마다 약 5° 움직여 보기 |
 | `data/poses.json` | 저장된 자세 (팔 시험 패널·teach.py 가 만듦). Pi 실측값이라 `.gitignore` 로 뺌 (#122) — 세트는 `data/pose_sets/` |
+| `presets/demo-final/` | 발표(12/18)에 쓴 최종 자세·순서·속도 스냅숏 (#197). 운전에는 쓰지 않고 기록·복구용 |
 | `soarm/`, `model/` | 로봇팔 SDK — 아래 "가져온 코드" 참고 |
 | `tests/` | 가상 팔로 돌리는 시험 |
 
