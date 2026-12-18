@@ -168,7 +168,7 @@ class FakeArm:
                                   "torque": self.grip_on if i == GRIPPER_ID else self.torque_on} for i in range(1, 7)],
                       "step_poses": self.STEP_POSES, "last_run": self.last_run, "log": self.log, "panel": False,
                       "speed_pct": None, "pose_speeds": {"approach_cup": 30, "hook_ready": 10},
-                      "gripper_cfg": {"open": 90, "hold": 47, "release": 90}, "auto": {"delay": 0.1},
+                      "gripper_cfg": {"open": 90, "hold": 47, "release": 90}, "auto": {"delay": 0.3},
                       "poses": {k: {"saved": True} for v in self.STEP_POSES.values() for k in v}})
 
     def ensure_connected(self) -> None:

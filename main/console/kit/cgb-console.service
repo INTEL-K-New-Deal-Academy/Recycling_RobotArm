@@ -11,6 +11,8 @@ User=@OWNER@
 WorkingDirectory=@REPO@
 Environment=PYTHONUTF8=1
 Environment=CONSOLE_PORTAL=10.42.0.1
+# 카메라를 GStreamer 대신 V4L2 로 연다. GStreamer 로 열면 팔캠 화면이 초록색으로 깨졌다 (#181·#199)
+Environment=OPENCV_VIDEOIO_PRIORITY_GSTREAMER=0
 EnvironmentFile=-@REPO@/robot_state/console.env
 ExecStart=/usr/bin/python3 -u -m main.console --arm 127.0.0.1:8001 --host 0.0.0.0 --no-browser $CONSOLE_ARGS
 Restart=on-failure
