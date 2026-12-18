@@ -96,9 +96,14 @@ class _TapCamera:
         return getattr(self._cam, name)
 
 
+# 팔캠(icspring) fps (#195). Windows DirectShow 에서 15fps 를 요청하면 1fps 의 깨진 화면이 나오고
+# 30fps·기본값은 정상이다 (12/17 노트북 실측). Pi(Linux)는 30fps 로 받아도 된다 (#142 측정 30fps).
+ARM_FPS = 30
+
+
 class VisionLink:
     def __init__(self, camera: int, fake: bool, width: int, height: int, bank: Path, fps: int = 15,
-                 arm_camera: int | None = None):
+                 arm_camera: int | None = None, arm_fps: int = ARM_FPS):
         self.bank = Path(bank)
         self.error = ""
         self.arm_error = ""
@@ -113,6 +118,7 @@ class VisionLink:
         self.width = width
         self.height = height
         self.fps = fps
+        self.arm_fps = int(arm_fps)   # 팔캠만 따로 (#195)
         self.fake = fake
         self.roi_source = "none"      # 판별 구역이 어디서 왔는지: "site"(현장 파일) | "default"(저장소) | "none"(화면 전체)
         try:
@@ -157,7 +163,7 @@ class VisionLink:
         unused_cup_bank = self.bank.with_name("arm_unused_cup_bank.npz")
         try:
             ap = Panel(int(cam_index), False, self.width, self.height, unused_cup_bank,
-                       cam_fps=self.fps, bg_free=True, role="arm_cam", lid_bank=arm_lid_bank)
+                       cam_fps=self.arm_fps, bg_free=True, role="arm_cam", lid_bank=arm_lid_bank)
         except Exception as e:  # noqa: BLE001
             self.arm_error = f"암캠 #{cam_index} 시작 실패 (CAM 1 백업 사용): {e}"
             return
