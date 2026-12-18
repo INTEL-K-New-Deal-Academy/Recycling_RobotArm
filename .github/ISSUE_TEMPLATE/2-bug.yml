@@ -1,6 +1,6 @@
 name: 버그
 description: 잘못 동작하는 코드나 로봇 동작 (CLAUDE.md 3.2)
-title: "[영역] 증상"
+title: "[보낸->받는] [영역] 증상"
 labels: ["fix"]
 body:
   - type: markdown

@@ -1,0 +1,26 @@
+#!/usr/sbin/nft -f
+# 핫스팟 키트 모드 (#177) — cgb-captive.service 가 켤 때 읽는다 (kit/hotspot.sh install 이 /etc/cgb-captive.nft 로 복사)
+# 1) 휴대폰이 핫스팟(wlan0)으로 80 포트에 오면 콘솔(8080)로 넘긴다. DNS 는 모든 이름을 Pi(10.42.0.1)로 돌려준다
+#    (/etc/NetworkManager/dnsmasq-shared.d/cgb-captive.conf) → 휴대폰의 인터넷 확인 요청이 콘솔에 닿아 콘솔이 자동으로 뜬다
+# 2) 콘솔이 내보낸 휴대폰(cgb-kick)은 잠시 아무 통신도 못 하게 막아, 원래 Wi-Fi·데이터로 돌아가게 한다
+table inet cgb_captive
+delete table inet cgb_captive
+table inet cgb_captive {
+	set kicked {
+		type ether_addr
+		flags timeout
+		timeout 2m
+	}
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "wlan0" tcp dport 80 redirect to :8080
+	}
+	chain input {
+		type filter hook input priority filter - 1; policy accept;
+		iifname "wlan0" ether saddr @kicked drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 1; policy accept;
+		iifname "wlan0" ether saddr @kicked drop
+	}
+}

@@ -1,6 +1,6 @@
 name: 기능 / 작업
 description: 새 기능, 문서, 설정 등 일반 작업 (CLAUDE.md 3.2)
-title: "[영역] 할 일"
+title: "[보낸->받는] [영역] 할 일"
 labels: ["feat"]
 body:
   - type: markdown

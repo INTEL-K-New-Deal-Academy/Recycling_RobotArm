@@ -1,0 +1,138 @@
+# DTRA v3.1 비전 설정 (실측값 모음 - CLAUDE.md 4.2)
+# TODO: 실기 확인 필요 항목은 장비 도착(11/30) 후 실측값으로 교체
+
+camera:
+  # 레거시 단일 CLI(vision/infer.py) 호환용 — 실기 표준은 하단 vision_runtime 사용
+  main_index: 2
+  width: 640
+  height: 480
+  exposure: "auto"
+
+model:
+  input_size: 128
+  d_feat: 512
+  d_lang: 128
+  seed: 42
+  pretrained_backbone: true
+  bank_path: "vision/weights/dtra_bank.npz"
+  onnx_path: "vision/models/dtra_visual_encoder_opset17.onnx"
+  onnx_opset: 17
+
+routing:
+  # 기하학적 OOD 거절 기준: u_geom = 1.0 - max_cos
+  # 실제 영상 실측(ResNet-18 GAP, 128x128): 컵 0.06~0.30 / 빈 배경 0.45 -> 기본 기준선 0.32
+  # TODO: 실기 확인 필요 (실제 컨베이어 벨트 조명에서 재측정)
+  u_geom_threshold: 0.32
+
+classes:
+  cup_with_lid:
+    prompt: "disposable beverage cup with lid"
+    is_cup: true
+    has_lid: true
+  cup_no_lid:
+    prompt: "open disposable beverage cup without lid"
+    is_cup: true
+    has_lid: false
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 로봇팔 티칭 → DTRA 스킬 등록 → 구동 (이슈 #33, vision/teach_dtra.py · vision/run_dtra_arm.py)
+# 실험용: 노트북에서 팔을 직접 움직이던 도구의 설정이다. #127 뒤로는 Pi 팔 시험 패널(arm/arm_ui.py)이
+# 팔 포트를 잡으므로 시연 흐름에서는 쓰지 않는다.
+# 자세 이름(home, grip_cup …)은 arm/config.yaml 의 poses 키이고, 각도는 arm/teach.py 로 저장한
+# arm/data/poses.json 에서 읽는다. 동작 순서는 arm/cup_arm.py 와 같게 맞췄다.
+# ─────────────────────────────────────────────────────────────────────────────
+dtra_teach:
+  motion: servo             # servo = 자세마다 서보 자체 속도계획 (부드러움, 기본) / spline = 곡선 경유점
+  servo_accel: 8            # 서보 가속도 (SDK 기본 32). 작을수록 출발·정지가 부드럽지만 굼뜸  # TODO: 실기 확인 필요
+  min_servo_speed: 20       # 관절 최소 속도 (틱/초). 너무 느리면 서보가 덜덜 기어감
+  blend_frac: 0.2           # 중간 자세는 남은 거리가 이 비율일 때 다음 자세로 넘김 (멈추지 않고 이어 감)
+  via_sec: 0.3              # 곡선 위 경유점 간격 (초). 짧을수록 곡선을 정확히 따르지만 서보 쓰기가 늘어남
+  lookahead_vias: 2         # 몇 경유점 앞을 목표로 줄지 (서보가 중간에 멈추지 않게)
+  time_slack: 1.5           # 구간 시간 여유 (가장 많이 도는 관절 각도 / 속도 × 이 값)
+  min_leg_sec: 0.4          # 자세 사이 최소 시간
+  rls:
+    forget: 0.9             # 망각 계수 λ (작을수록 최근 결과를 더 믿음)
+    gate_deg: 8.0           # 도착 오차가 이보다 크면 부딪힘·손 개입으로 보고 배우지 않음
+    max_corr_deg: 3.0       # 보정 상한 (티칭 자세에서 최대 ±3°까지만 바꿈)
+  cup_transport:
+    # 컵 위치가 티칭 때와 다르면 집기 자세만 옮긴다 (T(3) 이송). 실기 관절 영점·부호 확인 전에는 끔
+    enabled: false          # TODO: 실기 확인 필요 (arm 담당과 관절 영점·부호 합의 후 true)
+    joint_signs: [1, 1, 1, 1, 1]        # TODO: 실기 확인 필요 (팀 합의 필요)
+    joint_zero_deg: [0, 0, 0, 0, 0]     # TODO: 실기 확인 필요 (팀 합의 필요)
+    max_shift_m: 0.06       # 티칭 위치에서 6 cm 넘게 떨어지면 거절 (다시 티칭)
+  skills:
+    pick:
+      - {grip: open}
+      - {move: [approach_cup, grip_cup], speed: normal, cup_relative: true}
+      - {grip: hold}
+      - {move: [lift_cup], speed: slow, cup_relative: true}
+    lid:
+      - {move: [hook_ready], speed: slow}
+      - {move: [hook_engage, hook_pull, hook_clear], speed: hook}
+      - {wait: lid_drop_sec}
+    pour:
+      - {move: [pour_ready, pour_tilt], speed: slow}
+      - {wait: pour_sec}
+      - {move: [pour_ready], speed: normal}
+    drop:
+      - {move: [paper_bin], speed: normal}
+      - {grip: release}
+    home:
+      - {move: [home], speed: normal}
+  # 보고 판단해서 행동 고르기 (run_dtra_arm --see <카메라번호>) — 실험용, 시연 흐름에서는 쓰지 않음 (#127)
+  see:
+    camera: 2               # CAM 1 웹캠 1 기본 인덱스 = 2 (vision_runtime.cam1.camera 와 동일)
+    persistence: 3          # 같은 판별이 연속 몇 번 나와야 움직일지 (0.2초 간격)
+    min_confidence: 0.5     # 이보다 확신이 낮으면 모르는 물건으로 보고 집지 않음  # TODO: 실기 확인 필요
+    routes:                 # 판별 이름 → 실행할 단계. 여기에 없는 물건은 집지 않는다
+      paper_cup_with_lid: [pick, lid, pour, drop, home]
+      paper_cup_no_lid: [pick, pour, drop, home]
+      OTHER_TRASH: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 실기 비전 표준 런타임 설정 (vision/launch.py · vision/cam_panel.py · vision/vision_client.py 공용)
+# 카메라 번호·포트·뱅크 경로는 여기 한 곳에서만 바꾼다 (CLAUDE.md 4.2).
+# ─────────────────────────────────────────────────────────────────────────────
+vision_runtime:
+  host: "0.0.0.0"           # 0.0.0.0 = 본인(127.0.0.1) + 같은 와이파이 팀원 노트북(http://<이 PC IP>:8765/cup) 모두 접속 가능
+  shots: 4                  # 등록 시 컵 회전 촬영 횟수 (정면·90°·180°·270°)
+  width: 640                # 단일 USB 허브 2대 동시 구동 시 부족하면 320x240 으로 축소 가능
+  height: 480
+  fps: 15                   # 15fps + MJPG = USB 허브 대역폭 50% 절감 (DTRA 10Hz 추론·15fps 녹화 손실 0%)
+  cam1:
+    camera: 2               # CAM 1 (웹캠 1) OpenCV 인덱스 — 장비 재연결 시 확인
+    port: 8765
+    width: 640
+    height: 480
+    fps: 15
+    bg_free: true           # Option A 순수 배경 무관 공명 기본 통일 (보드 이동·조명 변화 면역, 빈 화면 대기 불필요)
+    bank: "robot_state/memory/cup_bank.npz"
+    offset_cm:              # 이슈 #110 공용 픽셀 -> cm 변환 설정 (CAM 1 기준)
+      px_per_cm_x: 35.0     # TODO: 실기 1~2cm 이동 실측 후 교체
+      px_per_cm_y: 35.0     # TODO: 실기 1~2cm 이동 실측 후 교체
+      sign_x: 1             # +1 또는 -1 (벨트 진행 방향 부호)
+      sign_y: 1             # +1 또는 -1 (벨트 가로 방향 부호)
+      swap_xy: false        # true 면 카메라 세로축을 벨트 진행 방향(dx_cm)으로 매핑
+      max_offset_cm: 3.0    # 허용 범위(cm): 초과 시 ok=false
+      max_age_sec: 0.6      # 오래된 프레임 차단 기준(초)
+      calibrated: false
+  arm_cam:
+    camera: 3               # 로봇팔 카메라 OpenCV 인덱스 (12/2 실기 확인: 3번)
+    port: 8766
+    width: 320              # 단일 허브(HDMI + CAM1 + 암캠) USB 2.0 대역폭 절감용
+    height: 240
+    fps: 15
+    bg_free: true           # Option A 순수 배경 무관 공명 (로봇팔 이동 대응, 빈 화면 기억 불필요)
+    bank: "robot_state/memory/arm_bank.npz"
+    offset_cm:              # 이슈 #110: 팔캠 기준 컵 위치 차이(cm) 판별 설정 (look_cup 자세는 티칭하지 않았고, #111부터 컵 위치 보정은 approach_grip 자세에서 팔캠으로 봄)
+      px_per_cm_x: 24.0     # TODO: 실기 실측(approach_grip 자세에서 컵 ±1·±2cm 이동) 후 교체 (320x240 초기 추정치)
+      px_per_cm_y: 24.0     # TODO: 실기 실측 후 교체
+      sign_x: 1             # +1 또는 -1 (dx_cm: 벨트 진행 방향 부호 — 실측 후 확정)
+      sign_y: 1             # +1 또는 -1 (dy_cm: 벨트 가로 방향 부호 — 실측 후 확정)
+      swap_xy: false        # true 면 카메라 y축을 벨트 진행 방향(dx_cm)으로 매핑
+      max_offset_cm: 3.0    # 허용 범위(cm): 초과 시 ok=false -> 집지 않고 작업자 알림
+      max_age_sec: 0.6      # 오래된 프레임 차단 기준(초)
+      calibrated: false     # 실측 반영 후 true 로 변경
+    ref_center_norm: [0.675, 0.196]  # 2026-12-04 실기 암캠 ROI([0.36, 0.00, 0.99, 0.39]) 중심 실측 반영
+    max_offset_norm: 0.15         # 허용 오차 반경 (초과 시 작업자 알림)
+

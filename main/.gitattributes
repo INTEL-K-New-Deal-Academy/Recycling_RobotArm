@@ -1,0 +1,2 @@
+# Windows 실행 파일은 CRLF 로 받아야 cmd 가 제대로 읽습니다 (ZIP 으로 받아도 같음, #124)
+*.bat text eol=crlf

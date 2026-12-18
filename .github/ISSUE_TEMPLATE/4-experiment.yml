@@ -1,6 +1,6 @@
 name: 실험 / 측정
 description: 성공률 측정, 값 튜닝, 방식 비교 (CLAUDE.md 4.5)
-title: "[영역] 무엇을 측정"
+title: "[보낸->받는] [영역] 무엇을 측정"
 labels: ["test"]
 body:
   - type: markdown

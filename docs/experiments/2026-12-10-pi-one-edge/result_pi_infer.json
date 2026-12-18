@@ -1,0 +1,33 @@
+{
+  "host": "applepi",
+  "machine": "aarch64",
+  "python": "3.12.16",
+  "onnxruntime": "1.19.2",
+  "numpy": "1.26.4",
+  "opencv": "4.10.0",
+  "cpu_count": 4,
+  "runs": 200,
+  "classifier_onnx": {
+    "backend": "onnx_stage0",
+    "mean_ms": 25.3,
+    "p50_ms": 25.27,
+    "p95_ms": 25.61,
+    "max_ms": 27.66,
+    "fps": 39.5
+  },
+  "classifier_numpy": {
+    "backend": "numpy_stage0",
+    "mean_ms": 37.03,
+    "p50_ms": 37.01,
+    "p95_ms": 37.3,
+    "max_ms": 37.99,
+    "fps": 27.0
+  },
+  "encoder_onnx_ref": {
+    "mean_ms": 17.97,
+    "p50_ms": 17.58,
+    "p95_ms": 18.76,
+    "max_ms": 25.04,
+    "fps": 55.7
+  }
+}
